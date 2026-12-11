@@ -347,7 +347,9 @@ export async function runAsyncWorker(job) {
   const existingParsed = parseTitlePrefix(ctx.rawTitle);
   let locked = Boolean(rec.locked);
   let baseCore = rec.coreTitle || existingParsed.coreTitle || '';
+  const canDetectManualRename = Boolean(rec.firstStopDone) || (job.turnCount || rec.turnCount || 1) > 1;
   if (
+    canDetectManualRename &&
     existingParsed.coreTitle &&
     rec.lastWrittenCore &&
     existingParsed.coreTitle !== rec.lastWrittenCore &&
@@ -418,6 +420,7 @@ export async function runAsyncWorker(job) {
       lastWrittenTitle: finalTitle,
       status: finalStatus,
       locked,
+      firstStopDone: job.event === 'stop' ? true : Boolean(rec.firstStopDone),
       llmTitledTurn: llmRes.source === 'llm' ? job.turnCount || rec.turnCount || 1 : rec.llmTitledTurn || 0,
       cwd: ctx.cwd || rec.cwd || '',
       transcriptPath: ctx.transcriptPath || rec.transcriptPath || '',

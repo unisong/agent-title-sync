@@ -17,6 +17,7 @@ import {
 import { buildConversationArc } from '../src/llm.mjs';
 import { decompressZstdFrames, parseDshSessionFile } from '../src/adapters/dsh.mjs';
 import { parseClaudeTranscript } from '../src/adapters/claude.mjs';
+import { parseRollout as parseCodexRollout } from '../src/adapters/codex.mjs';
 import { getHooksStatus, installHooks, uninstallHooks } from '../src/hooks-installer.mjs';
 import { defaultConfig, SUPPORTED_AGENTS } from '../src/config.mjs';
 
@@ -51,6 +52,13 @@ test('sanitizeCoreTitle respects CJK+ASCII visual width without chopping tech na
   // Unmatched leading 《 or 》 must still be stripped cleanly
   assert.equal(sanitizeCoreTitle('》孤立右书名号测试', 22), '孤立右书名号测试');
   assert.equal(sanitizeCoreTitle('【整句外括号】', 22), '整句外括号');
+
+  // Complete version/short ASCII token right before a space/CJK truncation boundary must be preserved
+  // '升级核心框架 Vue 3' width = 6 CJK (6) + 6 ASCII (3.3) = 9.3 <= 10; next char is ' ' (10.4 > 10? ' ' is 0.55 -> 9.85, '与' is +1 -> 10.85 > 10)
+  assert.equal(sanitizeCoreTitle('升级核心框架 Vue 3 与构建脚本优化', 10), '升级核心框架 Vue 3');
+  // Mid-word cut ASCII fragment ('SMART' cut at 'SM') must be stripped cleanly
+  // '查看固态硬盘健康度SM' = 9 CJK (9) + 2 ASCII (1.1) = 10.1? With limit=11: 9 + 1.1 = 10.1 <= 11, next 'A' (10.65 <= 11), next 'R' (11.2 > 11) -> 'SMA' cut before 'R' -> stripped!
+  assert.equal(sanitizeCoreTitle('查看固态硬盘健康度SMART指标异常排查', 11), '查看固态硬盘健康度');
 });
 
 test('needsChineseRetitle identifies English, raw paths, and clean Chinese titles accurately', () => {
@@ -114,6 +122,19 @@ test('DSH and Claude parsers extract assistant messages and filter task notifica
     const ccParsed = parseClaudeTranscript(ccFile, { fullScan: true });
     assert.deepEqual(ccParsed.userMessages, ['帮我优化小说工作流']);
     assert.equal(ccParsed.lastAssistant, '已优化完毕。');
+
+    // Codex multi-frame .zstd rollout must decompress all concatenated frames
+    const codexZst = path.join(tmpDir, 'rollout-multi.jsonl.zstd');
+    const f1 = zlib.zstdCompressSync(
+      Buffer.from(JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: '排查生产接口超时' } }) + '\n', 'utf8'),
+    );
+    const f2 = zlib.zstdCompressSync(
+      Buffer.from(JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: '已完成连接池优化。' } }) + '\n', 'utf8'),
+    );
+    fs.writeFileSync(codexZst, Buffer.concat([f1, f2]));
+    const codexParsed = parseCodexRollout(codexZst);
+    assert.deepEqual(codexParsed.userMessages, ['排查生产接口超时']);
+    assert.equal(codexParsed.lastAssistant, '已完成连接池优化。');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

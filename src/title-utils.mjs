@@ -67,20 +67,24 @@ export function sanitizeCoreTitle(text, maxChars = 22) {
   const chars = Array.from(s);
   const kept = [];
   let truncated = false;
+  let nextDroppedChar = '';
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i];
     const w = ch.charCodeAt(0) <= 0x7f ? 0.55 : 1;
     if (acc + w > limit) {
       truncated = true;
+      nextDroppedChar = ch;
       break;
     }
     acc += w;
     kept.push(ch);
   }
   s = kept.join('');
-  // Avoid leaving an unclosed 《 or mid-word trailing ASCII fragment after truncation
+  // Avoid leaving an unclosed 《 or a genuinely split mid-word ASCII fragment after truncation
   if (truncated) {
-    s = s.replace(/[A-Za-z0-9._-]+$/, (m) => (m.length <= 2 ? '' : m));
+    if (/[A-Za-z0-9._-]/.test(nextDroppedChar)) {
+      s = s.replace(/[A-Za-z0-9._-]+$/, (m) => (m.length <= 3 ? '' : m));
+    }
     const openBook = s.lastIndexOf('《');
     const closeBook = s.lastIndexOf('》');
     if (openBook > closeBook) {

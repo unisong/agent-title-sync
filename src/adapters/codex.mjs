@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { parseTitlePrefix } from '../title-utils.mjs';
+import { decompressZstdFrames } from './dsh.mjs';
 
 export const CODEX_DIR = path.join(os.homedir(), '.codex');
 export const CODEX_DB_PATH = path.join(CODEX_DIR, 'state_5.sqlite');
@@ -79,7 +79,7 @@ function resolveRolloutPath(rawPath, sessionId) {
   return clean;
 }
 
-function parseRollout(filePath, sessionId = '') {
+export function parseRollout(filePath, sessionId = '') {
   filePath = resolveRolloutPath(filePath, sessionId);
   const userMessages = [];
   let lastAssistant = '';
@@ -89,7 +89,7 @@ function parseRollout(filePath, sessionId = '') {
   let lines;
   if (filePath.endsWith('.zst') || filePath.endsWith('.zstd')) {
     try {
-      lines = zlib.zstdDecompressSync(fs.readFileSync(filePath)).toString('utf8').split('\n');
+      lines = decompressZstdFrames(fs.readFileSync(filePath)).split('\n');
     } catch {
       return { userMessages, lastAssistant };
     }
