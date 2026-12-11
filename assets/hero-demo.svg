@@ -1,0 +1,230 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 520" width="960" height="520" role="img" aria-label="Agent Title Sync Before and After Animated Demo">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1018"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#0d1321"/>
+    </linearGradient>
+    <linearGradient id="barGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="35%" stop-color="#38bdf8"/>
+      <stop offset="68%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#22c55e"/>
+    </linearGradient>
+    <clipPath id="progressClip">
+      <rect x="484" y="102" width="432" height="5" rx="2.5"/>
+    </clipPath>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .pulse { animation: pulseAnim 1.8s ease-in-out infinite; }
+      @keyframes pulseAnim {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.35; }
+      }
+      .progBar {
+        transform-box: fill-box;
+        transform-origin: left center;
+        animation: progAnim 12s linear infinite;
+      }
+      @keyframes progAnim {
+        0%   { transform: scaleX(0.06); }
+        24%  { transform: scaleX(0.25); }
+        25%  { transform: scaleX(0.28); }
+        49%  { transform: scaleX(0.50); }
+        50%  { transform: scaleX(0.53); }
+        74%  { transform: scaleX(0.75); }
+        75%  { transform: scaleX(0.78); }
+        96%  { transform: scaleX(1.00); }
+        100% { transform: scaleX(1.00); }
+      }
+      .stage1 { animation: show1 12s ease-in-out infinite; }
+      .stage2 { animation: show2 12s ease-in-out infinite; }
+      .stage3 { animation: show3 12s ease-in-out infinite; }
+      .stage4 { animation: show4 12s ease-in-out infinite; }
+      @keyframes show1 {
+        0%, 23%   { opacity: 1; }
+        25%, 98%  { opacity: 0; }
+        100%      { opacity: 1; }
+      }
+      @keyframes show2 {
+        0%, 23%   { opacity: 0; }
+        25%, 48%  { opacity: 1; }
+        50%, 100% { opacity: 0; }
+      }
+      @keyframes show3 {
+        0%, 48%   { opacity: 0; }
+        50%, 73%  { opacity: 1; }
+        75%, 100% { opacity: 0; }
+      }
+      @keyframes show4 {
+        0%, 73%   { opacity: 0; }
+        75%, 98%  { opacity: 1; }
+        100%      { opacity: 0; }
+      }
+      .step1 { animation: stepLit1 12s linear infinite; }
+      .step2 { animation: stepLit2 12s linear infinite; }
+      .step3 { animation: stepLit3 12s linear infinite; }
+      .step4 { animation: stepLit4 12s linear infinite; }
+      @keyframes stepLit1 { 0%, 24% { fill: #fbbf24; font-weight: 700; } 25%, 100% { fill: #64748b; font-weight: 500; } }
+      @keyframes stepLit2 { 0%, 24% { fill: #64748b; font-weight: 500; } 25%, 49% { fill: #38bdf8; font-weight: 700; } 50%, 100% { fill: #64748b; font-weight: 500; } }
+      @keyframes stepLit3 { 0%, 49% { fill: #64748b; font-weight: 500; } 50%, 74% { fill: #c084fc; font-weight: 700; } 75%, 100% { fill: #64748b; font-weight: 500; } }
+      @keyframes stepLit4 { 0%, 74% { fill: #64748b; font-weight: 500; } 75%, 100% { fill: #4ade80; font-weight: 700; } }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="960" height="520" rx="16" fill="url(#bgGrad)" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Window Top Bar -->
+  <rect x="0" y="0" width="960" height="44" rx="16" fill="#0f172a"/>
+  <rect x="0" y="28" width="960" height="16" fill="#0f172a"/>
+  <line x1="0" y1="44" x2="960" y2="44" stroke="#1e293b" stroke-width="1"/>
+  <circle cx="24" cy="22" r="5.5" fill="#ef4444"/>
+  <circle cx="42" cy="22" r="5.5" fill="#f59e0b"/>
+  <circle cx="60" cy="22" r="5.5" fill="#22c55e"/>
+  <text x="82" y="26" class="font" fill="#e2e8f0" font-size="13.5" font-weight="600">Agent Title Sync — 多 Agent 中文标题 &amp; 实时状态生命周期演示</text>
+  <rect x="782" y="11" width="156" height="22" rx="11" fill="#132a1e" stroke="#166534" stroke-width="1"/>
+  <circle cx="797" cy="22" r="4" fill="#22c55e" class="pulse"/>
+  <text x="808" y="26" class="mono" fill="#86efac" font-size="11">LIVE HOOKS · &lt;100ms</text>
+
+  <!-- LEFT PANEL: BEFORE -->
+  <rect x="24" y="62" width="420" height="436" rx="12" fill="#111827" stroke="#334155" stroke-width="1"/>
+  <rect x="24" y="62" width="420" height="38" rx="12" fill="#1f1419"/>
+  <rect x="24" y="88" width="420" height="12" fill="#1f1419"/>
+  <line x1="24" y1="100" x2="444" y2="100" stroke="#3f1d27" stroke-width="1"/>
+  <circle cx="44" cy="81" r="4.5" fill="#f87171"/>
+  <text x="56" y="85" class="font" fill="#fecaca" font-size="13" font-weight="700">Before · 原生客户端侧边栏的 3 大痛点</text>
+
+  <!-- Before Row 1 -->
+  <rect x="38" y="116" width="392" height="72" rx="9" fill="#161d2b" stroke="#283244" stroke-width="1"/>
+  <rect x="50" y="128" width="76" height="18" rx="4" fill="#1e293b"/>
+  <text x="58" y="140" class="mono" fill="#94a3b8" font-size="10">Antigravity</text>
+  <rect x="306" y="128" width="112" height="18" rx="4" fill="#3b1620"/>
+  <text x="315" y="140" class="font" fill="#fda4af" font-size="10">强行英文 · 难扫读</text>
+  <text x="50" y="168" class="mono" fill="#cbd5e1" font-size="12.5">Optimizing AI Agent Conversation Titles</text>
+
+  <!-- Before Row 2 -->
+  <rect x="38" y="198" width="392" height="72" rx="9" fill="#161d2b" stroke="#283244" stroke-width="1"/>
+  <rect x="50" y="210" width="84" height="18" rx="4" fill="#1e293b"/>
+  <text x="58" y="222" class="mono" fill="#94a3b8" font-size="10">OpenAI Codex</text>
+  <rect x="302" y="210" width="116" height="18" rx="4" fill="#3b1620"/>
+  <text x="310" y="222" class="font" fill="#fda4af" font-size="10">首句粘贴日志当标题</text>
+  <text x="50" y="250" class="mono" fill="#cbd5e1" font-size="12"># Files mentioned by the user: clip...</text>
+
+  <!-- Before Row 3 -->
+  <rect x="38" y="280" width="392" height="72" rx="9" fill="#161d2b" stroke="#283244" stroke-width="1"/>
+  <rect x="50" y="292" width="78" height="18" rx="4" fill="#1e293b"/>
+  <text x="58" y="304" class="mono" fill="#94a3b8" font-size="10">Claude Code</text>
+  <rect x="292" y="292" width="126" height="18" rx="4" fill="#3b2614"/>
+  <text x="300" y="304" class="font" fill="#fcd34d" font-size="10">支线追问把主线带偏</text>
+  <text x="50" y="332" class="font" fill="#cbd5e1" font-size="13">评估 Node 版本升级必要性（实际在改工具）</text>
+
+  <!-- Before Row 4 -->
+  <rect x="38" y="362" width="392" height="72" rx="9" fill="#161d2b" stroke="#283244" stroke-width="1"/>
+  <rect x="50" y="374" width="104" height="18" rx="4" fill="#1e293b"/>
+  <text x="58" y="386" class="mono" fill="#94a3b8" font-size="10">Cursor / OpenCode</text>
+  <rect x="290" y="374" width="128" height="18" rx="4" fill="#3b1620"/>
+  <text x="298" y="386" class="font" fill="#fda4af" font-size="10">零状态 · 看不出完没完</text>
+  <text x="50" y="414" class="mono" fill="#94a3b8" font-size="12.5">rustic-island · session-8f5f92b2</text>
+
+  <!-- Before Footer -->
+  <text x="44" y="466" class="font" fill="#f87171" font-size="11.5">✕ 满屏英文难定位   ✕ 首句或末轮跑偏   ✕ 并发多任务不知卡哪了</text>
+  <text x="44" y="484" class="font" fill="#64748b" font-size="11">仅靠 CLAUDE.md / AGENTS.md 提示词无法控制客户端后台标题器</text>
+
+  <!-- RIGHT PANEL: AFTER (ANIMATED) -->
+  <rect x="464" y="62" width="472" height="436" rx="12" fill="#111827" stroke="#2563eb" stroke-width="1.2"/>
+  <rect x="464" y="62" width="472" height="38" rx="12" fill="#10223a"/>
+  <rect x="464" y="88" width="472" height="12" fill="#10223a"/>
+  <line x1="464" y1="100" x2="936" y2="100" stroke="#1e3a5f" stroke-width="1"/>
+  <circle cx="484" cy="81" r="4.5" fill="#38bdf8"/>
+  <text x="496" y="85" class="font" fill="#bae6fd" font-size="13" font-weight="700">After · Agent Title Sync 统一实时接管（动效循环）</text>
+
+  <!-- Progress Bar and 4 Stage Labels -->
+  <rect x="484" y="102" width="432" height="5" rx="2.5" fill="#1e293b"/>
+  <g clip-path="url(#progressClip)">
+    <rect x="484" y="102" width="432" height="5" rx="2.5" fill="url(#barGrad)" class="progBar"/>
+  </g>
+  <text x="484" y="124" class="font step1" font-size="11">① 提交提问</text>
+  <text x="596" y="124" class="font step2" font-size="11">② 权限/待确认</text>
+  <text x="716" y="124" class="font step3" font-size="11">③ 支线防跑偏</text>
+  <text x="838" y="124" class="font step4" font-size="11">④ 完成归档</text>
+
+  <!-- HERO ANIMATED CARD (4 overlapping cross-fading stages) -->
+  <!-- Stage 1: Running -->
+  <g class="stage1">
+    <rect x="480" y="136" width="440" height="84" rx="10" fill="#1c1917" stroke="#f59e0b" stroke-width="1.5"/>
+    <rect x="494" y="148" width="84" height="18" rx="4" fill="#451a03"/>
+    <text x="502" y="160" class="mono" fill="#fbbf24" font-size="10">Antigravity</text>
+    <rect x="786" y="148" width="120" height="18" rx="9" fill="#451a03" stroke="#d97706" stroke-width="0.8"/>
+    <text x="798" y="160" class="font" fill="#fde68a" font-size="10">进行中 · &lt;100ms</text>
+    <text x="494" y="188" class="font" fill="#fef3c7" font-size="15" font-weight="700">⏳ 统一管理多Agent中文标题与状态</text>
+    <text x="494" y="208" class="font" fill="#d97706" font-size="11">Hook 捕获用户输入，瞬间切为 ⏳，后台异步生成纯中文主线标题</text>
+  </g>
+
+  <!-- Stage 2: Waiting -->
+  <g class="stage2">
+    <rect x="480" y="136" width="440" height="84" rx="10" fill="#0f1f30" stroke="#38bdf8" stroke-width="1.5"/>
+    <rect x="494" y="148" width="84" height="18" rx="4" fill="#082f49"/>
+    <text x="502" y="160" class="mono" fill="#7dd3fc" font-size="10">Antigravity</text>
+    <rect x="774" y="148" width="132" height="18" rx="9" fill="#082f49" stroke="#0284c7" stroke-width="0.8"/>
+    <text x="785" y="160" class="font" fill="#bae6fd" font-size="10">⏸️ 等待用户决策/审批</text>
+    <text x="494" y="188" class="font" fill="#e0f2fe" font-size="15" font-weight="700">⏸️ 统一管理多Agent中文标题与状态</text>
+    <text x="494" y="208" class="font" fill="#38bdf8" font-size="11">触发 PermissionRequest 或助手发问 → 一眼发现卡在等你确认</text>
+  </g>
+
+  <!-- Stage 3: Anti-Drift Side Question -->
+  <g class="stage3">
+    <rect x="480" y="136" width="440" height="84" rx="10" fill="#1e1530" stroke="#a78bfa" stroke-width="1.5"/>
+    <rect x="494" y="148" width="184" height="18" rx="4" fill="#2e1065"/>
+    <text x="502" y="160" class="font" fill="#ddd6fe" font-size="10">顺口插曲："本机 Node 要升级吗？"</text>
+    <rect x="748" y="148" width="158" height="18" rx="9" fill="#2e1065" stroke="#8b5cf6" stroke-width="0.8"/>
+    <text x="758" y="160" class="mono" fill="#e9d5ff" font-size="10">keepTitle=true 防带偏</text>
+    <text x="494" y="188" class="font" fill="#f3e8ff" font-size="15" font-weight="700">⏳ 统一管理多Agent中文标题与状态</text>
+    <text x="494" y="208" class="font" fill="#c084fc" font-size="11">全对话脉络锚定第 1 轮核心目标，支线追问绝不覆盖整场主线标题</text>
+  </g>
+
+  <!-- Stage 4: Done -->
+  <g class="stage4">
+    <rect x="480" y="136" width="440" height="84" rx="10" fill="#0d2219" stroke="#22c55e" stroke-width="1.5"/>
+    <rect x="494" y="148" width="84" height="18" rx="4" fill="#052e16"/>
+    <text x="502" y="160" class="mono" fill="#86efac" font-size="10">Antigravity</text>
+    <rect x="774" y="148" width="132" height="18" rx="9" fill="#052e16" stroke="#16a34a" stroke-width="0.8"/>
+    <text x="786" y="160" class="font" fill="#bbf7d0" font-size="10">✅ 已完成 · 自动归档</text>
+    <text x="494" y="188" class="font" fill="#dcfce7" font-size="15" font-weight="700">✅ 统一管理多Agent中文标题与状态</text>
+    <text x="494" y="208" class="font" fill="#4ade80" font-size="11">Stop 触发终态分类，侧边栏即时切为 ✅，无需点进会话挨个检查</text>
+  </g>
+
+  <!-- Unified Multi-Agent Sidebar List -->
+  <text x="484" y="244" class="font" fill="#94a3b8" font-size="11.5" font-weight="600">全电脑多 Agent 统一清爽侧边栏 &amp; 任务总览</text>
+
+  <!-- Row A -->
+  <rect x="480" y="254" width="440" height="40" rx="8" fill="#161e2e" stroke="#243146" stroke-width="1"/>
+  <rect x="492" y="265" width="76" height="18" rx="4" fill="#1e293b"/>
+  <text x="499" y="277" class="mono" fill="#93c5fd" font-size="10">Claude Code</text>
+  <text x="578" y="279" class="font" fill="#e2e8f0" font-size="13">✅ 加密货币自动交易项目选型与部署</text>
+
+  <!-- Row B -->
+  <rect x="480" y="300" width="440" height="40" rx="8" fill="#161e2e" stroke="#243146" stroke-width="1"/>
+  <rect x="492" y="311" width="76" height="18" rx="4" fill="#1e293b"/>
+  <text x="502" y="323" class="mono" fill="#86efac" font-size="10">Codex CLI</text>
+  <text x="578" y="325" class="font" fill="#e2e8f0" font-size="13">✅ 排查Vertex账户限流并调整压缩阈值</text>
+
+  <!-- Row C -->
+  <rect x="480" y="346" width="440" height="40" rx="8" fill="#161e2e" stroke="#243146" stroke-width="1"/>
+  <rect x="492" y="357" width="76" height="18" rx="4" fill="#1e293b"/>
+  <text x="504" y="369" class="mono" fill="#c4b5fd" font-size="10">OpenCode</text>
+  <text x="578" y="371" class="font" fill="#e2e8f0" font-size="13">⏸️ 修复Next.js服务端水合不匹配报错</text>
+
+  <!-- Row D -->
+  <rect x="480" y="392" width="440" height="40" rx="8" fill="#161e2e" stroke="#243146" stroke-width="1"/>
+  <rect x="492" y="403" width="76" height="18" rx="4" fill="#1e293b"/>
+  <text x="500" y="415" class="mono" fill="#fde68a" font-size="10">DSH / Cursor</text>
+  <text x="578" y="417" class="font" fill="#e2e8f0" font-size="13">⏳ 编写零依赖多帧Zstd日志写入模块</text>
+
+  <!-- Row E -->
+  <rect x="480" y="438" width="440" height="40" rx="8" fill="#161e2e" stroke="#243146" stroke-width="1"/>
+  <rect x="492" y="449" width="76" height="18" rx="4" fill="#1e293b"/>
+  <text x="502" y="461" class="mono" fill="#fca5a5" font-size="10">WorkBuddy</text>
+  <text x="578" y="463" class="font" fill="#e2e8f0" font-size="13">❌ 量化巡检任务连接超时与重试排查</text>
+</svg>

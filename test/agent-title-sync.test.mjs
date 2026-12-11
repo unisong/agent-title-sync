@@ -1,0 +1,204 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+
+import {
+  parseTitlePrefix,
+  composeTitle,
+  sanitizeCoreTitle,
+  needsChineseRetitle,
+  extractFallbackCoreTitle,
+  heuristicInferFinalState,
+} from '../src/title-utils.mjs';
+import { buildConversationArc } from '../src/llm.mjs';
+import { decompressZstdFrames } from '../src/adapters/dsh.mjs';
+import { getHooksStatus, installHooks, uninstallHooks } from '../src/hooks-installer.mjs';
+import { defaultConfig, SUPPORTED_AGENTS } from '../src/config.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+test('parseTitlePrefix & composeTitle handle emoji and bracket styles idempotently', () => {
+  const cfgEmoji = { ...defaultConfig(), prefixStyle: 'emoji' };
+  const cfgBracket = { ...defaultConfig(), prefixStyle: 'bracket', prefixes: undefined };
+
+  assert.deepEqual(parseTitlePrefix('✅ 修复登录超时'), { status: 'done', coreTitle: '修复登录超时' });
+  assert.deepEqual(parseTitlePrefix('⏳ ⏸️ 双重前缀测试'), { status: 'running', coreTitle: '双重前缀测试' });
+  assert.deepEqual(parseTitlePrefix('[待确认] 确认部署方案'), { status: 'waiting', coreTitle: '确认部署方案' });
+
+  assert.equal(composeTitle('running', '排查数据库连接池', cfgEmoji), '⏳ 排查数据库连接池');
+  assert.equal(composeTitle('done', '排查数据库连接池', cfgBracket), '[已完成] 排查数据库连接池');
+  assert.equal(composeTitle('none', '无前缀标题', cfgEmoji), '无前缀标题');
+});
+
+test('sanitizeCoreTitle respects CJK+ASCII visual width without chopping tech names mid-word', () => {
+  const mixed = '开发Magpie接入Pi-Desktop插件';
+  const result = sanitizeCoreTitle(mixed, 22);
+  assert.equal(result, mixed);
+
+  const longTitle = '这是一个非常非常长的测试标题用于验证超过二十二个汉字宽度时的安全截断逻辑';
+  const clipped = sanitizeCoreTitle(longTitle, 16);
+  assert.equal(Array.from(clipped).length, 16);
+});
+
+test('needsChineseRetitle identifies English, raw paths, and clean Chinese titles accurately', () => {
+  assert.equal(needsChineseRetitle('Optimizing AI Agent Conversation Titles'), true);
+  assert.equal(needsChineseRetitle('# Files mentioned by the user: clip.txt'), true);
+  assert.equal(needsChineseRetitle('rustic-island'), true);
+  assert.equal(needsChineseRetitle('✅ 修复Next.js水合不匹配报错'), false);
+  assert.equal(needsChineseRetitle('部署多Agent中文标题与状态同步'), false);
+});
+
+test('extractFallbackCoreTitle strips wrappers, URLs, and polite fillers', () => {
+  const raw = '<system-reminder>ctx</system-reminder> 帮我看一下 https://example.com/a/b 登录超时报错问题。后面还有很多补充';
+  const core = extractFallbackCoreTitle(raw, 16);
+  assert.ok(core.includes('登录超时报错问题'));
+  assert.ok(!core.includes('system-reminder'));
+  assert.ok(!core.includes('https://'));
+});
+
+test('heuristicInferFinalState distinguishes done vs waiting vs error', () => {
+  assert.equal(heuristicInferFinalState('已完成全部修改并通过测试。', 'stop'), 'done');
+  assert.equal(heuristicInferFinalState('请问你希望优先选择方案 A 还是方案 B？', 'stop'), 'waiting');
+  assert.equal(heuristicInferFinalState('任意输出', 'error'), 'error');
+});
+
+test('buildConversationArc always preserves Turn 1 root goal alongside middle samples and latest turn', () => {
+  const turns = [
+    '第1轮：统一管理本地多Agent会话标题与状态',
+    '第2轮：为什么不动已有钩子？',
+    '第3轮：如何接入MCP与Web界面？',
+    '第4轮：开始构建并挂载5个Agent',
+    '第5轮：顺便问下Node版本需要升级吗？',
+    '第6轮：不要只总结最后一轮',
+  ];
+  const arc = buildConversationArc(turns);
+  assert.equal(arc.totalTurns, 6);
+  assert.ok(arc.root.startsWith('第1轮'));
+  assert.ok(arc.latest.startsWith('第6轮'));
+  assert.equal(arc.middle.length, 4);
+});
+
+test('decompressZstdFrames round-trips concatenated multi-frame Zstd streams', () => {
+  const frame1 = zlib.zstdCompressSync(Buffer.from('{"type":"session","id":"s1"}\n', 'utf8'));
+  const frame2 = zlib.zstdCompressSync(Buffer.from('{"type":"session/title","seq":1,"data":{"title":"✅ 测试标题"}}\n', 'utf8'));
+  const combined = Buffer.concat([frame1, frame2]);
+  const text = decompressZstdFrames(combined);
+  const lines = text.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[1].data.title, '✅ 测试标题');
+});
+
+test('SVG assets exist, are strictly well-formed XML, and contain no script tags', () => {
+  for (const name of ['hero-demo.svg', 'architecture.svg']) {
+    const fp = path.join(REPO_ROOT, 'assets', name);
+    assert.ok(fs.existsSync(fp), `Missing ${name}`);
+    const content = fs.readFileSync(fp, 'utf8');
+    assert.ok(content.trim().startsWith('<svg '), `${name} must start with <svg`);
+    assert.ok(content.trim().endsWith('</svg>'), `${name} must end with </svg>`);
+    assert.ok(!/<script[\s>]/i.test(content), `${name} must not contain <script>`);
+    // Ensure no raw unescaped ampersands (must be &amp;, &lt;, &gt;, &quot;, &apos;, or &#...;)
+    const badAmp = content.match(/&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)/g);
+    assert.equal(badAmp, null, `${name} contains unescaped '&' entities: ${JSON.stringify(badAmp)}`);
+  }
+});
+
+test('surgical hooks installer installs & uninstalls across all 8 agents without disturbing pre-existing hooks', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ats-hooks-test-'));
+  try {
+    // Seed mock configs for all 8 agents containing pre-existing third-party hooks/settings
+    fs.mkdirSync(path.join(tmpHome, '.claude'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpHome, '.claude', 'settings.json'),
+      JSON.stringify({
+        hooks: {
+          Stop: [{ hooks: [{ type: 'command', command: 'existing-third-party-hook' }] }],
+        },
+      }),
+    );
+
+    fs.mkdirSync(path.join(tmpHome, '.codex'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpHome, '.codex', 'hooks.json'),
+      JSON.stringify({
+        hooks: {
+          Stop: [{ hooks: [{ type: 'command', command: 'existing-codex-hook' }] }],
+        },
+      }),
+    );
+
+    fs.mkdirSync(path.join(tmpHome, '.gemini', 'config'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpHome, '.gemini', 'config', 'hooks.json'),
+      JSON.stringify({
+        'existing-plugin': { enabled: true, Stop: [{ type: 'command', command: 'keep-me' }] },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(tmpHome, '.gemini', 'settings.json'),
+      JSON.stringify({ mcpServers: { demo: { command: 'echo' } } }),
+    );
+
+    fs.mkdirSync(path.join(tmpHome, '.config', 'opencode'), { recursive: true });
+    fs.mkdirSync(path.join(tmpHome, '.cursor'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpHome, '.cursor', 'hooks.json'),
+      JSON.stringify({ version: 1, hooks: { stop: [{ command: 'existing-cursor-hook' }] } }),
+    );
+
+    fs.mkdirSync(path.join(tmpHome, '.dsh', 'profiles', 'desktop'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpHome, '.dsh', 'profiles', 'desktop', 'cordis.patch.yml'),
+      '- id: existing-plugin\n  name: demo\n',
+    );
+
+    fs.mkdirSync(path.join(tmpHome, '.workbuddy'), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, '.workbuddy', 'settings.json'), JSON.stringify({ enabledPlugins: { a: true } }));
+
+    const opts = { homeDir: tmpHome, runnerShim: '/mock/.agent-title-sync/run.mjs', skipBackup: true };
+
+    // Install all 8 agents
+    installHooks('all', opts);
+    const afterInstall = getHooksStatus('all', opts);
+    for (const ag of SUPPORTED_AGENTS) {
+      assert.equal(afterInstall[ag].status, 'installed', `Expected ${ag} installed, got ${afterInstall[ag].status}`);
+    }
+
+    // Verify pre-existing hooks survived untouched
+    const claudeAfter = JSON.parse(fs.readFileSync(path.join(tmpHome, '.claude', 'settings.json'), 'utf8'));
+    assert.ok(JSON.stringify(claudeAfter.hooks.Stop).includes('existing-third-party-hook'));
+
+    const agyAfter = JSON.parse(fs.readFileSync(path.join(tmpHome, '.gemini', 'config', 'hooks.json'), 'utf8'));
+    assert.ok(agyAfter['existing-plugin']);
+    assert.ok(agyAfter['agent-title-sync']);
+
+    const gemAfter = JSON.parse(fs.readFileSync(path.join(tmpHome, '.gemini', 'settings.json'), 'utf8'));
+    assert.deepEqual(gemAfter.mcpServers, { demo: { command: 'echo' } });
+
+    const cursorAfter = JSON.parse(fs.readFileSync(path.join(tmpHome, '.cursor', 'hooks.json'), 'utf8'));
+    assert.ok(JSON.stringify(cursorAfter.hooks.stop).includes('existing-cursor-hook'));
+
+    // Uninstall all 8 agents cleanly
+    uninstallHooks('all', opts);
+    const afterUninstall = getHooksStatus('all', opts);
+    for (const ag of SUPPORTED_AGENTS) {
+      assert.equal(afterUninstall[ag].status, 'not_installed', `Expected ${ag} not_installed, got ${afterUninstall[ag].status}`);
+    }
+
+    // Verify pre-existing hooks STILL intact after uninstall
+    const claudeFinal = JSON.parse(fs.readFileSync(path.join(tmpHome, '.claude', 'settings.json'), 'utf8'));
+    assert.equal(claudeFinal.hooks.Stop.length, 1);
+    assert.equal(claudeFinal.hooks.Stop[0].hooks[0].command, 'existing-third-party-hook');
+
+    const dshFinal = fs.readFileSync(path.join(tmpHome, '.dsh', 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8');
+    assert.ok(dshFinal.includes('id: existing-plugin'));
+    assert.ok(!dshFinal.includes('agent-title-sync'));
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

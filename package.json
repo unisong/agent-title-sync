@@ -1,0 +1,52 @@
+{
+  "name": "agent-title-sync",
+  "version": "1.0.0",
+  "description": "Unified native-language session titles & live lifecycle status (⏳/⏸️/✅/❌) across Claude Code, OpenAI Codex, Antigravity, OpenCode, Cursor, Gemini CLI, DeepSeek Harness & WorkBuddy — Hooks + MCP + On-Demand Web Console.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "agent-title-sync": "./bin/agent-title-sync.mjs"
+  },
+  "scripts": {
+    "test": "node --no-warnings --test test/*.test.mjs",
+    "start": "node --no-warnings ./bin/agent-title-sync.mjs ui",
+    "status": "node --no-warnings ./bin/agent-title-sync.mjs status"
+  },
+  "keywords": [
+    "ai-agent",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "opencode",
+    "cursor",
+    "gemini-cli",
+    "deepseek-harness",
+    "workbuddy",
+    "mcp",
+    "hooks",
+    "session-title",
+    "developer-tools"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/unisong/agent-title-sync.git"
+  },
+  "homepage": "https://github.com/unisong/agent-title-sync#readme",
+  "bugs": {
+    "url": "https://github.com/unisong/agent-title-sync/issues"
+  },
+  "files": [
+    "bin",
+    "src",
+    "dsh-plugin",
+    "opencode-plugin",
+    "assets",
+    "launch-ui.vbs",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

@@ -1,0 +1,12 @@
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+*.bak
+*.tmp
+.env
+.env.*
+backups/
+runtime/
+state.json
+config.local.json
