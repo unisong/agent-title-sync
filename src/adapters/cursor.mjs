@@ -21,6 +21,27 @@ function writeCursorIndex(map) {
   atomicWriteJson(CURSOR_TITLES_INDEX, map);
 }
 
+function extractCursorText(obj) {
+  if (!obj) return '';
+  if (typeof obj.content === 'string') return obj.content.trim();
+  if (Array.isArray(obj.content)) {
+    return obj.content
+      .map((b) => (typeof b === 'string' ? b : typeof b?.text === 'string' ? b.text : ''))
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+  }
+  if (typeof obj.text === 'string') return obj.text.trim();
+  if (Array.isArray(obj.parts)) {
+    return obj.parts
+      .map((b) => (typeof b === 'string' ? b : typeof b?.text === 'string' ? b.text : ''))
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+  }
+  return '';
+}
+
 function parseTranscriptFile(filePath) {
   const userMessages = [];
   let lastAssistant = '';
@@ -33,9 +54,9 @@ function parseTranscriptFile(filePath) {
       const msgs = Array.isArray(obj.messages) ? obj.messages : Array.isArray(obj.conversation) ? obj.conversation : [];
       for (const m of msgs) {
         const role = String(m.role || m.type || '').toLowerCase();
-        const text = typeof m.content === 'string' ? m.content : typeof m.text === 'string' ? m.text : '';
-        if (role === 'user' && text.trim()) userMessages.push(text.trim());
-        else if ((role === 'assistant' || role === 'agent') && text.trim()) lastAssistant = text.trim();
+        const text = extractCursorText(m);
+        if (role === 'user' && text) userMessages.push(text);
+        else if ((role === 'assistant' || role === 'agent') && text) lastAssistant = text;
       }
       return { userMessages, lastAssistant };
     }
@@ -43,9 +64,9 @@ function parseTranscriptFile(filePath) {
       let o;
       try { o = JSON.parse(line); } catch { continue; }
       const role = String(o.role || o.type || '').toLowerCase();
-      const text = typeof o.content === 'string' ? o.content : typeof o.text === 'string' ? o.text : '';
-      if (role === 'user' && text.trim()) userMessages.push(text.trim());
-      else if ((role === 'assistant' || role === 'agent') && text.trim()) lastAssistant = text.trim();
+      const text = extractCursorText(o);
+      if (role === 'user' && text) userMessages.push(text);
+      else if ((role === 'assistant' || role === 'agent') && text) lastAssistant = text;
     }
   } catch {}
   return { userMessages, lastAssistant };

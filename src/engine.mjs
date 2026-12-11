@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import {
   DATA_DIR,
   BACKUPS_DIR,
+  RUNTIME_DIR,
   PROJECT_ROOT,
   SUPPORTED_AGENTS,
   AGENT_LABELS,
@@ -33,11 +34,18 @@ export const RUNNER_SHIM_PATH = path.join(DATA_DIR, 'run.mjs');
 
 export function ensureRunnerShim() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
   const targetUrl = new URL('./cli.mjs', import.meta.url).href;
   const content = `import ${JSON.stringify(targetUrl)};\n`;
   if (!fs.existsSync(RUNNER_SHIM_PATH) || fs.readFileSync(RUNNER_SHIM_PATH, 'utf8') !== content) {
     fs.writeFileSync(RUNNER_SHIM_PATH, content, 'utf8');
   }
+  const nodePathFile = path.join(RUNTIME_DIR, 'node-path.txt');
+  try {
+    if (!fs.existsSync(nodePathFile) || fs.readFileSync(nodePathFile, 'utf8').trim() !== process.execPath) {
+      fs.writeFileSync(nodePathFile, process.execPath + '\n', 'utf8');
+    }
+  } catch {}
   return RUNNER_SHIM_PATH;
 }
 
@@ -298,12 +306,20 @@ export async function runAsyncWorker(job) {
     const finalTitle = composeTitle(job.status, core, cfg, agentCfg.statusPrefix !== false);
     if (finalTitle) {
       const wr = await adapter.writeTitle(job.sessionId, finalTitle, job);
-      upsertSessionRecord(job.agent, job.sessionId, {
-        coreTitle: core,
-        lastWrittenCore: core,
-        lastWrittenTitle: finalTitle,
-        status: job.status,
-      });
+      if (wr.ok) {
+        upsertSessionRecord(job.agent, job.sessionId, {
+          coreTitle: core,
+          lastWrittenCore: core,
+          lastWrittenTitle: finalTitle,
+          status: job.status,
+          lastWriteError: '',
+        });
+      } else {
+        upsertSessionRecord(job.agent, job.sessionId, {
+          status: rec.lastWrittenTitle ? parseTitlePrefix(rec.lastWrittenTitle).status || rec.status || '' : rec.status || '',
+          lastWriteError: wr.error || 'write failed',
+        });
+      }
       appendEventLog({
         agent: job.agent,
         sessionId: job.sessionId,
@@ -331,6 +347,15 @@ export async function runAsyncWorker(job) {
   const existingParsed = parseTitlePrefix(ctx.rawTitle);
   let locked = Boolean(rec.locked);
   let baseCore = rec.coreTitle || existingParsed.coreTitle || '';
+  if (
+    existingParsed.coreTitle &&
+    rec.lastWrittenCore &&
+    existingParsed.coreTitle !== rec.lastWrittenCore &&
+    !needsChineseRetitle(existingParsed.coreTitle)
+  ) {
+    baseCore = existingParsed.coreTitle;
+    locked = true;
+  }
 
   // Immediate running flip before waiting for LLM (1~2s)
   if (job.event === 'start' && baseCore && job.agent !== 'claude') {
@@ -386,16 +411,28 @@ export async function runAsyncWorker(job) {
   if (!finalTitle) return;
 
   const wr = await adapter.writeTitle(job.sessionId, finalTitle, ctx);
-  upsertSessionRecord(job.agent, job.sessionId, {
-    coreTitle: finalCore,
-    lastWrittenCore: finalCore,
-    lastWrittenTitle: finalTitle,
-    status: finalStatus,
-    locked,
-    llmTitledTurn: llmRes.source === 'llm' ? job.turnCount || rec.turnCount || 1 : rec.llmTitledTurn || 0,
-    cwd: ctx.cwd || rec.cwd || '',
-    transcriptPath: ctx.transcriptPath || rec.transcriptPath || '',
-  });
+  if (wr.ok) {
+    upsertSessionRecord(job.agent, job.sessionId, {
+      coreTitle: finalCore,
+      lastWrittenCore: finalCore,
+      lastWrittenTitle: finalTitle,
+      status: finalStatus,
+      locked,
+      llmTitledTurn: llmRes.source === 'llm' ? job.turnCount || rec.turnCount || 1 : rec.llmTitledTurn || 0,
+      cwd: ctx.cwd || rec.cwd || '',
+      transcriptPath: ctx.transcriptPath || rec.transcriptPath || '',
+      lastWriteError: '',
+    });
+  } else {
+    // Do NOT overwrite lastWrittenCore/lastWrittenTitle/status on write failure,
+    // otherwise state.json diverges from the client and triggers false manual-rename locking.
+    upsertSessionRecord(job.agent, job.sessionId, {
+      status: rec.lastWrittenTitle ? parseTitlePrefix(rec.lastWrittenTitle).status || '' : rec.status || '',
+      cwd: ctx.cwd || rec.cwd || '',
+      transcriptPath: ctx.transcriptPath || rec.transcriptPath || '',
+      lastWriteError: wr.error || 'write failed',
+    });
+  }
 
   appendEventLog({
     agent: job.agent,
@@ -414,7 +451,7 @@ export async function runAsyncWorker(job) {
 export async function listAllSessions({ agent = 'all', status = 'all', query = '', limit = 30 } = {}) {
   const agents = agent && agent !== 'all' ? [agent] : SUPPORTED_AGENTS;
   const unlimited = Number(limit) <= 0;
-  const perAgent = unlimited ? 5000 : agent && agent !== 'all' ? limit : Math.max(12, Math.ceil(limit / 2));
+  const perAgent = unlimited ? 5000 : agent && agent !== 'all' ? limit : Math.max(25, limit);
   const state = loadState();
   const results = [];
 
@@ -481,15 +518,18 @@ export async function renameSession(agent, sessionId, newTitleInput, { status, l
 
   const wr = await adapter.writeTitle(sessionId, finalTitle, ctx);
   const nextLocked = lock !== undefined ? Boolean(lock) : Boolean(newTitleInput && inputParsed.coreTitle);
-  upsertSessionRecord(agent, sessionId, {
-    coreTitle,
-    lastWrittenCore: coreTitle,
-    lastWrittenTitle: finalTitle,
-    status: finalStatus === 'none' ? '' : finalStatus,
-    locked: nextLocked,
-    cwd: ctx.cwd || rec.cwd || '',
-    transcriptPath: ctx.transcriptPath || rec.transcriptPath || '',
-  });
+  if (wr.ok) {
+    upsertSessionRecord(agent, sessionId, {
+      coreTitle,
+      lastWrittenCore: coreTitle,
+      lastWrittenTitle: finalTitle,
+      status: finalStatus === 'none' ? '' : finalStatus,
+      locked: nextLocked,
+      cwd: ctx.cwd || rec.cwd || '',
+      transcriptPath: ctx.transcriptPath || rec.transcriptPath || '',
+      lastWriteError: '',
+    });
+  }
 
   appendEventLog({
     agent,
@@ -551,16 +591,19 @@ export async function regenerateSingleSession(agent, sessionId, { apply = true }
     };
   }
   const wr = await adapter.writeTitle(sessionId, finalTitle, ctx);
-  upsertSessionRecord(agent, sessionId, {
-    coreTitle: llmRes.title,
-    lastWrittenCore: llmRes.title,
-    lastWrittenTitle: finalTitle,
-    status,
-    locked: false,
-    llmTitledTurn: Math.max(1, rec.turnCount || 1),
-    cwd: ctx.cwd || rec.cwd || '',
-    transcriptPath: ctx.transcriptPath || rec.transcriptPath || '',
-  });
+  if (wr.ok) {
+    upsertSessionRecord(agent, sessionId, {
+      coreTitle: llmRes.title,
+      lastWrittenCore: llmRes.title,
+      lastWrittenTitle: finalTitle,
+      status,
+      locked: false,
+      llmTitledTurn: Math.max(1, rec.turnCount || 1),
+      cwd: ctx.cwd || rec.cwd || '',
+      transcriptPath: ctx.transcriptPath || rec.transcriptPath || '',
+      lastWriteError: '',
+    });
+  }
   appendEventLog({
     agent,
     sessionId,
@@ -687,7 +730,7 @@ export async function backfillSessions({
             );
           }
           const isRunningLive = s.runState === 'RUN_STATE_RUNNING';
-          const status = isRunningLive ? 'running' : llmRes.state || 'done';
+          const status = isRunningLive ? 'running' : ctx.turnError ? 'error' : llmRes.state || 'done';
           const finalTitle = composeTitle(status, llmRes.title, cfg, cfg.agents?.[s.agent]?.statusPrefix !== false);
           planned[idx] = {
             ok: true,
@@ -760,22 +803,25 @@ export async function backfillSessions({
       try {
         const adapter = getAdapter(p.agent);
         const wr = await adapter.writeTitle(p.sessionId, p.newTitle, p.ctx);
-        const key = `${p.agent}:${p.sessionId}`;
-        const prev = state.sessions[key] || { createdAt: Date.now(), turnCount: 1 };
-        state.sessions[key] = {
-          ...prev,
-          agent: p.agent,
-          sessionId: p.sessionId,
-          coreTitle: p.coreTitle,
-          lastWrittenCore: p.coreTitle,
-          lastWrittenTitle: p.newTitle,
-          status: p.status,
-          locked: false,
-          llmTitledTurn: Math.max(1, prev.turnCount || 1),
-          cwd: p.ctx?.cwd || prev.cwd || '',
-          transcriptPath: p.ctx?.transcriptPath || prev.transcriptPath || '',
-          updatedAt: Date.now(),
-        };
+        if (wr.ok) {
+          const key = `${p.agent}:${p.sessionId}`;
+          const prev = state.sessions[key] || { createdAt: Date.now(), turnCount: 1 };
+          state.sessions[key] = {
+            ...prev,
+            agent: p.agent,
+            sessionId: p.sessionId,
+            coreTitle: p.coreTitle,
+            lastWrittenCore: p.coreTitle,
+            lastWrittenTitle: p.newTitle,
+            status: p.status,
+            locked: false,
+            llmTitledTurn: Math.max(1, prev.turnCount || 1),
+            cwd: p.ctx?.cwd || prev.cwd || '',
+            transcriptPath: p.ctx?.transcriptPath || prev.transcriptPath || '',
+            lastWriteError: '',
+            updatedAt: Date.now(),
+          };
+        }
         items.push({
           ok: wr.ok,
           agent: p.agent,
@@ -832,6 +878,7 @@ export async function restoreSnapshot(snapshotPath) {
   }
   const snap = JSON.parse(fs.readFileSync(snapshotPath, 'utf8'));
   const items = snap?.items || [];
+  const state = loadState();
   let restored = 0;
   let failed = 0;
   for (const it of items) {
@@ -839,11 +886,27 @@ export async function restoreSnapshot(snapshotPath) {
     try {
       const adapter = getAdapter(it.agent);
       const wr = await adapter.writeTitle(it.sessionId, it.oldTitle, { transcriptPath: it.transcriptPath });
-      if (wr.ok) restored++;
-      else failed++;
+      if (wr.ok) {
+        restored++;
+        const key = `${it.agent}:${it.sessionId}`;
+        const parsed = parseTitlePrefix(it.oldTitle);
+        if (state.sessions?.[key]) {
+          state.sessions[key] = {
+            ...state.sessions[key],
+            coreTitle: parsed.coreTitle || it.oldTitle,
+            lastWrittenCore: parsed.coreTitle || it.oldTitle,
+            lastWrittenTitle: it.oldTitle,
+            status: parsed.status || '',
+            updatedAt: Date.now(),
+          };
+        }
+      } else {
+        failed++;
+      }
     } catch {
       failed++;
     }
   }
+  atomicWriteJson(path.join(DATA_DIR, 'state.json'), state);
   return { ok: failed === 0, total: items.length, restored, failed, snapshotPath };
 }

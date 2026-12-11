@@ -134,7 +134,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         agent: { type: 'string', enum: ['all', ...SUPPORTED_AGENTS], description: '默认 all' },
-        limit: { type: 'integer', minimum: 1, maximum: 40, description: '单次最多处理条数，默认 10' },
+        limit: { type: 'integer', minimum: 0, maximum: 500, description: '单次最多处理条数（0 表示不限条数），默认 10' },
         dryRun: { type: 'boolean', description: 'true=仅预览不写入（默认），false=实际写入' },
         onlyNeedsFix: { type: 'boolean', description: 'true=仅处理英文/偏题/未标记状态的会话（默认）' },
         sessionIds: {
@@ -225,7 +225,7 @@ async function executeTool(name, args = {}) {
     case 'title_backfill': {
       return await backfillSessions({
         agent: args.agent || 'all',
-        limit: Number(args.limit || 10),
+        limit: args.limit !== undefined ? Number(args.limit) : 10,
         dryRun: args.dryRun !== false,
         onlyNeedsFix: args.onlyNeedsFix !== false,
         sessionIds: args.sessionIds,

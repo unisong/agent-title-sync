@@ -45,6 +45,7 @@ function stripSystemReminders(text) {
   return String(text || '')
     .replace(/<system-reminder[^>]*>[\s\S]*?<\/system-reminder>/gi, '')
     .replace(/<user_info>[\s\S]*?<\/user_info>/gi, '')
+    .replace(/<\/?user_query>/gi, '')
     .trim();
 }
 
@@ -73,13 +74,13 @@ function parseWbTranscript(fp) {
     for (const line of lines) {
       let o;
       try { o = JSON.parse(line); } catch { continue; }
-      const msg = o.message || o;
-      const role = msg.role || o.role || o.type;
+      const role = o.role || o.message?.role || o.type;
+      const content = o.content !== undefined ? o.content : o.message?.content;
       if (role === 'user') {
-        const txt = extractText(msg.content);
+        const txt = extractText(content);
         if (txt) userMessages.push(txt);
       } else if (role === 'assistant') {
-        const txt = extractText(msg.content);
+        const txt = extractText(content);
         if (txt) lastAssistant = txt;
       }
     }

@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadAgyEndpoint } from '../config.mjs';
-import { parseTitlePrefix } from '../title-utils.mjs';
+import { loadAgyEndpoint, loadState } from '../config.mjs';
+import { parseTitlePrefix, extractFallbackCoreTitle } from '../title-utils.mjs';
 
 export const AGY_BRAIN_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+const UUID_RX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 async function callConversationService(method, payload, endpointOverride = null) {
   const ep = endpointOverride || loadAgyEndpoint();
@@ -12,7 +13,7 @@ async function callConversationService(method, payload, endpointOverride = null)
     throw new Error('Antigravity Language Server 地址未缓存（请先在 Antigravity 内触发一次对话或调用）');
   }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), 15000);
   try {
     const resp = await fetch(`http://${ep.address}/product.v1.ConversationService/${method}`, {
       method: 'POST',
@@ -42,23 +43,35 @@ function parseAgyTranscript(transcriptPath) {
   }
   try {
     const st = fs.statSync(transcriptPath);
-    const maxBytes = 400 * 1024;
+    // For files up to 24MB, scan all lines with fast substring pre-filter so middle user turns
+    // and final assistant replies are NEVER lost in long tool-heavy conversations.
     let lines;
-    if (st.size <= maxBytes * 2) {
-      lines = fs.readFileSync(transcriptPath, 'utf8').split('\n').filter(Boolean);
+    if (st.size <= 24 * 1024 * 1024) {
+      lines = fs.readFileSync(transcriptPath, 'utf8').split('\n');
     } else {
+      const maxBytes = 1024 * 1024;
       const fd = fs.openSync(transcriptPath, 'r');
       try {
         const h = Buffer.alloc(maxBytes);
         const t = Buffer.alloc(maxBytes);
         fs.readSync(fd, h, 0, maxBytes, 0);
         fs.readSync(fd, t, 0, maxBytes, Math.max(0, st.size - maxBytes));
-        lines = [...h.toString('utf8').split('\n').slice(0, -1), ...t.toString('utf8').split('\n').slice(1)].filter(Boolean);
+        lines = [...h.toString('utf8').split('\n').slice(0, -1), ...t.toString('utf8').split('\n').slice(1)];
       } finally {
         fs.closeSync(fd);
       }
     }
     for (const line of lines) {
+      if (!line) continue;
+      if (
+        !line.includes('USER_INPUT') &&
+        !line.includes('PLANNER_RESPONSE') &&
+        !line.includes('"user"') &&
+        !line.includes('"assistant"') &&
+        !line.includes('"model"')
+      ) {
+        continue;
+      }
       let o;
       try { o = JSON.parse(line); } catch { continue; }
       const type = String(o.type || '').toUpperCase();
@@ -122,7 +135,7 @@ export async function listSessions({ limit = 30 } = {}) {
       const title = c.annotations?.title || c.state?.summary || '';
       const { status: prefixStatus, coreTitle } = parseTitlePrefix(title);
       const runState = c.state?.runState || '';
-      const inferredStatus = prefixStatus || (runState === 'RUN_STATE_RUNNING' ? 'running' : '');
+      const inferredStatus = runState === 'RUN_STATE_RUNNING' ? 'running' : prefixStatus || '';
       return {
         agent: 'antigravity',
         id: c.id,
@@ -137,30 +150,89 @@ export async function listSessions({ limit = 30 } = {}) {
       };
     });
   } catch {
-    // Offline fallback: read local brain dirs
+    // Offline fallback: only include real UUID conversations with saved state or readable transcript
+    // (excludes non-conversation system directories like tempmediaStorage and empty/orphaned subagent dirs)
     if (!fs.existsSync(AGY_BRAIN_DIR)) return [];
+    const state = loadState();
+    const sessions = state.sessions || {};
     const dirs = [];
     for (const e of fs.readdirSync(AGY_BRAIN_DIR, { withFileTypes: true })) {
-      if (!e.isDirectory()) continue;
+      if (!e.isDirectory() || !UUID_RX.test(e.name)) continue;
       const dp = path.join(AGY_BRAIN_DIR, e.name);
+      const tp = path.join(dp, '.system_generated', 'logs', 'transcript.jsonl');
+      const rec = sessions[`antigravity:${e.name}`];
+      const hasTranscript = fs.existsSync(tp);
+      if (!rec && !hasTranscript) continue;
       try {
-        const st = fs.statSync(dp);
-        dirs.push({ id: e.name, mtimeMs: st.mtimeMs, dp });
+        const tMtime = hasTranscript ? fs.statSync(tp).mtimeMs : 0;
+        const dMtime = fs.statSync(dp).mtimeMs;
+        const updatedAt = Math.max(tMtime, Number(rec?.updatedAt || 0), dMtime);
+        dirs.push({ id: e.name, updatedAt, dp, tp, rec, hasTranscript });
       } catch {}
     }
-    dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    return dirs.slice(0, limit).map((d) => ({
-      agent: 'antigravity',
-      id: d.id,
-      title: `(离线缓存) ${d.id.slice(0, 8)}`,
-      coreTitle: d.id.slice(0, 8),
-      status: '',
-      cwd: '',
-      updatedAt: d.mtimeMs,
-      offline: true,
-      transcriptPath: path.join(d.dp, '.system_generated', 'logs', 'transcript.jsonl'),
-    }));
+    dirs.sort((a, b) => b.updatedAt - a.updatedAt);
+    const out = [];
+    const maxItems = limit > 0 ? limit : 2000;
+    for (const d of dirs) {
+      if (out.length >= maxItems) break;
+      let cachedTitle = d.rec?.lastWrittenTitle || d.rec?.coreTitle || '';
+      if (!cachedTitle && d.hasTranscript) {
+        // Read first user prompt from head of transcript to avoid showing raw hex IDs
+        const firstPrompt = readFirstUserPromptFast(d.tp);
+        if (!firstPrompt) continue; // skip subagent/internal brain dirs with no real user prompt
+        cachedTitle = extractFallbackCoreTitle(firstPrompt, 22);
+      }
+      if (!cachedTitle) continue;
+      const { status: prefixStatus, coreTitle } = parseTitlePrefix(cachedTitle);
+      out.push({
+        agent: 'antigravity',
+        id: d.id,
+        title: cachedTitle,
+        coreTitle: coreTitle || d.rec?.coreTitle || cachedTitle,
+        status: prefixStatus || d.rec?.status || '',
+        cwd: d.rec?.cwd || '',
+        updatedAt: d.updatedAt,
+        offline: true,
+        transcriptPath: d.tp,
+      });
+    }
+    return out;
   }
+}
+
+function readFirstUserPromptFast(transcriptPath) {
+  try {
+    const fd = fs.openSync(transcriptPath, 'r');
+    try {
+      const buf = Buffer.alloc(64 * 1024);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      const lines = buf.subarray(0, n).toString('utf8').split('\n');
+      for (const line of lines) {
+        if (!line || (!line.includes('USER_INPUT') && !line.includes('"user"'))) continue;
+        let o;
+        try { o = JSON.parse(line); } catch { continue; }
+        const type = String(o.type || '').toUpperCase();
+        const role = String(o.role || '').toLowerCase();
+        if (type === 'USER_INPUT' || role === 'user') {
+          const text =
+            (typeof o.content === 'string' && o.content) ||
+            (typeof o.text === 'string' && o.text) ||
+            (typeof o.userInput === 'string' && o.userInput) ||
+            (Array.isArray(o.items) ? o.items.map((x) => x.text || '').join('\n') : '') ||
+            (Array.isArray(o.parts) ? o.parts.map((x) => x.text || '').join('\n') : '');
+          const cleaned = String(text || '')
+            .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
+            .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
+            .replace(/<\/?USER_REQUEST>/gi, '')
+            .trim();
+          if (cleaned) return cleaned;
+        }
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {}
+  return '';
 }
 
 function resolveCompactTranscriptPath(hintPath, sessionId) {

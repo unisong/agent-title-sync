@@ -23,7 +23,7 @@ function resolveHome(opts) {
 function nodeCmd(agent, event, opts = {}) {
   const shim = (opts.runnerShim || ensureRunnerShim()).replace(/\\/g, '/');
   const nodeExe = process.execPath.replace(/\\/g, '/');
-  return `"${nodeExe}" --no-warnings ${shim} hook ${agent} ${event}`;
+  return `"${nodeExe}" --no-warnings "${shim}" hook ${agent} ${event}`;
 }
 
 function isOurHookEntry(entry) {

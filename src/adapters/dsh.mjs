@@ -82,10 +82,10 @@ export function parseDshSessionFile(filePath) {
     } else if (o.type === 'session/title' && o.data?.title) {
       latestTitle = String(o.data.title);
     } else if (o.type === 'user/message' && o.data?.source?.kind === 'user') {
-      const txt = extractDshBlocks(o.data.content);
+      const txt = extractDshBlocks(o.data.content ?? o.data.message?.content);
       if (txt) userMessages.push(txt);
     } else if (o.type === 'assistant/message' && o.data) {
-      const txt = extractDshBlocks(o.data.content);
+      const txt = extractDshBlocks(o.data.message?.content ?? o.data.content);
       if (txt) lastAssistant = txt;
     } else if (o.type === 'turn/start') {
       lastTurnEvent = 'turn/start';
@@ -169,6 +169,7 @@ export async function readContext(sessionId, hint = {}) {
     rawTitle: parsed.rawTitle,
     userMessages,
     assistantMessage: parsed.lastAssistant,
+    turnError: Boolean(parsed.lastTurnEvent === 'turn/end' && /error|abort|cancel|fail|max/i.test(parsed.lastTurnReason || '')),
     cwd: parsed.cwd || hint.cwd || '',
     transcriptPath: fp,
   };

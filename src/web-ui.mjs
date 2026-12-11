@@ -72,10 +72,14 @@ export async function launchUiDetached({ openBrowser = true } = {}) {
 
   if (process.platform === 'win32') {
     const cmdLine = `"${process.execPath}" --no-warnings "${shim}" ui --port ${port}${openFlag}`;
-    // Use WMI Win32_Process.Create so it cleanly escapes any parent Windows Job Object
+    const psQuote = (v) => `'${String(v).replace(/'/g, "''")}'`;
+    const psScript = [
+      '$startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly',
+      `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ${psQuote(cmdLine)}; ProcessStartupInformation = $startup } | Out-Null`,
+    ].join('; ');
+    const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
     await new Promise((resolve) => {
-      const psScript = `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${cmdLine.replace(/'/g, "''")}' } | Out-Null`;
-      const p = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript], {
+      const p = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], {
         windowsHide: true,
         stdio: 'ignore',
       });
@@ -281,6 +285,7 @@ const HTML_PAGE = `<!doctype html>
         <input id="fQuery" type="text" placeholder="搜索标题、目录或会话 ID..." style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadSessions()" />
         <button class="primary" onclick="loadSessions()">查询</button>
       </div>
+      <div id="offlineBanner" style="display:none;margin-bottom:12px;padding:10px 14px;border-radius:8px;background:#2b2314;border:1px solid #8a6d28;color:#f5d580;font-size:13px"></div>
       <div style="overflow-x:auto">
         <table>
           <thead>
@@ -469,8 +474,16 @@ async function loadSessions() {
   const tbody = document.getElementById('sessionsBody');
   tbody.innerHTML = '<tr><td colspan="5" class="empty">加载中...</td></tr>';
   try {
-    const qs = new URLSearchParams({ agent, status, query, limit: '40' });
+    const qs = new URLSearchParams({ agent, status, query, limit: '100' });
     const data = await api('/api/sessions?' + qs);
+    const offlineRows = (data.sessions || []).filter(s => s.offline);
+    const banner = document.getElementById('offlineBanner');
+    if (offlineRows.length > 0) {
+      banner.style.display = 'block';
+      banner.textContent = '⚠️ 检测到 Antigravity 本地 RPC 当前未连通（可能因 Antigravity 重启导致端口变更），当前显示的是本地缓存标题。请在 Antigravity 中执行一次终端命令（或运行 node --no-warnings ~/.agent-title-sync/run.mjs status）以自动刷新连接后再点刷新。';
+    } else {
+      banner.style.display = 'none';
+    }
     if (!data.sessions.length) {
       tbody.innerHTML = '<tr><td colspan="5" class="empty">没有匹配的会话记录</td></tr>';
       return;
@@ -478,8 +491,10 @@ async function loadSessions() {
     tbody.innerHTML = data.sessions.map(s => {
       const sidShort = s.id.length > 14 ? s.id.slice(0, 12) + '…' : s.id;
       const lockIcon = s.locked ? '🔒' : '🔓';
+      const offlineBadge = s.offline ? ' <span class="pill" style="color:#f1c40f;border-color:#6e5b1e;font-size:11px">离线缓存</span>' : '';
+      const encodedCore = encodeURIComponent(s.coreTitle || s.title || '').replace(/'/g, '%27');
       return \`<tr>
-        <td><span class="pill">\${esc(s.agentLabel)}</span></td>
+        <td><span class="pill">\${esc(s.agentLabel)}</span>\${offlineBadge}</td>
         <td class="title-cell">
           <div class="title-main">\${esc(s.title || '(无标题)')}</div>
           <div class="title-sub" title="\${esc(s.cwd || s.id)}">\${esc(s.cwd || sidShort)}</div>
@@ -496,7 +511,7 @@ async function loadSessions() {
         <td class="mono">\${fmtTime(s.updatedAt)}</td>
         <td>
           <div class="actions-cell">
-            <button class="sm" onclick="promptRename('\${esc(s.agent)}','\${esc(s.id)}',decodeURIComponent('\${encodeURIComponent(s.coreTitle || s.title || '')}'))">改名</button>
+            <button class="sm" onclick="promptRename('\${esc(s.agent)}','\${esc(s.id)}',decodeURIComponent('\${encodedCore}'))">改名</button>
             <button class="sm" onclick="regenOne('\${esc(s.agent)}','\${esc(s.id)}',this)">AI重算</button>
             <button class="sm" title="\${s.locked?'已锁定文字，点击解锁':'未锁定，点击锁定防覆盖'}" onclick="toggleLock('\${esc(s.agent)}','\${esc(s.id)}',\${!s.locked})">\${lockIcon}</button>
           </div>
@@ -552,7 +567,7 @@ async function loadHooks() {
     document.getElementById('llmInfo').textContent = (data.config.llm.baseUrl || '') + ' · ' + (data.config.llm.model || '');
     const agyNote = data.agy?.ok
       ? ('Antigravity 本地 RPC 已连接 (' + data.agy.address + ')')
-      : ('Antigravity 本地 RPC 离线（在 Antigravity 内触发一次对话后自动缓存连接）');
+      : ('Antigravity 本地 RPC 离线（若 Antigravity 已重启，在其内执行一次终端命令即可刷新缓存端口）');
     document.getElementById('healthResult').textContent = agyNote;
 
     const grid = document.getElementById('hooksGrid');
@@ -603,7 +618,7 @@ async function loadConfigUI() {
   document.getElementById('cfgLanguage').value = currentConfig.llm.language || 'zh-CN';
   document.getElementById('cfgBaseUrl').value = currentConfig.llm.baseUrl || '';
   document.getElementById('cfgModel').value = currentConfig.llm.model || '';
-  document.getElementById('cfgMaxChars').value = currentConfig.llm.maxTitleChars || 18;
+  document.getElementById('cfgMaxChars').value = currentConfig.llm.maxTitleChars || 22;
   document.getElementById('cfgRetitleTurns').value = (currentConfig.llm.retitleOnTurns || [1,3]).join(', ');
   document.getElementById('cfgCustomInstr').value = currentConfig.llm.customInstruction || '';
 
@@ -636,7 +651,7 @@ async function saveConfigForm() {
       language: document.getElementById('cfgLanguage').value,
       baseUrl: document.getElementById('cfgBaseUrl').value.trim(),
       model: document.getElementById('cfgModel').value.trim(),
-      maxTitleChars: parseInt(document.getElementById('cfgMaxChars').value, 10) || 18,
+      maxTitleChars: parseInt(document.getElementById('cfgMaxChars').value, 10) || 22,
       retitleOnTurns: turns.length ? turns : [1, 3],
       customInstruction: document.getElementById('cfgCustomInstr').value.trim(),
     },
@@ -755,6 +770,13 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
   const host = cfg.ui?.host || '127.0.0.1';
   const desiredPort = Number(port || cfg.ui?.port || 38425);
   const idleMs = Math.max(5, Number(cfg.ui?.idleShutdownMinutes || 45)) * 60 * 1000;
+
+  // Reuse already-running Web UI instance instead of spawning a duplicate server on a random port
+  const existing = await findRunningUi();
+  if (existing && (!port || Number(existing.port) === desiredPort)) {
+    if (openBrowser) openBrowserUrl(existing.url);
+    return { url: existing.url, port: existing.port, server: null, alreadyRunning: true };
+  }
 
   let lastActivity = Date.now();
   let server;

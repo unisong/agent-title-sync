@@ -34,35 +34,60 @@ export function getPrefixForStatus(status, config) {
 }
 
 export function composeTitle(status, coreTitle, config, usePrefix = true) {
-  const cleanedCore = sanitizeCoreTitle(coreTitle, config?.llm?.maxTitleChars || 18);
+  const cleanedCore = sanitizeCoreTitle(coreTitle, config?.llm?.maxTitleChars || 22);
   if (!cleanedCore) return '';
   if (!usePrefix || !status || status === 'none') return cleanedCore;
   const prefix = getPrefixForStatus(status, config);
   return prefix ? `${prefix} ${cleanedCore}` : cleanedCore;
 }
 
-export function sanitizeCoreTitle(text, maxChars = 18) {
+export function sanitizeCoreTitle(text, maxChars = 22) {
   let s = String(text || '');
   // Remove control chars, ANSI escape sequences, quotes, markdown
   s = s
     .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
     .replace(/[\r\n\t]+/g, ' ')
-    .replace(/^["'“”‘’《》【】`#*>\-\s]+/, '')
+    .replace(/^["'“”‘’`#*>\-\s]+/, '')
     .replace(/["'“”‘’`。！？!?;；,，、:\s]+$/, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
+  // Strip outer paired wrapper brackets ONLY if they wrap the entire title
+  if ((s.startsWith('【') && s.endsWith('】') && s.indexOf('】') === s.length - 1)) {
+    s = s.slice(1, -1).trim();
+  }
+  // Never strip a balanced opening 《 when matching 》 exists inside the title;
+  // only strip orphaned unmatched leading/trailing brackets.
+  if (s.startsWith('《') && !s.includes('》')) s = s.slice(1).trim();
+  if (s.startsWith('》')) s = s.slice(1).trim();
+  if (s.startsWith('】')) s = s.slice(1).trim();
   s = parseTitlePrefix(s).coreTitle;
   const limit = Math.max(10, Math.min(40, Number(maxChars) || 22));
   // Weight ASCII chars at 0.55 so mixed CJK + tech terms (Next.js/NVMe/DiskGenius) aren't chopped mid-word
   let acc = 0;
+  const chars = Array.from(s);
   const kept = [];
-  for (const ch of Array.from(s)) {
+  let truncated = false;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
     const w = ch.charCodeAt(0) <= 0x7f ? 0.55 : 1;
-    if (acc + w > limit) break;
+    if (acc + w > limit) {
+      truncated = true;
+      break;
+    }
     acc += w;
     kept.push(ch);
   }
-  s = kept.join('').replace(/[\s,，、\-:：]+$/, '');
+  s = kept.join('');
+  // Avoid leaving an unclosed 《 or mid-word trailing ASCII fragment after truncation
+  if (truncated) {
+    s = s.replace(/[A-Za-z0-9._-]+$/, (m) => (m.length <= 2 ? '' : m));
+    const openBook = s.lastIndexOf('《');
+    const closeBook = s.lastIndexOf('》');
+    if (openBook > closeBook) {
+      s = s.slice(0, openBook);
+    }
+  }
+  s = s.replace(/[\s,，、\-:：]+$/, '');
   return s;
 }
 
@@ -134,6 +159,9 @@ export function heuristicInferFinalState(assistantText, eventName = 'stop') {
   }
   const text = String(assistantText || '').trim();
   if (!text) return 'done';
+  if (/^(?:interrupted by user|request cancelled|user canceled|aborted by user)/i.test(text) || /502\s*网络连接被中断|socket hang up/i.test(text)) {
+    return 'error';
+  }
   const tail = text.slice(-260);
   // Check if clearly asking the user to decide/confirm/provide info
   const waitingHints = [

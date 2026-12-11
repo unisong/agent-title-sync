@@ -15,7 +15,8 @@ import {
   heuristicInferFinalState,
 } from '../src/title-utils.mjs';
 import { buildConversationArc } from '../src/llm.mjs';
-import { decompressZstdFrames } from '../src/adapters/dsh.mjs';
+import { decompressZstdFrames, parseDshSessionFile } from '../src/adapters/dsh.mjs';
+import { parseClaudeTranscript } from '../src/adapters/claude.mjs';
 import { getHooksStatus, installHooks, uninstallHooks } from '../src/hooks-installer.mjs';
 import { defaultConfig, SUPPORTED_AGENTS } from '../src/config.mjs';
 
@@ -44,6 +45,12 @@ test('sanitizeCoreTitle respects CJK+ASCII visual width without chopping tech na
   const longTitle = '这是一个非常非常长的测试标题用于验证超过二十二个汉字宽度时的安全截断逻辑';
   const clipped = sanitizeCoreTitle(longTitle, 16);
   assert.equal(Array.from(clipped).length, 16);
+
+  // Balanced 《...》 book titles must stay intact
+  assert.equal(sanitizeCoreTitle('《恶龙替你带孩子》开篇创作', 22), '《恶龙替你带孩子》开篇创作');
+  // Unmatched leading 《 or 》 must still be stripped cleanly
+  assert.equal(sanitizeCoreTitle('》孤立右书名号测试', 22), '孤立右书名号测试');
+  assert.equal(sanitizeCoreTitle('【整句外括号】', 22), '整句外括号');
 });
 
 test('needsChineseRetitle identifies English, raw paths, and clean Chinese titles accurately', () => {
@@ -66,6 +73,50 @@ test('heuristicInferFinalState distinguishes done vs waiting vs error', () => {
   assert.equal(heuristicInferFinalState('已完成全部修改并通过测试。', 'stop'), 'done');
   assert.equal(heuristicInferFinalState('请问你希望优先选择方案 A 还是方案 B？', 'stop'), 'waiting');
   assert.equal(heuristicInferFinalState('任意输出', 'error'), 'error');
+  assert.equal(heuristicInferFinalState('Interrupted by user', 'stop'), 'error');
+});
+
+test('DSH and Claude parsers extract assistant messages and filter task notifications accurately', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ats-parser-test-'));
+  try {
+    // DSH assistant/message stores blocks under data.message.content
+    const dshFile = path.join(tmpDir, 'session.v4.jsonl.zstd');
+    const dshLines = [
+      JSON.stringify({ type: 'session', id: 's-dsh', cwd: 'E:/demo' }),
+      JSON.stringify({ type: 'user/message', seq: 1, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '帮我分析二进制文件' }] } }),
+      JSON.stringify({
+        type: 'assistant/message',
+        seq: 2,
+        data: {
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'reasoning', text: 'thinking...' },
+              { type: 'text', text: '分析已完成，结果如下。' },
+            ],
+          },
+        },
+      }),
+    ].join('\n') + '\n';
+    fs.writeFileSync(dshFile, zlib.zstdCompressSync(Buffer.from(dshLines, 'utf8')));
+    const dshParsed = parseDshSessionFile(dshFile);
+    assert.deepEqual(dshParsed.userMessages, ['帮我分析二进制文件']);
+    assert.equal(dshParsed.lastAssistant, '分析已完成，结果如下。');
+
+    // Claude parser must skip <task-notification> entries
+    const ccFile = path.join(tmpDir, 'cc.jsonl');
+    const ccLines = [
+      JSON.stringify({ type: 'user', sessionId: 's-cc', message: { content: '帮我优化小说工作流' } }),
+      JSON.stringify({ type: 'user', sessionId: 's-cc', message: { content: '<task-notification><task-id>abc</task-id></task-notification>' } }),
+      JSON.stringify({ type: 'assistant', sessionId: 's-cc', message: { content: [{ type: 'text', text: '已优化完毕。' }] } }),
+    ].join('\n') + '\n';
+    fs.writeFileSync(ccFile, ccLines, 'utf8');
+    const ccParsed = parseClaudeTranscript(ccFile, { fullScan: true });
+    assert.deepEqual(ccParsed.userMessages, ['帮我优化小说工作流']);
+    assert.equal(ccParsed.lastAssistant, '已优化完毕。');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('buildConversationArc always preserves Turn 1 root goal alongside middle samples and latest turn', () => {
@@ -160,7 +211,7 @@ test('surgical hooks installer installs & uninstalls across all 8 agents without
     fs.mkdirSync(path.join(tmpHome, '.workbuddy'), { recursive: true });
     fs.writeFileSync(path.join(tmpHome, '.workbuddy', 'settings.json'), JSON.stringify({ enabledPlugins: { a: true } }));
 
-    const opts = { homeDir: tmpHome, runnerShim: '/mock/.agent-title-sync/run.mjs', skipBackup: true };
+    const opts = { homeDir: tmpHome, runnerShim: '/mock/User Name/.agent-title-sync/run.mjs', skipBackup: true };
 
     // Install all 8 agents
     installHooks('all', opts);
@@ -169,9 +220,12 @@ test('surgical hooks installer installs & uninstalls across all 8 agents without
       assert.equal(afterInstall[ag].status, 'installed', `Expected ${ag} installed, got ${afterInstall[ag].status}`);
     }
 
-    // Verify pre-existing hooks survived untouched
+    // Verify pre-existing hooks survived untouched and shim path with spaces is properly quoted
     const claudeAfter = JSON.parse(fs.readFileSync(path.join(tmpHome, '.claude', 'settings.json'), 'utf8'));
     assert.ok(JSON.stringify(claudeAfter.hooks.Stop).includes('existing-third-party-hook'));
+    assert.ok(
+      claudeAfter.hooks.Stop.some((g) => g.hooks?.some((h) => h.command?.includes('"/mock/User Name/.agent-title-sync/run.mjs"'))),
+    );
 
     const agyAfter = JSON.parse(fs.readFileSync(path.join(tmpHome, '.gemini', 'config', 'hooks.json'), 'utf8'));
     assert.ok(agyAfter['existing-plugin']);

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { atomicWriteJson } from '../config.mjs';
 import { parseTitlePrefix } from '../title-utils.mjs';
 
 export const GEMINI_TMP_DIR = path.join(os.homedir(), '.gemini', 'tmp');
@@ -133,7 +134,7 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
     const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
     raw.title = newTitle;
     raw.summary = newTitle;
-    fs.writeFileSync(fp, JSON.stringify(raw, null, 2) + '\n', 'utf8');
+    atomicWriteJson(fp, raw);
     return { ok: true, transcriptPath: fp };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };

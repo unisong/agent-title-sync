@@ -35,15 +35,16 @@ function buildSystemPrompt(language = 'zh-CN') {
     '   - 必须概括**整场对话自始至终的核心主线目标**，综合「开篇核心诉求 + 中间推进脉络 + 最新进展」进行全局抽象，**严禁只总结最后一轮的顺带追问、支线插曲或零碎确认**！',
     '   - 举例：如果整场对话一直在设计并部署某工具，最后一轮用户顺口问了一句“Node需要升级吗？”，全局主线依然是该工具的开发部署，绝不能把标题改成“评估Node升级”。',
     `   - 目标语言（${lang.label}）：${lang.rule}`,
-    '   - 总长度绝不超过字数上限，必须是完整自然的短语，不要照抄寒暄、文件路径或报错堆栈。',
+    '   - 若对话围绕特定作品/书名（如《xxx》）、仓库/工具名或具体项目展开，优先保留该辨识名，避免泛化成“小说创作”“排查问题”等空洞标题。',
+    '   - 总长度严格控制在字数上限以内（尽量精炼在 8~16 字，宁短勿截断），必须是完整自然的短语，不要照抄寒暄、文件路径或报错堆栈。',
     '   - 不要包含状态图标（如 ✅/⏳）、引号、句号或括号前缀。',
     '2. keepTitle（是否保持当前已有标题不变）：',
     '   - 当「当前已有标题」已经是规范的目标语言短语、且能准确概括整场对话的全局主线，而最新一轮只是细节追问、顺带插曲或补充说明时，必须返回 "keepTitle": true，并把原核心标题填回 title。',
     '   - 仅当「当前标题为空 / 语言不符 / 明显偏离整场对话主线（如被某条支线带偏） / 过于笼统（如“看下项目”“修复报错”） / 整场对话真正从咨询推进到了实质实现且需要更准确概括全局」时，才返回 "keepTitle": false 并输出新的全局标题。',
     '3. state（仅依据最新一轮交互判断）：',
-    '   - "done"：最新一轮已给出完整答案、完成修改或明确收尾（即使末尾礼貌性问“还需要调整吗”也算 done）。',
-    '   - "waiting"：最新一轮尚未收尾，助手正在向用户提问、等待用户做方案选择/确认/补充关键信息才能继续。',
-    '   - "error"：最新一轮明确失败、报错阻塞或被中断。',
+    '   - "done"：最新一轮已给出完整答案、完成修改或明确收尾（即使末尾礼貌性问“还需要调整吗”也算 done）；若下方未提供助手回复（例如历史会话仅保留首句摘要），默认返回 "done"，切勿仅因用户首句是疑问句就判为 waiting。',
+    '   - "waiting"：最新一轮存在明确助手回复，且助手正在向用户提问、等待用户做方案选择/确认/补充关键信息才能继续。',
+    '   - "error"：最新一轮明确失败、报错阻塞或被用户中断（如 "Interrupted by user"、502/超时报错等）。',
     '4. 只输出一行合法 JSON，格式：{"keepTitle":true,"title":"...","state":"done|waiting|error"}，禁止输出 Markdown 代码块或任何解释。',
   ].join('\n');
 }
@@ -219,7 +220,14 @@ export async function summarizeTitleAndState(context, config) {
     const candidateTitle = sanitizeCoreTitle(parsed?.title || '', maxChars);
     const title = keepTitle ? existingCore : candidateTitle || fallbackTitle;
     const rawState = String(parsed?.state || '').toLowerCase().trim();
-    const validState = ['done', 'waiting', 'error'].includes(rawState) ? rawState : fallbackState;
+    const hasAssistantReply = Boolean(String(context.assistantMessage || '').trim());
+    let validState = ['done', 'waiting', 'error'].includes(rawState) ? rawState : fallbackState;
+    if (!hasAssistantReply && validState === 'waiting' && context.eventHint !== 'wait') {
+      validState = 'done';
+    }
+    if (fallbackState === 'error' && /^(?:interrupted by user|request cancelled|user canceled|aborted by user)/i.test(String(context.assistantMessage || '').trim())) {
+      validState = 'error';
+    }
     return {
       title,
       keepTitle,

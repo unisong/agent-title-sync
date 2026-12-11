@@ -32,10 +32,10 @@ function collectMessagesFromLog(session) {
   const log = session?.log || [];
   for (const ev of log) {
     if (ev.type === 'user/message' && ev.data?.source?.kind === 'user') {
-      const t = extractText(ev.data.content);
+      const t = extractText(ev.data.content ?? ev.data.message?.content);
       if (t) userMessages.push(t);
     } else if (ev.type === 'assistant/message' && ev.data) {
-      const t = extractText(ev.data.content);
+      const t = extractText(ev.data.message?.content ?? ev.data.content);
       if (t) lastAssistant = t;
     }
   }

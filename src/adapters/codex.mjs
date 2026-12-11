@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { parseTitlePrefix } from '../title-utils.mjs';
 
 export const CODEX_DIR = path.join(os.homedir(), '.codex');
 export const CODEX_DB_PATH = path.join(CODEX_DIR, 'state_5.sqlite');
 export const CODEX_INDEX_PATH = path.join(CODEX_DIR, 'session_index.jsonl');
+const CODEX_ARCHIVED_DIR = path.join(CODEX_DIR, 'archived_sessions');
 
 function openDb(readOnly = true) {
   if (!fs.existsSync(CODEX_DB_PATH)) return null;
@@ -50,37 +52,74 @@ function stripWinLongPrefix(p) {
   return String(p || '').replace(/^\\\\\?\\/, '');
 }
 
-function parseRollout(filePath) {
-  filePath = stripWinLongPrefix(filePath);
+function cleanCodexUserText(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('# AGENTS.md') || s.startsWith('<environment_context>') || s.startsWith('<turn_aborted>')) return '';
+  // Strip Codex desktop clipboard/file attachment preamble if followed by actual request
+  if (/^#\s*Files mentioned by the user:/i.test(s)) {
+    const stripped = s
+      .replace(/^#\s*Files mentioned by the user:[\s\S]*?(?=\n(?![#\s-]|codex-clipboard)[^\n]+)/i, '')
+      .trim();
+    if (stripped && !/^##\s*codex-clipboard/i.test(stripped)) s = stripped;
+  }
+  return s.trim();
+}
+
+function resolveRolloutPath(rawPath, sessionId) {
+  const clean = stripWinLongPrefix(rawPath);
+  if (clean && fs.existsSync(clean)) return clean;
+  if (sessionId && fs.existsSync(CODEX_ARCHIVED_DIR)) {
+    try {
+      for (const f of fs.readdirSync(CODEX_ARCHIVED_DIR)) {
+        if (f.includes(sessionId)) return path.join(CODEX_ARCHIVED_DIR, f);
+      }
+    } catch {}
+  }
+  return clean;
+}
+
+function parseRollout(filePath, sessionId = '') {
+  filePath = resolveRolloutPath(filePath, sessionId);
   const userMessages = [];
   let lastAssistant = '';
   if (!filePath || !fs.existsSync(filePath)) return { userMessages, lastAssistant };
 
   const st = fs.statSync(filePath);
-  const maxBytes = 512 * 1024;
   let lines;
-  if (st.size <= maxBytes * 2) {
-    lines = fs.readFileSync(filePath, 'utf8').split('\n').filter(Boolean);
+  if (filePath.endsWith('.zst') || filePath.endsWith('.zstd')) {
+    try {
+      lines = zlib.zstdDecompressSync(fs.readFileSync(filePath)).toString('utf8').split('\n');
+    } catch {
+      return { userMessages, lastAssistant };
+    }
+  } else if (st.size <= 24 * 1024 * 1024) {
+    lines = fs.readFileSync(filePath, 'utf8').split('\n');
   } else {
+    const maxBytes = 1024 * 1024;
     const fd = fs.openSync(filePath, 'r');
     try {
       const h = Buffer.alloc(maxBytes);
       const t = Buffer.alloc(maxBytes);
       fs.readSync(fd, h, 0, maxBytes, 0);
       fs.readSync(fd, t, 0, maxBytes, Math.max(0, st.size - maxBytes));
-      lines = [...h.toString('utf8').split('\n').slice(0, -1), ...t.toString('utf8').split('\n').slice(1)].filter(Boolean);
+      lines = [...h.toString('utf8').split('\n').slice(0, -1), ...t.toString('utf8').split('\n').slice(1)];
     } finally {
       fs.closeSync(fd);
     }
   }
 
   for (const line of lines) {
+    if (!line) continue;
+    if (!line.includes('user_message') && !line.includes('agent_message') && !line.includes('response_item')) {
+      continue;
+    }
     let o;
     try { o = JSON.parse(line); } catch { continue; }
     if (o.type === 'event_msg' && o.payload) {
       if (o.payload.type === 'user_message' && typeof o.payload.message === 'string') {
-        const msg = o.payload.message.trim();
-        if (msg && !msg.startsWith('# AGENTS.md instructions')) userMessages.push(msg);
+        const msg = cleanCodexUserText(o.payload.message);
+        if (msg) userMessages.push(msg);
       } else if (o.payload.type === 'agent_message' && typeof o.payload.message === 'string') {
         const msg = o.payload.message.trim();
         if (msg) lastAssistant = msg;
@@ -88,8 +127,9 @@ function parseRollout(filePath) {
     } else if (o.type === 'response_item' && o.payload?.type === 'message') {
       const role = o.payload.role;
       const text = extractTextBlocks(o.payload.content);
-      if (role === 'user' && text && !text.startsWith('# AGENTS.md') && !text.startsWith('<environment_context>')) {
-        if (!userMessages.includes(text)) userMessages.push(text);
+      if (role === 'user') {
+        const msg = cleanCodexUserText(text);
+        if (msg && !userMessages.includes(msg)) userMessages.push(msg);
       } else if (role === 'assistant' && text) {
         lastAssistant = text;
       }
@@ -148,9 +188,10 @@ export async function readContext(sessionId, hint = {}) {
   }
   const indexMap = readIndexMap();
   const rolloutPath = hint.transcriptPath || row?.rollout_path || '';
-  const { userMessages, lastAssistant } = parseRollout(rolloutPath);
+  const { userMessages, lastAssistant } = parseRollout(rolloutPath, sessionId);
   if (userMessages.length === 0 && row?.first_user_message) {
-    userMessages.push(row.first_user_message);
+    const cleaned = cleanCodexUserText(row.first_user_message) || row.first_user_message;
+    userMessages.push(cleaned);
   }
   if (hint.prompt && (!userMessages.length || userMessages[userMessages.length - 1] !== hint.prompt)) {
     userMessages.push(hint.prompt);

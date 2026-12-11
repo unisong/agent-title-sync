@@ -20,7 +20,7 @@ function extractTextFromContent(content) {
 function isRealUserPrompt(obj, text) {
   if (!text) return false;
   if (obj.isMeta) return false;
-  if (/^<(?:local-command|command-name|command-message|system-reminder)/i.test(text)) return false;
+  if (/^<(?:local-command|command-name|command-message|command-args|system-reminder|system-message|task-notification|teammate-message)/i.test(text)) return false;
   return true;
 }
 
@@ -55,8 +55,11 @@ export function findTranscriptPath(sessionId, hintPath = '') {
   return '';
 }
 
-export function parseClaudeTranscript(filePath) {
-  const lines = readHeadTailLines(filePath);
+export function parseClaudeTranscript(filePath, { fullScan = false } = {}) {
+  const st = fs.statSync(filePath);
+  const lines = fullScan && st.size <= 64 * 1024 * 1024
+    ? fs.readFileSync(filePath, 'utf8').split('\n')
+    : readHeadTailLines(filePath);
   let sessionId = path.basename(filePath, '.jsonl');
   let cwd = '';
   let customTitle = '';
@@ -66,6 +69,17 @@ export function parseClaudeTranscript(filePath) {
   let lastAssistant = '';
 
   for (const line of lines) {
+    if (!line) continue;
+    if (
+      fullScan &&
+      !line.includes('"user"') &&
+      !line.includes('"assistant"') &&
+      !line.includes('custom-title') &&
+      !line.includes('ai-title') &&
+      !line.includes('"summary"')
+    ) {
+      continue;
+    }
     let obj;
     try { obj = JSON.parse(line); } catch { continue; }
     if (obj.sessionId && typeof obj.sessionId === 'string') sessionId = obj.sessionId;
@@ -148,7 +162,7 @@ export async function readContext(sessionId, hint = {}) {
       cwd: hint.cwd || '',
     };
   }
-  const parsed = parseClaudeTranscript(fp);
+  const parsed = parseClaudeTranscript(fp, { fullScan: true });
   const userMessages = [...parsed.userMessages];
   if (hint.prompt && (!userMessages.length || userMessages[userMessages.length - 1] !== hint.prompt)) {
     userMessages.push(hint.prompt);
