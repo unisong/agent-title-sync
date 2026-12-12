@@ -57,7 +57,12 @@ async function requestConversation(ep, method, payload, timeoutMs) {
   return resp.json();
 }
 
-async function callConversationService(method, payload) {
+function conversationTitle(conversation) {
+  const title = conversation.annotations?.title;
+  return { rawTitle: title || conversation.state?.summary || '', titleSource: title ? 'unknown' : 'automatic' };
+}
+
+async function callConversationService(method, payload, expectedTitle) {
   const write = method === 'UpdateConversation';
   let failure;
   for (const ep of endpointCandidates()) {
@@ -66,12 +71,16 @@ async function callConversationService(method, payload) {
     try {
       if (write) {
         const found = await requestConversation(ep, 'GetConversation', { conversationId: payload.conversationId }, timeout);
-        if ((found?.conversation || found)?.id !== payload.conversationId) throw new Error('Conversation ID mismatch');
+        const conversation = found?.conversation || found;
+        if (conversation?.id !== payload.conversationId) throw new Error('Conversation ID mismatch');
+        if (expectedTitle !== undefined && conversationTitle(conversation).rawTitle !== expectedTitle) {
+          throw Object.assign(new Error('Title changed before write'), { titleChanged: true });
+        }
       } else {
         result = await requestConversation(ep, method, payload, payload.pageSize === 1 ? timeout : 15000);
       }
     } catch (err) {
-      if (err.status && ![401, 403, 404].includes(err.status)) throw err;
+      if (err.titleChanged || (err.status && ![401, 403, 404].includes(err.status))) throw err;
       if (!failure?.status || err.status === 404) failure = err;
       continue;
     }
@@ -181,7 +190,7 @@ export async function listSessions({ limit = 30 } = {}) {
       if (!pageToken || batch.length === 0) break;
     }
     return convs.slice(0, maxTotal).map((c) => {
-      const title = c.annotations?.title || c.state?.summary || '';
+      const { rawTitle: title, titleSource } = conversationTitle(c);
       const { status: prefixStatus, coreTitle } = parseTitlePrefix(title);
       const runState = c.state?.runState || '';
       const inferredStatus = runState === 'RUN_STATE_RUNNING' ? 'running' : prefixStatus || '';
@@ -189,6 +198,7 @@ export async function listSessions({ limit = 30 } = {}) {
         agent: 'antigravity',
         id: c.id,
         title,
+        titleSource,
         coreTitle,
         status: inferredStatus,
         cwd: '',
@@ -294,17 +304,17 @@ function resolveCompactTranscriptPath(hintPath, sessionId) {
   return defaultCompact;
 }
 
+export async function readTitle(sessionId) {
+  const { result } = await callConversationService('GetConversation', { conversationId: sessionId });
+  const conversation = result?.conversation || result;
+  if (conversation?.id !== sessionId) throw new Error('Conversation ID mismatch');
+  return { ...conversationTitle(conversation), summary: conversation.state?.summary || '' };
+}
+
 export async function readContext(sessionId, hint = {}) {
-  let rawTitle = hint.currentTitle || '';
-  let summary = '';
-  try {
-    const { result: res } = await callConversationService('GetConversation', { conversationId: sessionId });
-    const c = res?.conversation || res;
-    if (c) {
-      rawTitle = c.annotations?.title || c.state?.summary || rawTitle;
-      summary = c.state?.summary || '';
-    }
-  } catch {}
+  const { rawTitle, titleSource, summary, offline } = await readTitle(sessionId).catch(() => ({
+    rawTitle: '', titleSource: 'unknown', offline: true,
+  }));
 
   const tPath = resolveCompactTranscriptPath(hint.transcriptPath, sessionId);
   const { userMessages, lastAssistant } = parseAgyTranscript(tPath);
@@ -317,6 +327,8 @@ export async function readContext(sessionId, hint = {}) {
   return {
     sessionId,
     rawTitle,
+    titleSource,
+    offline,
     userMessages,
     assistantMessage: lastAssistant,
     cwd: hint.cwd || '',
@@ -324,15 +336,15 @@ export async function readContext(sessionId, hint = {}) {
   };
 }
 
-export async function writeTitle(sessionId, newTitle) {
+export async function writeTitle(sessionId, newTitle, hint = {}) {
   if (!sessionId) return { ok: false, error: 'Missing Antigravity conversationId' };
   try {
     await callConversationService('UpdateConversation', {
       conversationId: sessionId,
       annotations: { title: newTitle },
-    });
+    }, hint.expectedTitle);
     return { ok: true };
   } catch (err) {
-    return { ok: false, error: String(err.message || err) };
+    return { ok: false, error: String(err.message || err), titleChanged: err.titleChanged };
   }
 }

@@ -6,11 +6,13 @@ import {
 } from '../src/config.mjs';
 import {
   parseTitlePrefix,
+  resolveTitleProtection,
   composeTitle,
   extractFallbackCoreTitle,
   needsChineseRetitle,
   heuristicInferFinalState,
 } from '../src/title-utils.mjs';
+import { dshTitleSource } from '../src/adapters/dsh.mjs';
 import { summarizeTitleAndState } from '../src/llm.mjs';
 
 export const name = 'dsh-agent-title-sync';
@@ -45,13 +47,32 @@ function collectMessagesFromLog(session) {
 export function apply(ctx) {
   const inflight = new Map();
 
-  function safeRename(session, newTitle) {
-    if (!newTitle) return false;
+  function currentTitle(session, record) {
+    const snapshot = ctx.sessionTitle.get(session);
+    const rawTitle = snapshot?.title || '';
+    const protection = resolveTitleProtection(record, { rawTitle, titleSource: dshTitleSource(snapshot) });
+    return { rawTitle, ...protection };
+  }
+
+  function writeTitle(session, current, status, core, cfg, extra = {}) {
+    const finalTitle = composeTitle(status, core, cfg, cfg.agents.dsh.statusPrefix !== false, current.locked);
+    if (!finalTitle) return false;
     try {
       if (ctx.sessions.get(session.id) !== session) return false;
-      const current = ctx.sessionTitle.get(session)?.title || '';
-      if (current === newTitle) return true;
-      ctx.sessionTitle.rename(session, newTitle);
+      if ((ctx.sessionTitle.get(session)?.title || '') !== current.rawTitle) return false;
+      const limit = ctx.sessionTitle.config?.maxTitleBytes;
+      if (current.locked && limit && Buffer.byteLength(finalTitle) > limit) return false;
+      if (current.rawTitle !== finalTitle) ctx.sessionTitle.rename(session, finalTitle);
+      const written = parseTitlePrefix(finalTitle).coreTitle;
+      upsertSessionRecord('dsh', session.id, {
+        ...extra,
+        coreTitle: current.locked ? core : written,
+        lastWrittenCore: current.locked ? core : written,
+        lastWrittenTitle: finalTitle,
+        locked: current.locked,
+        unlockedCore: undefined,
+        status,
+      });
       return true;
     } catch {
       return false;
@@ -60,7 +81,7 @@ export function apply(ctx) {
 
   async function refineInBackground(session, eventKind, turnCount) {
     const sid = session.id;
-    const rev = (inflight.get(sid) || 0) + 1;
+    const rev = Symbol();
     inflight.set(sid, rev);
 
     try {
@@ -101,20 +122,16 @@ export function apply(ctx) {
       if (!core) core = extractFallbackCoreTitle(userMessages[0], cfg.llm.maxTitleChars);
 
       let status = eventKind === 'start' ? 'running' : eventKind === 'error' ? 'error' : llmRes.state || heuristicInferFinalState(lastAssistant, 'stop');
-      const latestRec = getSessionRecord('dsh', sid);
+      const latestRec = getSessionRecord('dsh', sid) || {};
       if (eventKind === 'start' && latestRec?.status && latestRec.status !== 'running') {
         status = latestRec.status;
       }
 
-      const finalTitle = composeTitle(status, core, cfg, agentCfg.statusPrefix !== false);
-      const ok = safeRename(session, finalTitle);
-      upsertSessionRecord('dsh', sid, {
-        coreTitle: core,
-        lastWrittenCore: core,
-        lastWrittenTitle: finalTitle,
-        status,
+      const current = currentTitle(session, latestRec);
+      if (current.locked) core = current.coreTitle;
+      const ok = writeTitle(session, current, status, core, cfg, {
         turnCount,
-        llmTitledTurn: llmRes.source === 'llm' ? turnCount : rec.llmTitledTurn || 0,
+        llmTitledTurn: !current.locked && llmRes.source === 'llm' ? turnCount : latestRec.llmTitledTurn || 0,
         cwd: session.header?.cwd || rec.cwd || '',
       });
       appendEventLog({
@@ -125,7 +142,7 @@ export function apply(ctx) {
         model: llmRes.model,
         latencyMs: llmRes.latencyMs,
         status,
-        title: finalTitle,
+        title: ctx.sessionTitle.get(session)?.title,
         ok,
         error: llmRes.error,
       });
@@ -137,6 +154,8 @@ export function apply(ctx) {
         action: 'dsh-plugin-error',
         error: String(err?.message || err),
       });
+    } finally {
+      if (inflight.get(sid) === rev) inflight.delete(sid);
     }
   }
 
@@ -152,37 +171,23 @@ export function apply(ctx) {
         const promptText = extractText(event.data.content);
         if (!promptText) return;
         const rec = getSessionRecord('dsh', sid) || {};
-        const currentRaw = ctx.sessionTitle.get(session)?.title || '';
-        const parsed = parseTitlePrefix(currentRaw);
-
-        // Detect manual rename
-        let locked = Boolean(rec.locked);
-        let core = rec.coreTitle || '';
-        if (parsed.coreTitle && rec.lastWrittenCore && parsed.coreTitle !== rec.lastWrittenCore && !needsChineseRetitle(parsed.coreTitle)) {
-          core = parsed.coreTitle;
-          locked = true;
-        }
+        inflight.delete(sid);
+        const current = currentTitle(session, rec);
+        let core = current.locked ? current.coreTitle : rec.coreTitle || '';
         if (!core) {
-          core = !needsChineseRetitle(parsed.coreTitle)
-            ? parsed.coreTitle
+          core = !needsChineseRetitle(current.coreTitle)
+            ? current.coreTitle
             : extractFallbackCoreTitle(promptText, cfg.llm.maxTitleChars);
         }
 
         const turnCount = (rec.turnCount || 0) + 1;
-        const runningTitle = composeTitle('running', core, cfg, agentCfg.statusPrefix !== false);
-        upsertSessionRecord('dsh', sid, {
-          coreTitle: core,
-          lastWrittenCore: core,
-          lastWrittenTitle: runningTitle,
-          status: 'running',
-          locked,
+        const ok = writeTitle(session, current, 'running', core, cfg, {
           turnCount,
           cwd: session.header?.cwd || rec.cwd || '',
         });
-        safeRename(session, runningTitle);
 
         const turns = Array.isArray(cfg.llm?.retitleOnTurns) ? cfg.llm.retitleOnTurns : [1, 3];
-        if (!locked && (needsChineseRetitle(core) || turns.includes(turnCount))) {
+        if (ok && !current.locked && (needsChineseRetitle(core) || turns.includes(turnCount))) {
           void refineInBackground(session, 'start', turnCount);
         }
       } else if (event.type === 'turn/end') {
@@ -190,14 +195,11 @@ export function apply(ctx) {
         const isErr = /error|abort|cancel|fail|max/i.test(reasonKind);
         const rec = getSessionRecord('dsh', sid) || {};
         const turnCount = rec.turnCount || 1;
-        const currentRaw = ctx.sessionTitle.get(session)?.title || '';
-        const core = rec.coreTitle || parseTitlePrefix(currentRaw).coreTitle;
-
         if (isErr) {
-          const errTitle = composeTitle('error', core || '对话任务', cfg, agentCfg.statusPrefix !== false);
-          upsertSessionRecord('dsh', sid, { status: 'error', lastWrittenTitle: errTitle });
-          safeRename(session, errTitle);
-          appendEventLog({ agent: 'dsh', sessionId: sid, event: 'error', action: 'dsh-live-error', title: errTitle, ok: true });
+          inflight.delete(sid);
+          const current = currentTitle(session, rec);
+          const ok = writeTitle(session, current, 'error', current.coreTitle || rec.coreTitle || '对话任务', cfg);
+          appendEventLog({ agent: 'dsh', sessionId: sid, event: 'error', action: 'dsh-live-error', title: ctx.sessionTitle.get(session)?.title, ok });
         } else {
           // Immediately mark done or refine via LLM for done vs waiting + clean Chinese
           void refineInBackground(session, 'stop', turnCount);

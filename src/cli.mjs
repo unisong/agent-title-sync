@@ -4,6 +4,7 @@ import {
   loadConfig,
   updateConfig,
   readEventLogs,
+  appendEventLog,
   saveAgyEndpoint,
 } from './config.mjs';
 import {
@@ -178,7 +179,8 @@ async function main() {
     try {
       const out = await handleHookEvent(agent, event, payload);
       process.stdout.write(JSON.stringify(out || {}) + '\n');
-    } catch {
+    } catch (err) {
+      appendEventLog({ agent, event, action: 'hook', ok: false, error: err.message });
       const fallback =
         agent === 'antigravity' && String(event).toLowerCase() === 'stop'
           ? { decision: '' }
@@ -270,7 +272,6 @@ async function main() {
       limit: flags.limit !== undefined ? Number(flags.limit) : flags.all ? 0 : 10,
       dryRun: !flags.apply,
       onlyNeedsFix: flags.all ? false : true,
-      includeLocked: Boolean(flags['include-locked']),
       concurrency: Number(flags.concurrency || 6),
       onProgress: (p) => process.stderr.write(`[${p.stage}] ${p.done}/${p.total}\n`),
     });

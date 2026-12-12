@@ -80,7 +80,7 @@ export function defaultConfig() {
     },
     agents: {
       claude: { enabled: true, autoRename: true, statusPrefix: true },
-      codex: { enabled: true, autoRename: true, statusPrefix: true },
+      codex: { enabled: true, autoRename: true, statusPrefix: true, desktopSync: false },
       antigravity: { enabled: true, autoRename: true, statusPrefix: true },
       opencode: { enabled: true, autoRename: true, statusPrefix: true },
       cursor: { enabled: true, autoRename: true, statusPrefix: true },

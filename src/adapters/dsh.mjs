@@ -59,13 +59,20 @@ function extractDshBlocks(content) {
     .trim();
 }
 
+export function dshTitleSource(snapshot) {
+  if (!snapshot?.title) return 'automatic';
+  const kind = snapshot.source?.kind;
+  if (kind === 'user') return 'manual';
+  return kind === 'provider' || kind === 'fallback' ? 'automatic' : 'unknown';
+}
+
 export function parseDshSessionFile(filePath) {
   const raw = fs.readFileSync(filePath);
   const text = decompressZstdFrames(raw);
   const lines = text.split('\n').filter(Boolean);
   let sessionId = path.basename(path.dirname(filePath));
   let cwd = '';
-  let latestTitle = '';
+  let latestTitle;
   let maxSeq = -1;
   let lastTurnEvent = '';
   let lastTurnReason = '';
@@ -80,7 +87,7 @@ export function parseDshSessionFile(filePath) {
       if (o.id) sessionId = o.id;
       if (o.cwd) cwd = o.cwd;
     } else if (o.type === 'session/title' && o.data?.title) {
-      latestTitle = String(o.data.title);
+      latestTitle = o.data;
     } else if (o.type === 'user/message' && o.data?.source?.kind === 'user') {
       const txt = extractDshBlocks(o.data.content ?? o.data.message?.content);
       if (txt) userMessages.push(txt);
@@ -98,7 +105,8 @@ export function parseDshSessionFile(filePath) {
   return {
     sessionId,
     cwd,
-    rawTitle: latestTitle || (userMessages[0] ? userMessages[0].slice(0, 60) : ''),
+    rawTitle: latestTitle?.title || (userMessages[0] ? userMessages[0].slice(0, 60) : ''),
+    titleSource: dshTitleSource(latestTitle),
     maxSeq,
     lastTurnEvent,
     lastTurnReason,
@@ -137,6 +145,7 @@ export async function listSessions({ limit = 30 } = {}) {
         agent: 'dsh',
         id: parsed.sessionId,
         title: parsed.rawTitle,
+        titleSource: parsed.titleSource,
         coreTitle,
         status,
         cwd: parsed.cwd,
@@ -167,6 +176,7 @@ export async function readContext(sessionId, hint = {}) {
   return {
     sessionId: parsed.sessionId,
     rawTitle: parsed.rawTitle,
+    titleSource: parsed.titleSource,
     userMessages,
     assistantMessage: parsed.lastAssistant,
     turnError: Boolean(parsed.lastTurnEvent === 'turn/end' && /error|abort|cancel|fail|max/i.test(parsed.lastTurnReason || '')),
@@ -180,6 +190,9 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
   if (!fp) return { ok: false, error: `DSH session file not found for ${sessionId}` };
   try {
     const parsed = parseDshSessionFile(fp);
+    if (hint.expectedTitle !== undefined && parsed.rawTitle !== hint.expectedTitle) {
+      return { ok: false, titleChanged: true, error: 'Title changed before write' };
+    }
     const evt = {
       type: 'session/title',
       seq: parsed.maxSeq + 1,

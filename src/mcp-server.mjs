@@ -7,6 +7,7 @@ import {
 } from './config.mjs';
 import {
   listAllSessions,
+  getDesktopSync,
   renameSession,
   lockSession,
   regenerateSingleSession,
@@ -178,7 +179,9 @@ async function executeTool(name, args = {}) {
         query: args.query || '',
         limit: Number(args.limit || 25),
       });
-      return { count: sessions.length, sessions };
+      const desktopSync = args.agent === 'codex' && sessions.some(session => session.id === args.query)
+        ? await getDesktopSync(args.query) : undefined;
+      return { count: sessions.length, sessions, desktopSync };
     }
     case 'title_rename': {
       if (args.regenerate) {

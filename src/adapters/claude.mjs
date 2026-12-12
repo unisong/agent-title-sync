@@ -43,6 +43,40 @@ function readHeadTailLines(filePath, maxBytes = 512 * 1024) {
   }
 }
 
+function readLatestTitles(filePath, size) {
+  const fd = fs.openSync(filePath, 'r');
+  const found = {};
+  try {
+    const chunk = Buffer.alloc(512 * 1024);
+    let partial = Buffer.alloc(0);
+    let offset = size;
+    while (offset > 0) {
+      const length = Math.min(offset, chunk.length);
+      offset -= length;
+      const bytes = fs.readSync(fd, chunk, 0, length, offset);
+      const data = Buffer.concat([chunk.subarray(0, bytes), partial]);
+      const start = offset ? data.indexOf(10) + 1 : 0;
+      partial = offset ? data.subarray(0, start || data.length) : null;
+      if ((offset && !start) || (!data.includes('custom-title') && !data.includes('ai-title') && !data.includes('"summary"'))) continue;
+      for (const line of data.subarray(start).toString('utf8').split('\n').reverse()) {
+        if (!/custom-title|ai-title|"summary"/.test(line)) continue;
+        try {
+          const record = JSON.parse(line);
+          if (record.type === 'custom-title' && typeof record.customTitle === 'string') {
+            found.customTitle ??= record.customTitle;
+            if (found.customTitle) return found;
+          }
+          if (record.type === 'ai-title' && typeof record.aiTitle === 'string') found.aiTitle ??= record.aiTitle;
+          if (record.type === 'summary' && typeof record.summary === 'string') found.summary ??= record.summary;
+        } catch {}
+      }
+    }
+    return found;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function findTranscriptPath(sessionId, hintPath = '') {
   if (hintPath && fs.existsSync(hintPath)) return hintPath;
   if (!sessionId || !fs.existsSync(CLAUDE_PROJECTS_DIR)) return '';
@@ -99,11 +133,15 @@ export function parseClaudeTranscript(filePath, { fullScan = false } = {}) {
     }
   }
 
+  if (st.size > (fullScan ? 64 : 1) * 1024 * 1024) {
+    ({ customTitle = '', aiTitle = '', summary = '' } = readLatestTitles(filePath, st.size));
+  }
   const rawTitle = customTitle || aiTitle || summary || (userMessages[0] ? userMessages[0].slice(0, 60) : '');
   return {
     sessionId,
     cwd,
     rawTitle,
+    titleSource: customTitle ? 'manual' : 'automatic',
     customTitle,
     userMessages,
     lastAssistant,
@@ -140,6 +178,7 @@ export async function listSessions({ limit = 30 } = {}) {
         agent: 'claude',
         id: parsed.sessionId,
         title: parsed.rawTitle,
+        titleSource: parsed.titleSource,
         coreTitle,
         status,
         cwd: parsed.cwd,
@@ -149,6 +188,13 @@ export async function listSessions({ limit = 30 } = {}) {
     } catch {}
   }
   return out;
+}
+
+export function readTitle(sessionId, hint = {}) {
+  const fp = findTranscriptPath(sessionId, hint.transcriptPath);
+  if (!fp) throw new Error(`Claude transcript not found for ${sessionId}`);
+  const { rawTitle, titleSource } = parseClaudeTranscript(fp);
+  return { rawTitle, titleSource };
 }
 
 export async function readContext(sessionId, hint = {}) {
@@ -170,6 +216,7 @@ export async function readContext(sessionId, hint = {}) {
   return {
     sessionId: parsed.sessionId,
     rawTitle: parsed.rawTitle,
+    titleSource: parsed.titleSource,
     userMessages,
     assistantMessage: parsed.lastAssistant,
     cwd: parsed.cwd || hint.cwd || '',
@@ -181,6 +228,9 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
   const fp = findTranscriptPath(sessionId, hint.transcriptPath);
   if (!fp) {
     return { ok: false, error: `Claude transcript not found for ${sessionId}` };
+  }
+  if (hint.expectedTitle !== undefined && readTitle(sessionId, hint).rawTitle !== hint.expectedTitle) {
+    return { ok: false, titleChanged: true, error: 'Title changed before write' };
   }
   const record = JSON.stringify({
     type: 'custom-title',

@@ -33,8 +33,28 @@ export function getPrefixForStatus(status, config) {
   return map[status] || presets[status] || '';
 }
 
-export function composeTitle(status, coreTitle, config, usePrefix = true) {
-  const cleanedCore = sanitizeCoreTitle(coreTitle, config?.llm?.maxTitleChars || 22);
+export function resolveTitleProtection(record, { rawTitle, titleSource } = {}, { fresh = false } = {}) {
+  const live = String(rawTitle ?? '');
+  const previous = record?.lastWrittenCore || '';
+  const ownTitle = live && live === record?.lastWrittenTitle;
+  const previousPrefix = previous && record?.lastWrittenTitle?.endsWith(previous)
+    ? record.lastWrittenTitle.slice(0, -previous.length) : '';
+  let core = live;
+  if (previous && (ownTitle || record?.desktopPrefixes?.some(prefix => live === `${prefix} ${previous}`))) core = previous;
+  else if (previousPrefix && live.startsWith(previousPrefix)) core = live.slice(previousPrefix.length) || live;
+  else if (titleSource === 'automatic') core = parseTitlePrefix(live).coreTitle || live;
+  const automatic = titleSource === 'automatic' || (fresh && titleSource === 'prompt');
+  const changed = core && core !== (record?.unlockedCore ?? previous);
+  const locked = Boolean(record?.locked || (changed && !automatic));
+  const saved = record?.coreTitle || previous || '';
+  return {
+    locked,
+    coreTitle: locked ? (automatic && saved ? saved : core || saved) : saved || core,
+  };
+}
+
+export function composeTitle(status, coreTitle, config, usePrefix = true, preserve = false) {
+  const cleanedCore = preserve ? String(coreTitle || '') : sanitizeCoreTitle(coreTitle, config?.llm?.maxTitleChars || 22);
   if (!cleanedCore) return '';
   if (!usePrefix || !status || status === 'none') return cleanedCore;
   const prefix = getPrefixForStatus(status, config);
@@ -143,7 +163,8 @@ export function extractFallbackCoreTitle(userText, maxChars = 16) {
     .trim();
 
   // Strip polite openings
-  s = s.replace(/^(你好|您好|请问|麻烦|帮我|帮忙|请你|请帮我|我想|我要|能不能|可以帮我|看一下|看看|试一下)[，,、\s]*/u, '');
+  const request = s.replace(/^(你好|您好|请问|麻烦|帮我|帮忙|请你|请帮我|我想|我要|能不能|可以帮我|看一下|看看|试一下)[，,、\s]*/u, '');
+  if (request.length > 1) s = request;
   // Take first clause if long
   const firstClause = s.split(/[。！？!?\n]/)[0] || s;
   const cleaned = sanitizeCoreTitle(firstClause, maxChars);

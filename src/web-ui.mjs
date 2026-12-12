@@ -512,7 +512,7 @@ async function loadSessions() {
         <td>
           <div class="actions-cell">
             <button class="sm" onclick="promptRename('\${esc(s.agent)}','\${esc(s.id)}',decodeURIComponent('\${encodedCore}'))">改名</button>
-            <button class="sm" onclick="regenOne('\${esc(s.agent)}','\${esc(s.id)}',this)">AI重算</button>
+            <button class="sm" \${s.locked?'disabled title="请先解锁标题"':''} onclick="regenOne('\${esc(s.agent)}','\${esc(s.id)}',this)">AI重算</button>
             <button class="sm" title="\${s.locked?'已锁定文字，点击解锁':'未锁定，点击锁定防覆盖'}" onclick="toggleLock('\${esc(s.agent)}','\${esc(s.id)}',\${!s.locked})">\${lockIcon}</button>
           </div>
         </td>
@@ -524,7 +524,7 @@ async function loadSessions() {
 }
 
 async function promptRename(agent, id, currentCore) {
-  const next = prompt('请输入新的核心中文标题（将自动保留/附带状态前缀并锁定防覆盖）：', currentCore);
+  const next = prompt('输入新名称。保存后将锁定文字，只更新状态图标。', currentCore);
   if (next === null || !next.trim()) return;
   try {
     const res = await api('/api/sessions/rename', { method: 'POST', body: { agent, sessionId: id, title: next.trim(), lock: true } });
@@ -631,6 +631,7 @@ async function loadConfigUI() {
       <label class="check"><input type="checkbox" data-ag="\${k}" data-field="enabled" \${a.enabled?'checked':''}/> 启用</label>
       <label class="check"><input type="checkbox" data-ag="\${k}" data-field="autoRename" \${a.autoRename?'checked':''}/> 自动中文改名</label>
       <label class="check"><input type="checkbox" data-ag="\${k}" data-field="statusPrefix" \${a.statusPrefix?'checked':''}/> 状态前缀</label>
+      \${k === 'codex' ? \`<label class="check" title="向当前桌面会话提供同步提示，每轮开始和结束时可各调用一次查询和改名工具"><input type="checkbox" data-ag="codex" data-field="desktopSync" \${a.desktopSync?'checked':''}/> 桌面侧栏同步（额外工具调用）</label>\` : ''}
     </div>\`;
   }).join('');
 }
@@ -683,7 +684,7 @@ async function previewBackfill() {
         dryRun: true,
       },
     });
-    bfPreviewItems = res.items || [];
+    bfPreviewItems = (res.items || []).filter(item => item.ok && !item.skipped && item.newTitle);
     if (!bfPreviewItems.length) {
       box.innerHTML = '<div class="empty">没有需要清洗的历史会话标题。</div>';
       return;
@@ -719,7 +720,7 @@ async function applyBackfill() {
     try {
       const r = await api('/api/sessions/rename', {
         method: 'POST',
-        body: { agent: it.agent, sessionId: it.sessionId, title: it.newTitle, status: it.status, lock: false },
+        body: { agent: it.agent, sessionId: it.sessionId, title: it.newTitle, status: it.status, lock: false, expectedTitle: it.expectedTitle ?? it.oldTitle },
       });
       if (r.ok) ok++;
     } catch {}
@@ -842,7 +843,7 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
       }
       if (req.method === 'POST' && pathname === '/api/sessions/rename') {
         const b = await readJsonBody(req);
-        const r = await renameSession(b.agent, b.sessionId, b.title, { status: b.status, lock: b.lock });
+        const r = await renameSession(b.agent, b.sessionId, b.title, { status: b.status, lock: b.lock, expectedTitle: b.expectedTitle });
         return sendJson(res, 200, r);
       }
       if (req.method === 'POST' && pathname === '/api/sessions/lock') {

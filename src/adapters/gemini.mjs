@@ -25,8 +25,7 @@ function extractGeminiContent(msg) {
   return '';
 }
 
-function parseGeminiChat(filePath) {
-  const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+function parseGeminiChat(filePath, raw = JSON.parse(fs.readFileSync(filePath, 'utf8'))) {
   const sessionId = raw.sessionId || path.basename(filePath, '.json');
   const userMessages = [];
   let lastAssistant = '';
@@ -41,6 +40,7 @@ function parseGeminiChat(filePath) {
   return {
     sessionId,
     title,
+    titleSource: raw.title ? 'unknown' : 'automatic',
     userMessages,
     lastAssistant,
     updatedAt: raw.lastUpdated ? Date.parse(raw.lastUpdated) : fs.statSync(filePath).mtimeMs,
@@ -90,6 +90,7 @@ export async function listSessions({ limit = 30 } = {}) {
         agent: 'gemini',
         id: parsed.sessionId,
         title: parsed.title,
+        titleSource: parsed.titleSource,
         coreTitle,
         status,
         cwd: '',
@@ -99,6 +100,13 @@ export async function listSessions({ limit = 30 } = {}) {
     } catch {}
   }
   return out;
+}
+
+export function readTitle(sessionId, hint = {}) {
+  const fp = findGeminiChatFile(sessionId, hint.transcriptPath);
+  if (!fp) throw new Error(`Gemini CLI session not found for ${sessionId}`);
+  const { title, titleSource } = parseGeminiChat(fp);
+  return { rawTitle: title, titleSource };
 }
 
 export async function readContext(sessionId, hint = {}) {
@@ -120,6 +128,7 @@ export async function readContext(sessionId, hint = {}) {
   return {
     sessionId: parsed.sessionId,
     rawTitle: parsed.title,
+    titleSource: parsed.titleSource,
     userMessages,
     assistantMessage: parsed.lastAssistant,
     cwd: hint.cwd || '',
@@ -132,6 +141,9 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
   if (!fp) return { ok: false, error: `Gemini CLI session not found for ${sessionId}` };
   try {
     const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    if (hint.expectedTitle !== undefined && parseGeminiChat(fp, raw).title !== hint.expectedTitle) {
+      return { ok: false, titleChanged: true, error: 'Title changed before write' };
+    }
     raw.title = newTitle;
     raw.summary = newTitle;
     atomicWriteJson(fp, raw);

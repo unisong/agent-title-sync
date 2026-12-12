@@ -118,6 +118,7 @@ export async function listSessions({ limit = 30 } = {}) {
           variant: root.variant,
           id: r.id,
           title: displayTitle,
+          titleSource: r.custom_title ? 'manual' : 'automatic',
           coreTitle,
           status: mappedStatus,
           cwd: r.cwd || '',
@@ -135,65 +136,71 @@ export async function listSessions({ limit = 30 } = {}) {
   return all.slice(0, limit);
 }
 
-export async function readContext(sessionId, hint = {}) {
+export function readTitle(sessionId, hint = {}) {
   const roots = getWorkbuddyRoots(true);
   for (const root of roots) {
+    if (hint.variant && hint.variant !== root.variant) continue;
     const db = openWbDb(root.dir, true);
     if (!db) continue;
-    let row = null;
     try {
-      row = db.prepare('SELECT id, cwd, title, custom_title, status FROM sessions WHERE id = ?').get(sessionId);
-    } catch {}
-    finally {
+      const row = db.prepare('SELECT cwd, title, custom_title FROM sessions WHERE id = ?').get(sessionId);
+      if (!row) continue;
+      return {
+        variant: root.variant,
+        rawTitle: row.custom_title || row.title || '',
+        titleSource: row.custom_title ? 'manual' : 'automatic',
+        cwd: row.cwd || hint.cwd || '',
+        transcriptPath: findWbTranscript(root.dir, sessionId, hint.transcriptPath),
+      };
+    } catch (error) {
+      if (hint.variant || !/no such (column|table)/i.test(error.message)) throw error;
+    } finally {
       db.close();
     }
-    if (row) {
-      const fp = findWbTranscript(root.dir, sessionId, hint.transcriptPath);
-      const { userMessages, lastAssistant } = parseWbTranscript(fp);
-      if (hint.prompt && (!userMessages.length || userMessages[userMessages.length - 1] !== hint.prompt)) {
-        userMessages.push(hint.prompt);
-      }
-      return {
-        sessionId,
-        variant: root.variant,
-        rawTitle: row.custom_title || row.title || hint.currentTitle || '',
-        userMessages,
-        assistantMessage: lastAssistant,
-        cwd: row.cwd || hint.cwd || '',
-        transcriptPath: fp,
-      };
-    }
   }
-  // Fallback if session hasn't flushed to DB yet
-  const fp = hint.transcriptPath || '';
-  const { userMessages, lastAssistant } = parseWbTranscript(fp);
+  throw new Error(`WorkBuddy session ${sessionId} not found in DB`);
+}
+
+export async function readContext(sessionId, hint = {}) {
+  let context;
+  try {
+    context = readTitle(sessionId, hint);
+  } catch {
+    context = { rawTitle: hint.currentTitle || '', cwd: hint.cwd || '', transcriptPath: hint.transcriptPath || '' };
+  }
+  const { userMessages, lastAssistant } = parseWbTranscript(context.transcriptPath);
   if (hint.prompt && (!userMessages.length || userMessages[userMessages.length - 1] !== hint.prompt)) {
     userMessages.push(hint.prompt);
   }
   return {
     sessionId,
-    rawTitle: hint.currentTitle || '',
+    ...context,
     userMessages,
     assistantMessage: lastAssistant,
-    cwd: hint.cwd || '',
-    transcriptPath: fp,
   };
 }
 
-export async function writeTitle(sessionId, newTitle) {
+export async function writeTitle(sessionId, newTitle, hint = {}) {
   if (!sessionId) return { ok: false, error: 'Missing WorkBuddy sessionId' };
   const roots = getWorkbuddyRoots(true);
   let updated = false;
   const errors = [];
 
   for (const root of roots) {
+    if (hint.variant && hint.variant !== root.variant) continue;
     const db = openWbDb(root.dir, false);
     if (!db) continue;
     try {
-      const info = db
-        .prepare('UPDATE sessions SET custom_title = ?, title = ? WHERE id = ?')
-        .run(newTitle, newTitle, sessionId);
-      if (info.changes > 0) updated = true;
+      const info = db.prepare(`UPDATE sessions SET custom_title = ?, title = ? WHERE id = ?
+          AND (? IS NULL OR COALESCE(NULLIF(custom_title, ''), title, '') = ?)`)
+        .run(newTitle, newTitle, sessionId, hint.expectedTitle ?? null, hint.expectedTitle ?? null);
+      if (!info.changes && hint.expectedTitle !== undefined && db.prepare('SELECT 1 FROM sessions WHERE id = ?').get(sessionId)) {
+        return { ok: false, titleChanged: true, error: 'Title changed before write' };
+      }
+      if (info.changes > 0) {
+        updated = true;
+        if (hint.expectedTitle !== undefined) break;
+      }
     } catch (err) {
       errors.push(`${root.variant}: ${err.message}`);
     } finally {

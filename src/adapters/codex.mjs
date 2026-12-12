@@ -2,18 +2,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { getSessionRecord } from '../config.mjs';
 import { parseTitlePrefix } from '../title-utils.mjs';
 import { decompressZstdFrames } from './dsh.mjs';
 
-export const CODEX_DIR = path.join(os.homedir(), '.codex');
+export const CODEX_DIR = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 export const CODEX_DB_PATH = path.join(CODEX_DIR, 'state_5.sqlite');
 export const CODEX_INDEX_PATH = path.join(CODEX_DIR, 'session_index.jsonl');
 const CODEX_ARCHIVED_DIR = path.join(CODEX_DIR, 'archived_sessions');
 
-function openDb(readOnly = true) {
+function openDb(readOnly = true, timeout = 5000) {
   if (!fs.existsSync(CODEX_DB_PATH)) return null;
   const db = new DatabaseSync(CODEX_DB_PATH, readOnly ? { readOnly: true } : {});
-  try { db.exec('PRAGMA busy_timeout = 5000'); } catch {}
+  try { db.exec(`PRAGMA busy_timeout = ${timeout}`); } catch {}
   return db;
 }
 
@@ -138,6 +139,44 @@ export function parseRollout(filePath, sessionId = '') {
   return { userMessages, lastAssistant };
 }
 
+function titleInfo(row, indexedName) {
+  const name = row?.name || indexedName;
+  const rawTitle = name || row?.title || row?.first_user_message || '';
+  const prompt = name && name === row?.first_user_message?.trim();
+  const needsSync = Boolean(name && (indexedName !== name || (row && !row.name)));
+  return { rawTitle, titleSource: !name ? 'automatic' : prompt ? 'prompt' : 'unknown', needsSync };
+}
+
+export function isDesktopThread(sessionId, transcriptPath) {
+  if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(sessionId)) return false;
+  if (process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE === 'Codex Desktop' && process.env.CODEX_THREAD_ID === sessionId) return true;
+  if (!transcriptPath) return false;
+  let descriptor;
+  try {
+    descriptor = fs.openSync(transcriptPath, 'r');
+    const buffer = Buffer.alloc(2048);
+    const length = fs.readSync(descriptor, buffer, 0, buffer.length, 0);
+    const meta = buffer.toString('utf8', 0, length).split('\n', 1)[0];
+    return meta.includes('"type":"session_meta"') && meta.includes(`"id":"${sessionId}"`) &&
+      meta.includes('"originator":"Codex Desktop"');
+  } catch {
+    return false;
+  } finally {
+    if (descriptor !== undefined) fs.closeSync(descriptor);
+  }
+}
+
+export function readTitle(sessionId, hint = {}) {
+  const db = openDb(true, hint.immediate ? 120 : 5000);
+  try {
+    const row = db?.prepare('SELECT * FROM threads WHERE id = ?').get(sessionId);
+    const info = titleInfo(row, readIndexMap().get(sessionId));
+    return { ...info, createdAt: row?.created_at * 1000 || 0 };
+  } finally {
+    db?.close();
+  }
+}
+
 export async function listSessions({ limit = 30 } = {}) {
   const db = openDb(true);
   if (!db) return [];
@@ -155,13 +194,14 @@ export async function listSessions({ limit = 30 } = {}) {
       .all(limit);
 
     return rows.map((r) => {
-      const displayTitle = r.name || indexMap.get(r.id) || r.title || r.first_user_message || '';
+      const { rawTitle: displayTitle, titleSource } = titleInfo(r, indexMap.get(r.id));
       const { status, coreTitle } = parseTitlePrefix(displayTitle);
       const ts = r.updated_at_ms || (r.updated_at ? r.updated_at * 1000 : Date.now());
       return {
         agent: 'codex',
         id: r.id,
         title: displayTitle,
+        titleSource,
         coreTitle,
         status,
         cwd: stripWinLongPrefix(r.cwd || ''),
@@ -196,10 +236,9 @@ export async function readContext(sessionId, hint = {}) {
   if (hint.prompt && (!userMessages.length || userMessages[userMessages.length - 1] !== hint.prompt)) {
     userMessages.push(hint.prompt);
   }
-  const rawTitle = row?.name || indexMap.get(sessionId) || row?.title || hint.currentTitle || '';
   return {
     sessionId,
-    rawTitle,
+    ...titleInfo(row, indexMap.get(sessionId)),
     userMessages,
     assistantMessage: lastAssistant,
     cwd: row?.cwd || hint.cwd || '',
@@ -207,52 +246,57 @@ export async function readContext(sessionId, hint = {}) {
   };
 }
 
-export async function writeTitle(sessionId, newTitle) {
+export async function writeTitle(sessionId, newTitle, hint = {}) {
   if (!sessionId) return { ok: false, error: 'Missing Codex sessionId' };
   const results = { index: false, db: false };
-  const errors = [];
-
-  // 1. Append to session_index.jsonl
+  let db;
   try {
-    fs.mkdirSync(CODEX_DIR, { recursive: true });
-    const entry = JSON.stringify({
-      id: sessionId,
-      thread_name: newTitle,
-      updated_at: new Date().toISOString(),
-    });
-    let needNl = false;
-    if (fs.existsSync(CODEX_INDEX_PATH)) {
-      const st = fs.statSync(CODEX_INDEX_PATH);
-      if (st.size > 0) {
-        const fd = fs.openSync(CODEX_INDEX_PATH, 'r');
-        const b = Buffer.alloc(1);
-        fs.readSync(fd, b, 0, 1, st.size - 1);
-        fs.closeSync(fd);
-        if (b[0] !== 0x0a) needNl = true;
+    db = openDb(false, hint.immediate ? 120 : 5000);
+    if (db) db.exec('BEGIN IMMEDIATE');
+    const row = db?.prepare('SELECT name,title,first_user_message FROM threads WHERE id = ?').get(sessionId);
+    const indexedName = readIndexMap().get(sessionId);
+    const { rawTitle } = titleInfo(row, indexedName);
+    const conflict = row?.name && indexedName && row.name !== indexedName &&
+      indexedName !== getSessionRecord('codex', sessionId)?.lastWrittenTitle;
+    if (hint.expectedTitle !== undefined && (rawTitle !== hint.expectedTitle || conflict)) {
+      return { ok: false, titleChanged: true, error: 'Title changed before write' };
+    }
+    if (row) {
+      if (hint.lifecycle && row.name !== newTitle && db.prepare('PRAGMA table_info(threads)').all().some(column => column.name === 'updated_at_ms')) {
+        const now = Date.now();
+        db.prepare(`UPDATE threads SET name = ?, updated_at = MAX(updated_at, ?),
+          updated_at_ms = MAX(COALESCE(updated_at_ms, 0), ?) WHERE id = ?`)
+          .run(newTitle, Math.floor(now / 1000), now, sessionId);
+      } else if (row.name !== newTitle) {
+        db.prepare('UPDATE threads SET name = ? WHERE id = ?').run(newTitle, sessionId);
       }
+      results.db = true;
     }
-    fs.appendFileSync(CODEX_INDEX_PATH, (needNl ? '\n' : '') + entry + '\n', 'utf8');
+    if (indexedName !== newTitle) appendIndex(sessionId, newTitle);
     results.index = true;
+    if (db) db.exec('COMMIT');
+    return { ok: true, ...results };
   } catch (err) {
-    errors.push(`index: ${err.message}`);
+    return { ok: false, error: err.message };
+  } finally {
+    db?.close();
   }
+}
 
-  // 2. Update threads.name in state_5.sqlite
-  const db = openDb(false);
-  if (db) {
+function appendIndex(sessionId, newTitle) {
+  fs.mkdirSync(CODEX_DIR, { recursive: true });
+  const entry = JSON.stringify({ id: sessionId, thread_name: newTitle, updated_at: new Date().toISOString() });
+  const size = fs.statSync(CODEX_INDEX_PATH, { throwIfNoEntry: false })?.size;
+  let needNewline = false;
+  if (size) {
+    const descriptor = fs.openSync(CODEX_INDEX_PATH, 'r');
     try {
-      const info = db.prepare('UPDATE threads SET name = ? WHERE id = ?').run(newTitle, sessionId);
-      results.db = info.changes > 0;
-    } catch (err) {
-      errors.push(`sqlite: ${err.message}`);
+      const last = Buffer.alloc(1);
+      fs.readSync(descriptor, last, 0, 1, size - 1);
+      needNewline = last[0] !== 0x0a;
     } finally {
-      db.close();
+      fs.closeSync(descriptor);
     }
   }
-
-  return {
-    ok: results.index || results.db,
-    ...results,
-    error: errors.length ? errors.join('; ') : undefined,
-  };
+  fs.appendFileSync(CODEX_INDEX_PATH, (needNewline ? '\n' : '') + entry + '\n', 'utf8');
 }

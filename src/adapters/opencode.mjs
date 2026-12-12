@@ -58,6 +58,10 @@ function readMessagesForSession(db, sessionId) {
   return { userMessages, lastAssistant };
 }
 
+function titleSource(title) {
+  return !title || /^New session - \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(title) ? 'automatic' : 'unknown';
+}
+
 export async function listSessions({ limit = 30 } = {}) {
   const db = openDb(true);
   if (!db) return [];
@@ -78,6 +82,7 @@ export async function listSessions({ limit = 30 } = {}) {
         agent: 'opencode',
         id: r.id,
         title: displayTitle,
+        titleSource: titleSource(displayTitle),
         coreTitle,
         status,
         cwd: r.directory || '',
@@ -85,6 +90,18 @@ export async function listSessions({ limit = 30 } = {}) {
         transcriptPath: getOpenCodeDbPath(),
       };
     });
+  } finally {
+    db.close();
+  }
+}
+
+export function readTitle(sessionId) {
+  const db = openDb(true);
+  if (!db) throw new Error('OpenCode database not found');
+  try {
+    const row = db.prepare('SELECT title FROM session WHERE id = ?').get(sessionId);
+    if (!row) throw new Error(`OpenCode session ${sessionId} not found`);
+    return { rawTitle: row.title || '', titleSource: titleSource(row.title) };
   } finally {
     db.close();
   }
@@ -111,7 +128,8 @@ export async function readContext(sessionId, hint = {}) {
     }
     return {
       sessionId,
-      rawTitle: row?.title || hint.currentTitle || '',
+      rawTitle: row ? row.title || '' : hint.currentTitle || '',
+      titleSource: row ? titleSource(row.title) : 'unknown',
       userMessages,
       assistantMessage: lastAssistant,
       cwd: row?.directory || hint.cwd || '',
@@ -122,12 +140,16 @@ export async function readContext(sessionId, hint = {}) {
   }
 }
 
-export async function writeTitle(sessionId, newTitle) {
+export async function writeTitle(sessionId, newTitle, hint = {}) {
   if (!sessionId) return { ok: false, error: 'Missing OpenCode sessionId' };
   const db = openDb(false);
   if (!db) return { ok: false, error: 'OpenCode database not found' };
   try {
-    const info = db.prepare('UPDATE session SET title = ? WHERE id = ?').run(newTitle, sessionId);
+    const info = db.prepare("UPDATE session SET title = ? WHERE id = ? AND (? IS NULL OR COALESCE(title, '') = ?)")
+      .run(newTitle, sessionId, hint.expectedTitle ?? null, hint.expectedTitle ?? null);
+    if (!info.changes && hint.expectedTitle !== undefined && db.prepare('SELECT 1 FROM session WHERE id = ?').get(sessionId)) {
+      return { ok: false, titleChanged: true, error: 'Title changed before write' };
+    }
     return { ok: info.changes > 0, error: info.changes > 0 ? undefined : `OpenCode session ${sessionId} not found` };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };

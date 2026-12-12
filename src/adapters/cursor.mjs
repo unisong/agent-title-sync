@@ -8,11 +8,12 @@ export const CURSOR_DIR = path.join(os.homedir(), '.cursor');
 export const CURSOR_PROJECTS_DIR = path.join(CURSOR_DIR, 'projects');
 const CURSOR_TITLES_INDEX = path.join(DATA_DIR, 'cursor-titles.json');
 
-function readCursorIndex() {
+function readCursorIndex(strict = false) {
   if (!fs.existsSync(CURSOR_TITLES_INDEX)) return {};
   try {
     return JSON.parse(fs.readFileSync(CURSOR_TITLES_INDEX, 'utf8')) || {};
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     return {};
   }
 }
@@ -101,6 +102,8 @@ export async function listSessions({ limit = 30 } = {}) {
       agent: 'cursor',
       id,
       title,
+      storedTitle: index[id]?.title || '',
+      titleSource: index[id]?.title ? 'unknown' : 'automatic',
       coreTitle: coreTitle || rec.coreTitle || '',
       status: status || rec.status || '',
       cwd: rec.cwd || '',
@@ -135,6 +138,8 @@ export async function listSessions({ limit = 30 } = {}) {
         agent: 'cursor',
         id: item.id,
         title: rawTitle,
+        storedTitle: index[item.id]?.title || '',
+        titleSource: index[item.id]?.title ? 'unknown' : 'automatic',
         coreTitle,
         status,
         cwd: '',
@@ -149,8 +154,12 @@ export async function listSessions({ limit = 30 } = {}) {
     .slice(0, limit);
 }
 
+export function readTitle(sessionId) {
+  const rawTitle = readCursorIndex(true)[sessionId]?.title || '';
+  return { rawTitle, titleSource: rawTitle ? 'unknown' : 'automatic' };
+}
+
 export async function readContext(sessionId, hint = {}) {
-  const index = readCursorIndex();
   const fp = findCursorTranscript(sessionId, hint.transcriptPath);
   const { userMessages, lastAssistant } = parseTranscriptFile(fp);
   if (hint.prompt && (!userMessages.length || userMessages[userMessages.length - 1] !== hint.prompt)) {
@@ -158,7 +167,7 @@ export async function readContext(sessionId, hint = {}) {
   }
   return {
     sessionId,
-    rawTitle: index[sessionId]?.title || hint.currentTitle || '',
+    ...readTitle(sessionId),
     userMessages,
     assistantMessage: lastAssistant,
     cwd: hint.cwd || '',
@@ -166,9 +175,12 @@ export async function readContext(sessionId, hint = {}) {
   };
 }
 
-export async function writeTitle(sessionId, newTitle) {
+export async function writeTitle(sessionId, newTitle, hint = {}) {
   if (!sessionId) return { ok: false, error: 'Missing Cursor sessionId' };
-  const index = readCursorIndex();
+  const index = readCursorIndex(true);
+  if (hint.expectedTitle !== undefined && (index[sessionId]?.title || '') !== hint.expectedTitle) {
+    return { ok: false, titleChanged: true, error: 'Title changed before write' };
+  }
   index[sessionId] = { title: newTitle, updatedAt: Date.now() };
   writeCursorIndex(index);
   return { ok: true, sidecar: CURSOR_TITLES_INDEX };

@@ -35,7 +35,7 @@
 4. **纯 MCP 无法全自动，重型看板壳又不回写原生侧边栏**
    - MCP 是被动工具，无法在你刚按下回车、弹出审批框或 Agent 报错中断的那一刻自动触发；外部终端看板又只管自己的界面，切回原生客户端侧边栏依然一团乱。
 
-**Agent Title Sync 的解法：** 用**极轻量的生命周期 Hooks / 原生插件**在 `<100ms` 内实时接管状态前缀（`⏳ / ⏸️ / ✅ / ❌`），后台无窗口异步读取**整场对话全局脉络**调用任意便宜快速的 OpenAI 兼容小模型生成精准母语标题，同时通过**同一个本地程序**暴露 **MCP Server（8 工具）** 与 **按需打开的 Web 管理台**，一套配置通吃全电脑 Agent！
+**Agent Title Sync** 用生命周期 Hooks 或原生插件更新状态前缀（`⏳ / ⏸️ / ✅ / ❌`），后台根据整场对话调用 OpenAI 兼容模型生成标题。通过同一个本地程序提供 **MCP Server（8 工具）** 与 **按需打开的 Web 管理台**。侧栏刷新时机取决于客户端。
 
 ---
 
@@ -51,7 +51,7 @@
 - **「全局主线标题」与「最新轮次状态」彻底解耦**：
   - 构造完整对话弧线（**第 1 轮开篇核心诉求 + 中间关键轮次抽样 + 最新用户输入**）提炼全局主线；
   - 引入 **`keepTitle` 防跑偏机制**：顺口追问/支线插曲只更新最新状态图标，绝不篡改整场对话的主线标题；若旧标题本身偏题或为英文则自动纠偏。
-- **手动改名自动锁定保护**：检测到你手动起过标题（或在面板/MCP 点锁定）后，仅自动切换最前面的状态 Emoji，绝不覆盖你的自定义文字。
+- **手动改名保护**。工具会在写入前重新读取标题。检测到外部改名或无法确定已有名称的来源时，保留正文，只更新状态前缀。英文、短名、标点、符号和长标题都受保护。客户端没有提供改名来源时，也可能保护它自动生成的名称。
 - **零第三方依赖、跨平台运行**：纯 Node.js（`>= 22.5`）标准库构建（内置 `node:sqlite` + 原生 `zlib.zstd` + `fetch` + `http`），支持 **Windows / macOS / Linux**，无需编译 C++ 扩展。
 - **外科手术式挂载，绝不破坏已有配置**：只增删带 `agent-title-sync` 标记的独立条目，**完整保留 Pebrel、Orca、RTK、`mcpServers` 等任何已有钩子与配置**，改前自动备份，随时一键无残留卸载。
 - **历史会话并发清洗 + 快照一键回滚**：支持预览（`dry-run`）并并发清洗几百条历史英文/偏题会话，自动跳过空草稿和内部 subagent，写回前自动生成完整快照，一条命令即可还原。
@@ -68,7 +68,7 @@
 | Agent 客户端 | 挂载方式 | 监听事件 | 标题原生回写通道 | 界面刷新特性 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Claude Code**（CLI / Desktop / VS Code） | `~/.claude/settings.json` Hooks | `UserPromptSubmit` / `PermissionRequest` / `Stop` / `StopFailure` | 开始时返回官方 `hookSpecificOutput.sessionTitle`；结束/等待追加 `.jsonl` `custom-title` | CLI & `--resume` 即时生效；桌面端切会话或刷新同步 |
-| **OpenAI Codex**（CLI / Desktop / IDE） | `~/.codex/hooks.json` Hooks | `UserPromptSubmit` / `PermissionRequest` / `Stop` / `Interrupt` | 双写 `~/.codex/session_index.jsonl` (`thread_name`) 与 `state_5.sqlite` (`threads.name`) | CLI 即时生效；桌面端切列表或重启刷新缓存 |
+| **OpenAI Codex**（CLI / Desktop / IDE） | `~/.codex/hooks.json` Hooks | `UserPromptSubmit` / `PermissionRequest` / `Stop` / `Interrupt` | 双写 `session_index.jsonl` (`thread_name`) 与 `state_5.sqlite` (`threads.name`) | Desktop 可能缓存旧名，可选用当前会话的桌面工具同步 |
 | **Google Antigravity**（Desktop / IDE / `agy`） | `~/.gemini/config/hooks.json` 独立块 | `PreInvocation` (`invocationNum==0`) / `Stop` | 官方本地 HTTP RPC `ConversationService/UpdateConversation` | **秒级实时热更新**，体验最佳 |
 | **OpenCode**（TUI / Desktop） | `~/.config/opencode/plugins/agent-title-sync.mjs` 原生插件 | `session.status` / `session.idle` / `session.error` / `permission.asked` | 更新 `~/.local/share/opencode/opencode.db` `session.title` | 切会话或刷新列表即同步 |
 | **Cursor**（Cursor Agent IDE） | `~/.cursor/hooks.json` Hooks | `beforeSubmitPrompt` / `stop` | 写入本地 sidecar 索引并同步至统一 Web 看板 & MCP（不阻塞提示词） | 在统一看板与 MCP 实时追踪状态与中文摘要 |
@@ -133,7 +133,15 @@ node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
 - **Codex**：首次安装或命令变更后，在 Codex CLI 的 `/hooks` 中审核并信任包含 `agent-title-sync` 的 4 个钩子。旧版 Windows 用户先运行 `node --no-warnings ./bin/agent-title-sync.mjs hooks install codex` 修复 PowerShell 命令。用 `hooks status codex` 复查：`untrusted` 表示仍待审核，`unverified` 表示未能调用本机 Codex 的 `hooks/list`，需手动检查。工具不会代替用户授权。
 - **Antigravity**：重启后若原地址失效，工具会从 `~/.gemini/antigravity/daemon/hub_*.json` 查找正在运行的本地实例，验证成功后更新缓存。客户端关闭时只能显示缓存标题，重新启动后刷新即可。
 
+### Codex Desktop 侧栏
+
+Codex 钩子先写状态再返回，首轮会短暂复查原生自动命名是否把标题改回首句。若新名称与首句、工具上次写入的正文都不同，按外部改名保护。首轮把名称手动改成与首句完全相同，工具可能无法区分，建议在面板中锁定。
+
+桌面应用不会为每次文件更新发送刷新通知。可以在管理台的「规则与模型」中开启「桌面侧栏同步」，对应 `agents.codex.desktopSync`，默认关闭。开启后，`UserPromptSubmit` 会通过 `additionalContext` 提示当前桌面会话在开始与最终答复前各查询一次 `agent-titles.title_list`，核对本轮标识和当前标题后用 `codex_app.set_thread_title` 同步。每轮最多额外调用四次工具。提示中不包含标题或对话内容。需要当前会话已加载新版 MCP 和桌面工具。工具不可用、助手未执行提示或读取时发现改名冲突，侧栏可能延迟到下次刷新。可用 `agent-title-sync list --agent codex` 核对存储结果。
+
 ### 3. 一键预览并清洗历史旧标题（可选）
+
+锁定后，AI 重算、批量清洗和快照还原都跳过受保护名称。要恢复自动改名，先在管理台解锁，或运行 `agent-title-sync lock codex <会话ID> false`。批量清洗不支持用 `--include-locked` 绕过保护。
 
 ```bash
 # 1) 先预览（默认 dry-run，不会修改任何文件）
@@ -142,7 +150,7 @@ node --no-warnings ./bin/agent-title-sync.mjs backfill --limit 15
 # 2) 确认无误后执行全量清洗（写回前会自动在 ~/.agent-title-sync/backups/ 生成完整回滚快照）
 node --no-warnings ./bin/agent-title-sync.mjs backfill --all --apply
 
-# 3) 万一想反悔，一条命令从快照完整还原所有旧标题
+# 3) 从快照还原可写标题，跳过受保护的名称
 node --no-warnings ./bin/agent-title-sync.mjs restore ~/.agent-title-sync/backups/titles-snapshot-<时间戳>.json
 ```
 

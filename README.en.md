@@ -29,7 +29,7 @@ When running multiple local AI coding agents side by side (**Claude Code, OpenAI
 3. **Zero task-status visibility**: With 10+ sessions open across tools, you cannot tell at a glance which session is still running (`⏳`), waiting for your approval/answer (`⏸️`), finished (`✅`), or errored (`❌`).
 4. **Pure MCP cannot fire deterministically**: MCP tools rely on the LLM remembering to call them; they cannot react automatically on prompt submit, permission prompts, or unexpected interruptions.
 
-**Agent Title Sync** pairs **sub-100ms lifecycle Hooks / native plugins** (deterministic zero-token triggers) with a **whole-conversation topic-anchored summarizer**, a **standard MCP server (8 tools)**, and an **on-demand local Web Console** — all in a single zero-dependency Node.js package.
+**Agent Title Sync** combines lifecycle hooks and native plugins with a conversation summarizer, a standard MCP server (8 tools), and an on-demand Web Console. Each client controls when its sidebar refreshes.
 
 ---
 
@@ -43,7 +43,7 @@ When running multiple local AI coding agents side by side (**Claude Code, OpenAI
 
 - **Live Lifecycle Status Prefixes**: Automatically flips between `⏳` Running, `⏸️` Waiting for input/approval, `✅` Completed, and `❌` Error/Interrupted (switchable to bracket labels anytime).
 - **Decoupled Global Topic vs. Latest Turn State (`keepTitle`)**: Summarizes from the **full conversation arc** (`[Turn 1 Root Goal] + [Sampled Middle Turns] + [Latest Prompt]`). Side questions only update the status icon without drifting the main title.
-- **Manual Rename Protection**: Renaming a session manually (or locking it via Web UI / MCP) preserves your exact text while still keeping status emojis live.
+- **Manual rename protection**. Before writing, the tool checks the live title again. It preserves external edits and names of uncertain origin, including short names, long text, punctuation and symbols. When a client omits the source, some native auto-generated names may also be protected.
 - **Zero npm Dependencies & Cross-Platform**: Built solely on Node.js `>= 22.5` standard library (`node:sqlite`, native `zlib.zstd`, `fetch`, `http`) for **macOS, Linux, and Windows**.
 - **Surgical Hook Installation**: Only adds/removes entries tagged `agent-title-sync`. Never touches pre-existing hooks (such as Pebrel, Orca, RTK, or `mcpServers`), automatically backs up original configs, and uninstalls cleanly.
 - **Batch Historical Backfill + Snapshot Rollback**: Preview (`dry-run`) and concurrently clean up hundreds of legacy sessions while skipping empty drafts/subagents, with automatic pre-write snapshots and one-command restore.
@@ -98,7 +98,15 @@ node --no-warnings ./bin/agent-title-sync.mjs ui
 - **Codex:** After installation or a command change, review and trust the four `agent-title-sync` hooks in the Codex CLI's `/hooks` menu. On Windows, upgrade older commands first with `node --no-warnings ./bin/agent-title-sync.mjs hooks install codex`. Check `hooks status codex`: `untrusted` means approval is pending; `unverified` means the local Codex `hooks/list` check was unavailable. The installer never grants trust.
 - **Antigravity:** If the previous address stops working, the adapter looks for live local instances in `~/.gemini/antigravity/daemon/hub_*.json` and caches a working connection. While the client is closed, only cached titles are available. Start it again and refresh to reconnect.
 
+### Codex Desktop sidebar
+
+Codex hooks publish the status before returning. During the first turn they briefly recheck for a native overwrite that exactly echoes the opening prompt. Other unexpected names are protected. If you intentionally rename a new session to the exact opening prompt, lock it explicitly to avoid ambiguity.
+
+Desktop can cache names after the underlying files change. Enable `agents.codex.desktopSync` in the Web Console to request a sidebar refresh (off by default). `UserPromptSubmit` adds a short `additionalContext` hint asking the current Desktop session to call `agent-titles.title_list` at the start and before its final reply. After checking the turn ID and live name, it can use `codex_app.set_thread_title` to show the result. This adds up to four tool calls per turn. The hint contains no title or conversation text. A session needs the updated MCP server and Desktop tools. If tools are unavailable, the assistant skips the hint, or the name has changed, the sidebar may lag until it refreshes. Check persisted titles with `agent-title-sync list --agent codex`.
+
 ### Batch Backfill & Rollback
+
+Regeneration, batch backfill and rollback skip protected names. To allow automated changes again, unlock a session in the Web Console or run `agent-title-sync lock codex <sessionId> false`. `--include-locked` cannot bypass this protection.
 
 ```bash
 # Preview before modifying anything

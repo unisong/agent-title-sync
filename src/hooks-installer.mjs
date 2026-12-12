@@ -161,11 +161,20 @@ function listCodexHooks(home) {
       stdio: ['pipe', 'pipe', 'ignore'],
       timeout: 5000,
     });
-    child.once('error', () => resolve(null));
-    child.once('close', () => resolve(null));
-    child.stdin.on('error', () => resolve(null));
-    const send = (method, params, id) => child.stdin.write(JSON.stringify({ method, params, id }) + '\n');
     const lines = createInterface({ input: child.stdout });
+    let settled = false;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      lines.close();
+      child.stdout.destroy();
+      child.stdin.end();
+      resolve(result);
+    };
+    child.once('error', () => finish(null));
+    child.once('exit', () => finish(null));
+    child.stdin.once('error', () => finish(null));
+    const send = (method, params, id) => child.stdin.write(JSON.stringify({ method, params, id }) + '\n');
     lines.on('line', line => {
       let message;
       try { message = JSON.parse(line); } catch { return; }
@@ -173,8 +182,7 @@ function listCodexHooks(home) {
         send('initialized', {});
         send('hooks/list', { cwds: [home] }, 2);
       } else if (message.id === 2 || message.error) {
-        child.stdin.end();
-        resolve(message.result?.data?.[0]?.hooks ?? null);
+        finish(message.result?.data?.[0]?.hooks ?? null);
       }
     });
     send('initialize', { clientInfo: { name: 'agent_title_sync', version: '1.0.0' }, capabilities: { experimentalApi: true } }, 1);
