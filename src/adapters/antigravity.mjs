@@ -1,38 +1,89 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadAgyEndpoint, loadState } from '../config.mjs';
+import { loadAgyEndpoint, loadState, saveAgyEndpoint } from '../config.mjs';
 import { parseTitlePrefix, extractFallbackCoreTitle } from '../title-utils.mjs';
 
 export const AGY_BRAIN_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+const AGY_DAEMON_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
 const UUID_RX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-async function callConversationService(method, payload, endpointOverride = null) {
-  const ep = endpointOverride || loadAgyEndpoint();
-  if (!ep?.address || !ep?.csrfToken) {
-    throw new Error('Antigravity Language Server 地址未缓存（请先在 Antigravity 内触发一次对话或调用）');
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15000);
+function* endpointCandidates() {
+  const preferred = loadAgyEndpoint();
+  if (preferred) yield preferred;
+  const files = [];
   try {
-    const resp = await fetch(`http://${ep.address}/product.v1.ConversationService/${method}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': ep.csrfToken,
-      },
-      body: JSON.stringify(payload || {}),
-      signal: controller.signal,
-    });
-    if (!resp.ok) {
-      const txt = await resp.text().catch(() => '');
-      throw new Error(`HTTP ${resp.status}: ${txt.slice(0, 160)}`);
+    for (const entry of fs.readdirSync(AGY_DAEMON_DIR, { withFileTypes: true })) {
+      if (!entry.isFile() || !/^hub_\d{1,5}\.json$/.test(entry.name)) continue;
+      const file = path.join(AGY_DAEMON_DIR, entry.name);
+      try {
+        const stat = fs.statSync(file);
+        if (stat.size <= 4096) files.push({ file, mtime: stat.mtimeMs });
+      } catch {}
     }
-    return await resp.json();
-  } finally {
-    clearTimeout(timer);
+  } catch { return; }
+  files.sort((first, second) => second.mtime - first.mtime);
+  let remaining = 3;
+  for (const { file } of files) {
+    try {
+      const { pid, httpPort, csrfToken } = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(httpPort) || httpPort < 1 || httpPort > 65535) continue;
+      if (path.basename(file) !== `hub_${httpPort}.json` || typeof csrfToken !== 'string' || !csrfToken) continue;
+      process.kill(pid, 0);
+      const address = `127.0.0.1:${httpPort}`;
+      if (preferred?.address?.replace(/^localhost:/, '127.0.0.1:') === address && preferred.csrfToken === csrfToken) continue;
+      yield { address, csrfToken, source: 'daemon' };
+      if (--remaining === 0) break;
+    } catch {}
   }
+}
+
+async function requestConversation(ep, method, payload, timeoutMs) {
+  const resp = await fetch(`http://${ep.address}/product.v1.ConversationService/${method}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Connect-Protocol-Version': '1',
+      'x-antigravity-csrf-token': ep.csrfToken,
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(timeoutMs),
+    redirect: 'error',
+  });
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => '');
+    throw Object.assign(new Error(`HTTP ${resp.status}: ${txt.slice(0, 160)}`), { status: resp.status });
+  }
+  return resp.json();
+}
+
+async function callConversationService(method, payload) {
+  const write = method === 'UpdateConversation';
+  let failure;
+  for (const ep of endpointCandidates()) {
+    const timeout = ep.source === 'daemon' ? 5000 : 2500;
+    let result;
+    try {
+      if (write) {
+        const found = await requestConversation(ep, 'GetConversation', { conversationId: payload.conversationId }, timeout);
+        if ((found?.conversation || found)?.id !== payload.conversationId) throw new Error('Conversation ID mismatch');
+      } else {
+        result = await requestConversation(ep, method, payload, payload.pageSize === 1 ? timeout : 15000);
+      }
+    } catch (err) {
+      if (err.status && ![401, 403, 404].includes(err.status)) throw err;
+      if (!failure?.status || err.status === 404) failure = err;
+      continue;
+    }
+    if (write) result = await requestConversation(ep, method, payload, 15000);
+    if (ep.source === 'daemon') {
+      try { saveAgyEndpoint(ep.address, ep.csrfToken); } catch {}
+    }
+    return { result, address: ep.address, source: ep.source };
+  }
+  if (failure?.status) throw failure;
+  const reason = failure?.cause?.code || failure?.name || 'no_endpoint';
+  throw Object.assign(new Error(`Antigravity 本地服务不可用（${reason}），请启动 Antigravity 后重试`), { reason });
 }
 
 function parseAgyTranscript(transcriptPath) {
@@ -104,13 +155,11 @@ function parseAgyTranscript(transcriptPath) {
 }
 
 export async function pingEndpoint() {
-  const ep = loadAgyEndpoint();
-  if (!ep) return { ok: false, reason: 'no_endpoint' };
   try {
-    await callConversationService('ListConversations', { pageSize: 1 }, ep);
-    return { ok: true, address: ep.address, source: ep.source };
+    const { address, source } = await callConversationService('ListConversations', { pageSize: 1 });
+    return { ok: true, address, source };
   } catch (err) {
-    return { ok: false, address: ep.address, error: String(err.message || err) };
+    return { ok: false, reason: err.reason, error: String(err.message || err) };
   }
 }
 
@@ -125,7 +174,7 @@ export async function listSessions({ limit = 30 } = {}) {
         includeArchived: false,
       };
       if (pageToken) reqBody.pageToken = pageToken;
-      const res = await callConversationService('ListConversations', reqBody);
+      const { result: res } = await callConversationService('ListConversations', reqBody);
       const batch = res?.conversations || [];
       convs.push(...batch);
       pageToken = res?.nextPageToken || '';
@@ -249,7 +298,7 @@ export async function readContext(sessionId, hint = {}) {
   let rawTitle = hint.currentTitle || '';
   let summary = '';
   try {
-    const res = await callConversationService('GetConversation', { conversationId: sessionId });
+    const { result: res } = await callConversationService('GetConversation', { conversationId: sessionId });
     const c = res?.conversation || res;
     if (c) {
       rawTitle = c.annotations?.title || c.state?.summary || rawTitle;

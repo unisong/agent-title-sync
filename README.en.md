@@ -95,6 +95,9 @@ node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
 node --no-warnings ./bin/agent-title-sync.mjs ui
 ```
 
+- **Codex:** After installation or a command change, review and trust the four `agent-title-sync` hooks in the Codex CLI's `/hooks` menu. On Windows, upgrade older commands first with `node --no-warnings ./bin/agent-title-sync.mjs hooks install codex`. Check `hooks status codex`: `untrusted` means approval is pending; `unverified` means the local Codex `hooks/list` check was unavailable. The installer never grants trust.
+- **Antigravity:** If the previous address stops working, the adapter looks for live local instances in `~/.gemini/antigravity/daemon/hub_*.json` and caches a working connection. While the client is closed, only cached titles are available. Start it again and refresh to reconnect.
+
 ### Batch Backfill & Rollback
 
 ```bash

@@ -130,6 +130,9 @@ node --no-warnings ./bin/agent-title-sync.mjs init \
 node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
 ```
 
+- **Codex**：首次安装或命令变更后，在 Codex CLI 的 `/hooks` 中审核并信任包含 `agent-title-sync` 的 4 个钩子。旧版 Windows 用户先运行 `node --no-warnings ./bin/agent-title-sync.mjs hooks install codex` 修复 PowerShell 命令。用 `hooks status codex` 复查：`untrusted` 表示仍待审核，`unverified` 表示未能调用本机 Codex 的 `hooks/list`，需手动检查。工具不会代替用户授权。
+- **Antigravity**：重启后若原地址失效，工具会从 `~/.gemini/antigravity/daemon/hub_*.json` 查找正在运行的本地实例，验证成功后更新缓存。客户端关闭时只能显示缓存标题，重新启动后刷新即可。
+
 ### 3. 一键预览并清洗历史旧标题（可选）
 
 ```bash

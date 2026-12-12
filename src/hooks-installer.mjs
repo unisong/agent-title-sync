@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import {
   PROJECT_ROOT,
@@ -23,6 +25,10 @@ function resolveHome(opts) {
 function nodeCmd(agent, event, opts = {}) {
   const shim = (opts.runnerShim || ensureRunnerShim()).replace(/\\/g, '/');
   const nodeExe = process.execPath.replace(/\\/g, '/');
+  if (agent === 'codex' && process.platform === 'win32') {
+    const quote = value => `'${value.replaceAll("'", "''")}'`;
+    return `& ${quote(nodeExe)} --no-warnings ${quote(shim)} hook ${agent} ${event}`;
+  }
   return `"${nodeExe}" --no-warnings "${shim}" hook ${agent} ${event}`;
 }
 
@@ -47,7 +53,7 @@ function readJsonSafe(fp) {
 
 // ---------- Claude-style hooks (Claude Code, Codex, WorkBuddy, Gemini CLI) ----------
 
-function inspectClaudeStyleHooks(settingsPath, events) {
+function inspectClaudeStyleHooks(settingsPath, events, inspectCommands) {
   if (!fs.existsSync(settingsPath)) {
     return { status: 'unavailable', path: settingsPath, detail: '配置文件不存在' };
   }
@@ -56,7 +62,13 @@ function inspectClaudeStyleHooks(settingsPath, events) {
     const hooks = data?.hooks || {};
     const present = events.filter((ev) => Array.isArray(hooks[ev]) && hooks[ev].some(isOurHookEntry));
     const status = present.length === events.length ? 'installed' : present.length > 0 ? 'partial' : 'not_installed';
-    return { status, path: settingsPath, events: present, expectedEvents: events };
+    const info = { status, path: settingsPath, events: present, expectedEvents: events };
+    if (inspectCommands) {
+      const commands = present.flatMap(event => hooks[event].flatMap(group => group?.hooks || [])).filter(isOurHookEntry);
+      const detail = inspectCommands(commands);
+      if (detail) return { ...info, status: 'error', detail };
+    }
+    return info;
   } catch (err) {
     return { status: 'error', path: settingsPath, detail: err.message };
   }
@@ -72,6 +84,7 @@ function installClaudeStyleHooks(agent, settingsPath, events, backupTag, opts = 
 
   for (const ev of events) {
     const existing = Array.isArray(data.hooks[ev]) ? data.hooks[ev] : [];
+    const index = agent === 'codex' ? existing.findIndex(isOurHookEntry) : -1;
     const cleaned = existing.filter((item) => !isOurHookEntry(item));
     const entry =
       agent === 'gemini'
@@ -95,7 +108,7 @@ function installClaudeStyleHooks(agent, settingsPath, events, backupTag, opts = 
               },
             ],
           };
-    cleaned.push(entry);
+    cleaned.splice(index === -1 ? cleaned.length : index, 0, entry);
     data.hooks[ev] = cleaned;
   }
 
@@ -133,7 +146,67 @@ function inspectCodexHooks(home) {
   if (!fs.existsSync(hooksPath)) {
     return { status: 'not_installed', path: hooksPath, events: [], expectedEvents: CODEX_EVENTS };
   }
-  return inspectClaudeStyleHooks(hooksPath, CODEX_EVENTS);
+  return inspectClaudeStyleHooks(hooksPath, CODEX_EVENTS, commands => {
+    if (process.platform === 'win32' && commands.some(hook => /^\s*["']/.test(hook.commandWindows || hook.command))) {
+      return 'PowerShell 命令缺少调用符 &，请重新挂载 Codex 钩子。';
+    }
+  });
+}
+
+function listCodexHooks(home) {
+  return new Promise(resolve => {
+    const child = spawn(process.platform === 'win32' ? 'codex.exe' : 'codex', ['app-server', '--listen', 'stdio://'], {
+      cwd: home,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      timeout: 5000,
+    });
+    child.once('error', () => resolve(null));
+    child.once('close', () => resolve(null));
+    child.stdin.on('error', () => resolve(null));
+    const send = (method, params, id) => child.stdin.write(JSON.stringify({ method, params, id }) + '\n');
+    const lines = createInterface({ input: child.stdout });
+    lines.on('line', line => {
+      let message;
+      try { message = JSON.parse(line); } catch { return; }
+      if (message.id === 1 && message.result) {
+        send('initialized', {});
+        send('hooks/list', { cwds: [home] }, 2);
+      } else if (message.id === 2 || message.error) {
+        child.stdin.end();
+        resolve(message.result?.data?.[0]?.hooks ?? null);
+      }
+    });
+    send('initialize', { clientInfo: { name: 'agent_title_sync', version: '1.0.0' }, capabilities: { experimentalApi: true } }, 1);
+  });
+}
+
+export async function getVerifiedHooksStatus(agent = 'all') {
+  const hooks = getHooksStatus(agent);
+  const info = hooks.codex;
+  if (info?.status !== 'installed') return hooks;
+  const loaded = await listCodexHooks(os.homedir()).catch(() => null);
+  if (!Array.isArray(loaded)) {
+    info.status = 'unverified';
+    info.detail = '已写入配置，无法通过 Codex hooks/list 核实是否获信任。请在 Codex 的 /hooks 中检查。';
+    return hooks;
+  }
+  const expected = CODEX_EVENTS.map(event => event[0].toLowerCase() + event.slice(1));
+  const ours = loaded.filter(hook => hook?.source === 'user' && hook.sourcePath && path.relative(info.path, hook.sourcePath) === '' &&
+    expected.includes(hook.eventName) && isOurHookEntry(hook));
+  info.untrustedEvents = ours.filter(hook => !['trusted', 'managed'].includes(hook.trustStatus)).map(hook => hook.eventName);
+  info.disabledEvents = ours.filter(hook => !hook.enabled).map(hook => hook.eventName);
+  if (info.disabledEvents.length) {
+    info.status = 'disabled';
+    info.detail = '请在 Codex 的 /hooks 中检查并启用已禁用的标题钩子。';
+  } else if (info.untrustedEvents.length) {
+    info.status = 'untrusted';
+    info.detail = '请在 Codex 的 /hooks 中审核并信任 agent-title-sync 钩子，重新挂载不能代替授权。';
+  } else if (expected.some(event => !ours.some(hook => hook.eventName === event))) {
+    info.status = 'partial';
+    info.detail = 'Codex 未加载全部标题钩子，请检查 /hooks 和 hooks 功能开关。';
+  }
+  return hooks;
 }
 
 function installCodexHooks(home, opts) {
@@ -145,7 +218,8 @@ function installCodexHooks(home, opts) {
   if (!fs.existsSync(hooksPath)) {
     atomicWriteJson(hooksPath, { hooks: {} });
   }
-  return installClaudeStyleHooks('codex', hooksPath, CODEX_EVENTS, 'codex-hooks.json', opts);
+  const result = installClaudeStyleHooks('codex', hooksPath, CODEX_EVENTS, 'codex-hooks.json', opts);
+  return { ...result, detail: '请在 Codex 的 /hooks 中审核并信任 agent-title-sync 钩子。' };
 }
 
 function uninstallCodexHooks(home) {

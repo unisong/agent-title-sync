@@ -248,6 +248,22 @@ test('surgical hooks installer installs & uninstalls across all 8 agents without
       claudeAfter.hooks.Stop.some((g) => g.hooks?.some((h) => h.command?.includes('"/mock/User Name/.agent-title-sync/run.mjs"'))),
     );
 
+    const codexPath = path.join(tmpHome, '.codex', 'hooks.json');
+    const codexAfter = JSON.parse(fs.readFileSync(codexPath, 'utf8'));
+    const stopCommand = codexAfter.hooks.Stop[1].hooks[0].command;
+    if (process.platform === 'win32') {
+      assert.match(stopCommand, /^& '.+' --no-warnings '\/mock\/User Name\/\.agent-title-sync\/run\.mjs' hook codex Stop$/);
+      codexAfter.hooks.Stop[1].hooks[0].command = '"node.exe" --no-warnings "/mock/.agent-title-sync/run.mjs" hook codex Stop';
+    }
+    codexAfter.hooks.Stop.push({ hooks: [{ type: 'command', command: 'another-codex-hook' }] });
+    fs.writeFileSync(codexPath, JSON.stringify(codexAfter));
+    if (process.platform === 'win32') assert.equal(getHooksStatus('codex', opts).codex.status, 'error');
+    installHooks('codex', opts);
+    const repaired = JSON.parse(fs.readFileSync(codexPath, 'utf8'));
+    assert.deepEqual(repaired.hooks.Stop.map(group => group.hooks[0].command), [
+      'existing-codex-hook', stopCommand, 'another-codex-hook',
+    ]);
+
     const agyAfter = JSON.parse(fs.readFileSync(path.join(tmpHome, '.gemini', 'config', 'hooks.json'), 'utf8'));
     assert.ok(agyAfter['existing-plugin']);
     assert.ok(agyAfter['agent-title-sync']);

@@ -19,7 +19,7 @@ import {
   backfillSessions,
   ensureRunnerShim,
 } from './engine.mjs';
-import { getHooksStatus, installHooks, uninstallHooks } from './hooks-installer.mjs';
+import { getVerifiedHooksStatus, installHooks, uninstallHooks } from './hooks-installer.mjs';
 import { testLlmConnection } from './llm.mjs';
 import { pingEndpoint as pingAgy } from './adapters/antigravity.mjs';
 
@@ -480,7 +480,7 @@ async function loadSessions() {
     const banner = document.getElementById('offlineBanner');
     if (offlineRows.length > 0) {
       banner.style.display = 'block';
-      banner.textContent = '⚠️ 检测到 Antigravity 本地 RPC 当前未连通（可能因 Antigravity 重启导致端口变更），当前显示的是本地缓存标题。请在 Antigravity 中执行一次终端命令（或运行 node --no-warnings ~/.agent-title-sync/run.mjs status）以自动刷新连接后再点刷新。';
+      banner.textContent = 'Antigravity 当前离线，显示的是本地缓存标题。启动 Antigravity 后点击刷新即可重新连接。';
     } else {
       banner.style.display = 'none';
     }
@@ -567,19 +567,20 @@ async function loadHooks() {
     document.getElementById('llmInfo').textContent = (data.config.llm.baseUrl || '') + ' · ' + (data.config.llm.model || '');
     const agyNote = data.agy?.ok
       ? ('Antigravity 本地 RPC 已连接 (' + data.agy.address + ')')
-      : ('Antigravity 本地 RPC 离线（若 Antigravity 已重启，在其内执行一次终端命令即可刷新缓存端口）');
+      : ('Antigravity 本地 RPC 离线，请启动 Antigravity 后刷新。');
     document.getElementById('healthResult').textContent = agyNote;
 
     const grid = document.getElementById('hooksGrid');
     grid.innerHTML = Object.values(data.hooks).map(h => {
-      const dotCls = h.status === 'installed' ? 'ok' : h.status === 'partial' ? 'warn' : h.status === 'unavailable' ? 'muted' : 'err';
-      const stText = { installed:'已挂载', partial:'部分挂载', not_installed:'未挂载', unavailable:'未检测到客户端', disabled:'已禁用', error:'配置异常' }[h.status] || h.status;
+      const dotCls = h.status === 'installed' ? 'ok' : ['partial','unverified','untrusted'].includes(h.status) ? 'warn' : h.status === 'unavailable' ? 'muted' : 'err';
+      const stText = { installed:'已挂载', partial:'部分挂载', untrusted:'待信任', unverified:'未核实', not_installed:'未挂载', unavailable:'未检测到客户端', disabled:'已禁用', error:'配置异常' }[h.status] || h.status;
       return \`<div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
           <strong>\${esc(h.label)}</strong>
           <span class="pill"><span class="dot \${dotCls}"></span>\${stText}</span>
         </div>
-        <div class="mono" style="word-break:break-all;margin-bottom:10px">\${esc(h.path || h.detail || '')}</div>
+        <div class="mono" style="word-break:break-all;margin-bottom:10px">\${esc(h.path || '')}</div>
+        \${h.detail ? '<div style="margin-bottom:10px">' + esc(h.detail) + '</div>' : ''}
         <div style="display:flex;gap:8px">
           <button class="sm primary" onclick="manageHooks('install','\${esc(h.agent)}')">挂载 / 修复</button>
           <button class="sm danger" onclick="manageHooks('uninstall','\${esc(h.agent)}')">卸载</button>
@@ -592,7 +593,7 @@ async function loadHooks() {
 async function manageHooks(action, agent) {
   try {
     await api('/api/hooks', { method: 'POST', body: { action, agent } });
-    toast((action === 'install' ? '已挂载 ' : '已卸载 ') + (agent === 'all' ? '全部 Agent' : AGENT_NAMES[agent]));
+    toast((action === 'install' ? '已写入钩子配置：' : '已卸载 ') + (agent === 'all' ? '全部 Agent' : AGENT_NAMES[agent]));
     loadHooks();
   } catch (e) { toast('操作失败：' + e.message); }
 }
@@ -813,7 +814,7 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
       }
       if (req.method === 'GET' && pathname === '/api/status') {
         const [hooks, agy] = await Promise.all([
-          Promise.resolve(getHooksStatus('all')),
+          getVerifiedHooksStatus('all'),
           pingAgy(),
         ]);
         return sendJson(res, 200, { config: loadConfig(), hooks, agy });

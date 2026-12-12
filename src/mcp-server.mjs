@@ -12,7 +12,7 @@ import {
   regenerateSingleSession,
   backfillSessions,
 } from './engine.mjs';
-import { getHooksStatus, installHooks, uninstallHooks } from './hooks-installer.mjs';
+import { getVerifiedHooksStatus, installHooks, uninstallHooks } from './hooks-installer.mjs';
 import { testLlmConnection } from './llm.mjs';
 import { pingEndpoint as pingAgy } from './adapters/antigravity.mjs';
 import { launchUiDetached } from './web-ui.mjs';
@@ -165,8 +165,7 @@ async function executeTool(name, args = {}) {
   switch (name) {
     case 'title_status': {
       const config = loadConfig();
-      const hooks = getHooksStatus('all');
-      const agy = await pingAgy();
+      const [hooks, agy] = await Promise.all([getVerifiedHooksStatus('all'), pingAgy()]);
       const out = { config, hooks, antigravityRpc: agy };
       if (args.testLlm) out.llmTest = await testLlmConnection(config);
       if (args.includeLogs) out.recentLogs = readEventLogs(15);
@@ -220,7 +219,7 @@ async function executeTool(name, args = {}) {
       const ag = args.agent || 'all';
       if (args.action === 'install') return { action: 'install', result: installHooks(ag) };
       if (args.action === 'uninstall') return { action: 'uninstall', result: uninstallHooks(ag) };
-      return { action: 'status', hooks: getHooksStatus(ag) };
+      return { action: 'status', hooks: await getVerifiedHooksStatus(ag) };
     }
     case 'title_backfill': {
       return await backfillSessions({

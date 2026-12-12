@@ -16,7 +16,7 @@ import {
   restoreSnapshot,
   ensureRunnerShim,
 } from './engine.mjs';
-import { getHooksStatus, installHooks, uninstallHooks } from './hooks-installer.mjs';
+import { getVerifiedHooksStatus, installHooks, uninstallHooks } from './hooks-installer.mjs';
 import { testLlmConnection } from './llm.mjs';
 import { pingEndpoint as pingAgy } from './adapters/antigravity.mjs';
 import { startWebUi } from './web-ui.mjs';
@@ -96,7 +96,7 @@ async function probeLocalGateways() {
 async function runInit(flags) {
   const shim = ensureRunnerShim();
   const gateways = await probeLocalGateways();
-  const hooks = getHooksStatus('all');
+  const hooks = await getVerifiedHooksStatus('all');
   const detectedAgents = Object.values(hooks).filter((h) => h.status !== 'unavailable');
 
   const patch = {};
@@ -213,8 +213,7 @@ async function main() {
 
   if (cmd === 'status') {
     const cfg = loadConfig();
-    const hooks = getHooksStatus('all');
-    const agy = await pingAgy();
+    const [hooks, agy] = await Promise.all([getVerifiedHooksStatus('all'), pingAgy()]);
     const out = { config: cfg, hooks, antigravityRpc: agy };
     if (flags['test-llm']) out.llmTest = await testLlmConnection(cfg);
     console.log(JSON.stringify(out, null, 2));
@@ -232,7 +231,7 @@ async function main() {
     const [action = 'status', agent = 'all'] = pos;
     if (action === 'install') console.log(JSON.stringify(installHooks(agent), null, 2));
     else if (action === 'uninstall') console.log(JSON.stringify(uninstallHooks(agent), null, 2));
-    else console.log(JSON.stringify(getHooksStatus(agent), null, 2));
+    else console.log(JSON.stringify(await getVerifiedHooksStatus(agent), null, 2));
     return;
   }
 
