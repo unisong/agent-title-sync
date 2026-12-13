@@ -21,7 +21,8 @@ after(() => {
 const config = await import('../src/config.mjs');
 assert.equal(config.DATA_DIR, path.join(home, '.agent-title-sync'));
 const { ADAPTERS } = await import('../src/adapters/index.mjs');
-const { handleHookEvent, runAsyncWorker, renameSession, lockSession, regenerateSingleSession, backfillSessions, getDesktopSync } = await import('../src/engine.mjs');
+const { handleHookEvent, runAsyncWorker, renameSession, lockSession, regenerateSingleSession, backfillSessions, getDesktopSync,
+  restyleSessions, scanOutdatedTitles, applyBackfillPreview, restoreSnapshot, listAllSessions } = await import('../src/engine.mjs');
 const { parseTitlePrefix } = await import('../src/title-utils.mjs');
 config.saveConfig({ llm: { enabled: true, baseUrl: 'https://mock.invalid', apiKey: '' } });
 
@@ -84,19 +85,202 @@ test('manual punctuation, spacing and length survive status changes and AI regen
   assert.equal(parseTitlePrefix(thread.title).coreTitle, name);
   await lockSession('codex', thread.id, false);
   await regenerateSingleSession('codex', thread.id);
-  assert.equal(thread.title, '✅ 问候交流');
+  assert.equal(thread.title, '⏸️ 问候交流');
 });
 
 test('an external rename during model generation wins over the pending response', async context => {
   const thread = mockThread(context, '⏳ 旧标题', live => { live.title = 'Atlas!'; });
-  await runAsyncWorker(seedWorker(thread));
+  const worker = seedWorker(thread);
+  config.upsertSessionRecord('codex', thread.id, { turnCount: 3 });
+  await runAsyncWorker(worker);
+  assert.equal(globalThis.fetch.mock.callCount(), 1);
   assert.equal(parseTitlePrefix(thread.title).coreTitle, 'Atlas!');
+});
+
+test('a second-turn side question cannot trigger a new title even after an earlier fallback', async context => {
+  const thread = mockThread(context, '⏳ 旧标题');
+  await runAsyncWorker(seedWorker(thread));
+  assert.equal(globalThis.fetch.mock.callCount(), 0);
+  assert.equal(thread.title, '✅ 旧标题');
+});
+
+test('switching to manual protection while the model is running cancels its write', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  const thread = mockThread(context, '⏳ 旧标题', () => config.updateConfig({ protectionMode: 'manual' }));
+  const worker = seedWorker(thread);
+  config.upsertSessionRecord('codex', thread.id, { turnCount: 3 });
+  await runAsyncWorker(worker);
+  assert.equal(globalThis.fetch.mock.callCount(), 1);
+  assert.equal(thread.title, '⏳ 旧标题');
+});
+
+test('greetings postpone the first real task, duplicate starts and delayed permissions cannot reopen it', async context => {
+  const thread = mockThread(context, '');
+  const jobs = [];
+  const invoke = (event, turn, prompt) => handleHookEvent('codex', event, {
+    session_id: thread.id, prompt, turn_id: turn, last_assistant_message: '请验收',
+  }, job => jobs.push(job));
+  await invoke('UserPromptSubmit', 'a', '你好哦');
+  await invoke('Stop', 'a');
+  assert.equal(jobs.length, 0);
+  await invoke('UserPromptSubmit', 'b', '修复登录异常');
+  assert.equal(thread.title, '⏳ 修复登录异常');
+  assert.equal(jobs[0].canRename, true);
+  assert.equal(jobs[0].turnCount, 1);
+  await invoke('Stop', 'b');
+  await invoke('UserPromptSubmit', 'b', '重复触发');
+  await invoke('PermissionRequest', 'b');
+  assert.equal(thread.title, '📋 修复登录异常');
+  assert.equal((await listAllSessions({ agent: 'codex', status: 'review' })).length, 1);
+  assert.equal(config.getSessionRecord('codex', thread.id).turnCount, 1);
+});
+
+test('restyle reuses cached variants and rollback checks the batch, active name and prior lock', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  const thread = mockThread(context, '✅ 原始标题');
+  config.updateConfig({ titleLength: 'short', prefixPosition: 'suffix' });
+  config.upsertSessionRecord('codex', thread.id, { coreTitle: '原始标题', lastWrittenCore: '原始标题', lastWrittenTitle: thread.title,
+    status: 'done', locked: false, titles: { short: '简略', standard: '原始标题' }, titleStyle: 'topic', titleLanguage: 'zh-CN' });
+  const preview = await restyleSessions({ agent: 'codex' });
+  assert.equal(preview.items[0].newTitle, '简略 ✅');
+  assert.equal(globalThis.fetch.mock.callCount(), 0);
+  const batch = await applyBackfillPreview(preview.items);
+  assert.equal(thread.title, '简略 ✅');
+  assert.equal((await restoreSnapshot(batch.snapshotPath)).restored, 1);
+  assert.equal(thread.title, '✅ 原始标题');
+  assert.equal(config.getSessionRecord('codex', thread.id).locked, false);
+  await lockSession('codex', thread.id, true);
+  const locked = await restyleSessions({ agent: 'codex', apply: true });
+  assert.equal(thread.title, '原始标题 ✅');
+  assert.equal((await restoreSnapshot(locked.snapshotPath)).restored, 1);
+  assert.equal(config.getSessionRecord('codex', thread.id).locked, true);
+  const next = await restyleSessions({ agent: 'codex', apply: true });
+  thread.title = '外部手动改名';
+  assert.equal((await restoreSnapshot(next.snapshotPath)).skipped, 1);
+  assert.equal(thread.title, '外部手动改名');
 });
 
 test('historical backfill preserves names of unknown origin', async context => {
   const thread = mockThread(context, 'Atlas');
   await backfillSessions({ agent: 'codex', dryRun: false, onlyNeedsFix: false });
   assert.equal(parseTitlePrefix(thread.title).coreTitle, 'Atlas');
+});
+
+async function legacyThread(context, duringGeneration) {
+  const coreTitle = '旧版自动标题';
+  const thread = mockThread(context, `✅ ${coreTitle}`, duringGeneration);
+  config.upsertSessionRecord('codex', thread.id, {
+    coreTitle, lastWrittenCore: coreTitle, lastWrittenTitle: thread.title, status: 'done', turnCount: 1, llmTitledTurn: 1,
+  });
+  assert.deepEqual((await scanOutdatedTitles({ agent: 'codex' })).items, []);
+  config.appendEventLog({ agent: 'codex', sessionId: thread.id, event: 'regenerate', action: 'llm', ok: true, title: thread.title });
+  return thread;
+}
+
+test('outdated titles update once per writing rule and rollback restores the original', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  const thread = await legacyThread(context);
+  const original = thread.title;
+  const scan = async () => (await scanOutdatedTitles({ agent: 'codex' })).items;
+  const candidates = await scan();
+  assert.deepEqual(candidates.map(item => [item.agent, item.sessionId, item.oldTitle]), [['codex', thread.id, original]]);
+  assert.equal(globalThis.fetch.mock.callCount(), 0);
+  const options = { agent: 'codex', outdatedOnly: true, limit: 0, sessionIds: [thread.id] };
+  const preview = await backfillSessions({ ...options, dryRun: true });
+  assert.equal(preview.succeeded, 1);
+  assert.equal(thread.title, original);
+  const batch = await applyBackfillPreview(preview.items);
+  assert.equal(batch.succeeded, 1);
+  assert.equal(thread.title, '✅ 问候交流');
+  assert.deepEqual(await scan(), []);
+  config.updateConfig({ titleLength: 'short', prefixPosition: 'suffix' });
+  assert.deepEqual(await scan(), []);
+  assert.equal((await backfillSessions({ ...options, dryRun: false })).processed, 0);
+  config.updateConfig({ titleStyle: 'action' });
+  assert.equal((await scan()).length, 1);
+  config.updateConfig({ titleStyle: settings.titleStyle, llm: { customInstruction: '保留版本号' } });
+  assert.equal((await scan()).length, 1);
+  assert.equal(globalThis.fetch.mock.callCount(), 1);
+  config.saveConfig(settings);
+  assert.equal((await restoreSnapshot(batch.snapshotPath)).restored, 1);
+  assert.equal(thread.title, original);
+  assert.equal((await scan()).length, 1);
+});
+
+test('outdated updates skip protected, active and status-only titles and respect live edits', async context => {
+  const thread = await legacyThread(context, live => { live.title = '手工命名'; });
+  const original = thread.title;
+  const options = { agent: 'codex', limit: 0, sessionIds: [thread.id] };
+  for (const patch of [{ locked: true }, { status: 'running' }, { llmTitledTurn: 0 }]) {
+    config.upsertSessionRecord('codex', thread.id, { locked: false, status: 'done', llmTitledTurn: 1, ...patch });
+    assert.deepEqual((await scanOutdatedTitles(options)).items, []);
+  }
+  config.upsertSessionRecord('codex', thread.id, { llmTitledTurn: 1 });
+  const update = () => backfillSessions({ ...options, outdatedOnly: true, dryRun: false });
+  const readContext = ADAPTERS.codex.readContext;
+  ADAPTERS.codex.readContext = async () => ({ rawTitle: thread.title, userMessages: ['  '] });
+  await update();
+  assert.equal(globalThis.fetch.mock.callCount(), 0);
+  assert.equal(thread.title, original);
+  ADAPTERS.codex.readContext = readContext;
+  await update();
+  assert.equal(globalThis.fetch.mock.callCount(), 1);
+  assert.equal(thread.title, '手工命名');
+  assert.deepEqual((await scanOutdatedTitles(options)).items, []);
+  await renameSession('codex', thread.id, '我的项目', { lock: false });
+  assert.deepEqual((await scanOutdatedTitles(options)).items, []);
+});
+
+test('keyword regeneration previews whole model names, rechecks saved rules, and skips empty transcripts', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleStyle: 'keywords', titleLength: 'standard', prefixStyle: 'focus', llm: { maxTitleChars: 26 } });
+  const originalTitle = '✅ Magpie配置gemini-4-neon1';
+  const thread = mockThread(context, originalTitle);
+  config.upsertSessionRecord('codex', thread.id, { lastWrittenTitle: originalTitle, lastWrittenCore: originalTitle.slice(2), status: 'done' });
+  const messages = ['请帮我给 Magpie 配置 gemini-4-neon1'];
+  ADAPTERS.codex.readContext = async () => ({ rawTitle: thread.title, userMessages: messages });
+  globalThis.fetch.mock.mockImplementation(async () => {
+    const content = JSON.stringify({ keyword: 'Magpie', keepTitle: false, state: 'done',
+      summaries: { short: '配置模型', standard: '配置gemini-4-neon1模型', detailed: '为开发环境配置 gemini-4-neon1' } });
+    return Response.json({ choices: [{ message: { content } }] });
+  });
+  const options = { agent: 'codex', dryRun: true };
+  const preview = await backfillSessions(options);
+  assert.equal(preview.succeeded, 1);
+  assert.equal(preview.items[0].newTitle, 'Magpie · 配置 gemini-4-neon1');
+  assert.equal(thread.title, originalTitle);
+  config.updateConfig({ titleLength: 'short' });
+  assert.equal((await applyBackfillPreview(preview.items)).skipped, 1);
+  assert.equal(thread.title, originalTitle);
+  config.updateConfig({ titleLength: 'standard' });
+  assert.equal((await applyBackfillPreview(preview.items)).succeeded, 1);
+  assert.equal(thread.title, preview.items[0].newTitle);
+  assert.equal((await backfillSessions(options)).processed, 0);
+  messages.length = 0;
+  assert.equal((await backfillSessions({ ...options, onlyNeedsFix: false })).skipped, 1);
+  assert.equal((await regenerateSingleSession('codex', thread.id)).skipped, true);
+  assert.equal(globalThis.fetch.mock.callCount(), 1);
+  assert.equal(thread.title, preview.items[0].newTitle);
+});
+
+test('restoring a native automatic name does not introduce a lock, and empty originals are accounted for', async context => {
+  const thread = mockThread(context, 'Login task');
+  thread.titleSource = 'automatic';
+  const result = await backfillSessions({ agent: 'codex', dryRun: false });
+  assert.equal(result.succeeded, 1);
+  thread.titleSource = 'manual';
+  assert.equal((await restoreSnapshot(result.snapshotPath)).restored, 1);
+  assert.equal(thread.title, 'Login task');
+  assert.equal((await listAllSessions({ agent: 'codex' }))[0].locked, false);
+  const snapshot = path.join(home, 'empty-original.json');
+  fs.writeFileSync(snapshot, JSON.stringify({ items: [{ agent: 'codex', sessionId: thread.id, oldTitle: '' }] }));
+  const restored = await restoreSnapshot(snapshot);
+  assert.equal(restored.skipped, 1);
+  assert.match(restored.skippedItems[0].reason, /原名为空/);
 });
 
 test('new sessions with only a prompt fallback get a generated title and status', async context => {
@@ -152,13 +336,15 @@ test('Codex publishes before returning, recovers from first-prompt echo and resp
   assert.equal(rejected.titleChanged, true);
   assert.equal(fs.readFileSync(adapter.CODEX_INDEX_PATH, 'utf8'), index);
   await handleHookEvent('codex', 'Interrupt', payload, schedule);
-  assert.equal(read().name, '❌ Project Atlas');
+  assert.equal(read().name, '⏹️ Project Atlas');
+  assert.equal(config.getSessionRecord('codex', 'test').status, 'error');
+  assert.equal(config.getSessionRecord('codex', 'test').statusDetail, 'interrupted');
   assert.equal(read().title, '你好哦');
   assert.equal(config.getSessionRecord('codex', 'test').locked, true);
   fs.appendFileSync(adapter.CODEX_INDEX_PATH, JSON.stringify({ id: 'test', thread_name: 'My new name' }) + '\n');
   const conflict = await adapter.writeTitle('test', '✅ Project Atlas', { expectedTitle: read().name });
   assert.equal(conflict.titleChanged, true);
-  assert.equal(read().name, '❌ Project Atlas');
+  assert.equal(read().name, '⏹️ Project Atlas');
   assert.equal(JSON.parse(fs.readFileSync(adapter.CODEX_INDEX_PATH, 'utf8').trim().split('\n').at(-1)).thread_name, 'My new name');
 });
 
@@ -183,6 +369,9 @@ test('opt-in Desktop sync binds titles to this turn and refuses stale or edited 
   assert.equal(sync.running, `⏳ ${prompt}`);
   assert.equal(sync.done, `✅ ${prompt}`);
   const adapter = ADAPTERS.codex;
+  await invoke('PermissionRequest');
+  assert.equal((await getDesktopSync(sessionId)).eventId, sync.eventId);
+  assert.equal(adapter.readTitle(sessionId).rawTitle, sync.permission);
   await adapter.writeTitle(sessionId, sync.done);
   assert.deepEqual(await invoke('Stop'), {});
   assert.equal(adapter.readTitle(sessionId).rawTitle, sync.done);

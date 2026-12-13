@@ -1,11 +1,13 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import {
-  SUPPORTED_AGENTS,
   AGENT_LABELS,
+  PREFIX_PRESETS,
   UI_INFO_PATH,
   loadConfig,
+  publicConfig,
   updateConfig,
   readEventLogs,
   atomicWriteJson,
@@ -17,11 +19,21 @@ import {
   lockSession,
   regenerateSingleSession,
   backfillSessions,
+  scanOutdatedTitles,
+  applyBackfillPreview,
+  restyleSessions,
+  restoreSnapshot,
+  getSyncHealth,
+  reconcileCodex,
+  startReconciliation,
   ensureRunnerShim,
 } from './engine.mjs';
 import { getVerifiedHooksStatus, installHooks, uninstallHooks } from './hooks-installer.mjs';
 import { testLlmConnection } from './llm.mjs';
 import { pingEndpoint as pingAgy } from './adapters/antigravity.mjs';
+import { settingsForm, mountSettings, previewStyle } from './web-settings.mjs';
+import { openTitlePreviews, previewKey, writable } from './web-previews.mjs';
+import { PACKAGE_VERSION, readLocalVersion } from './version.mjs';
 
 function openBrowserUrl(url) {
   if (process.platform === 'win32') {
@@ -132,7 +144,14 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
-const HTML_PAGE = `<!doctype html>
+function remember(map, value) {
+  if (map.size >= 16) map.delete(map.keys().next().value);
+  const key = randomUUID();
+  map.set(key, value);
+  return key;
+}
+
+const renderPage = pageVersion => `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
@@ -146,12 +165,14 @@ const HTML_PAGE = `<!doctype html>
     --border: #2a303d;
     --text: #e6ebf5;
     --muted: #93a0b8;
-    --accent: #4c8dff;
-    --accent-hover: #679eff;
+    --accent: #3068cc;
+    --accent-hover: #356fdb;
     --ok: #2ecc71;
     --warn: #f1c40f;
     --err: #ff6b6b;
-    --radius: 10px;
+    --radius: 12px;
+    color-scheme: dark;
+    accent-color: #77adff;
   }
   * { box-sizing: border-box; }
   body {
@@ -162,7 +183,18 @@ const HTML_PAGE = `<!doctype html>
     font-size: 14px;
     line-height: 1.5;
   }
+  [hidden] { display: none !important; }
   .wrap { max-width: 1220px; margin: 0 auto; padding: 20px 24px 48px; }
+  h2 { margin: 0; font-size: 16px; font-weight: 600; }
+  .note, .hint { color: var(--muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+  p.note:last-child { margin-bottom: 0; }
+  .issue { color: #ffadab; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .success { color: #7ad99d; }
+  .notice { color: #efd08a; }
+  .between { justify-content: space-between; }
+  .results { white-space: pre-wrap; overflow-wrap: anywhere; }
+  ::selection { color: #fff; background: #2255a4; }
+  :focus-visible { outline: 2px solid #82b3ff !important; outline-offset: 2px; }
   header {
     display: flex; align-items: center; justify-content: space-between;
     gap: 16px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
@@ -170,7 +202,7 @@ const HTML_PAGE = `<!doctype html>
   }
   .brand h1 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
   .brand p { margin: 3px 0 0; color: var(--muted); font-size: 12.5px; }
-  .header-actions { display: flex; align-items: center; gap: 10px; }
+  .header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .tabs { display: flex; gap: 6px; margin: 18px 0 16px; border-bottom: 1px solid var(--border); padding-bottom: 10px; flex-wrap: wrap; }
   .tab {
     background: transparent; color: var(--muted); border: 1px solid transparent;
@@ -189,7 +221,9 @@ const HTML_PAGE = `<!doctype html>
     background: var(--bg); color: var(--text); border: 1px solid var(--border);
     border-radius: 7px; padding: 7px 10px; font-size: 13.5px; font-family: inherit;
   }
-  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  input, select, textarea { min-width: 0; max-width: 100%; }
+  input:focus, select:focus, textarea:focus { border-color: #82b3ff; }
+  input::placeholder, textarea::placeholder { color: #8895ab; }
   button {
     background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
     border-radius: 7px; padding: 7px 13px; cursor: pointer; font-size: 13px; font-weight: 500;
@@ -200,7 +234,10 @@ const HTML_PAGE = `<!doctype html>
   button.danger { color: #ff9c9c; border-color: #5a2a2a; }
   button.danger:hover { background: #3a1d1d; }
   button.sm { padding: 4px 9px; font-size: 12px; }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button:disabled, select:disabled { opacity: 0.55; cursor: not-allowed; }
+  button:active:not(:disabled) { background: #244980; }
+  .table-wrap { overflow-x: auto; }
+  .table-wrap td { overflow-wrap: anywhere; }
   table { width: 100%; border-collapse: collapse; }
   th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
   th { color: var(--muted); font-weight: 500; font-size: 12.5px; white-space: nowrap; }
@@ -216,13 +253,44 @@ const HTML_PAGE = `<!doctype html>
   .dot.warn { background: var(--warn); }
   .dot.err { background: var(--err); }
   .dot.muted { background: #647087; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px; }
-  .form-row { display: grid; grid-template-columns: 180px 1fr; gap: 12px; align-items: center; margin-bottom: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); column-gap: 14px; }
+  .form-row { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 12px; align-items: center; margin-bottom: 12px; }
   .form-row label { color: var(--muted); font-size: 13px; }
-  .title-cell { max-width: 440px; }
-  .title-main { font-weight: 500; word-break: break-word; }
-  .title-sub { font-size: 12px; color: var(--muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
-  .actions-cell { display: flex; gap: 5px; flex-wrap: nowrap; }
+  .title-cell { min-width: 220px; max-width: 420px; }
+  .title-main { font-weight: 500; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .title-sub { font-size: 12px; color: var(--muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: min(400px,28vw); }
+  .actions-cell { display: flex; gap: 6px; align-items: center; white-space: nowrap; }
+  .actions-cell select, .status-picker { padding: 4px 6px; font-size: 12px; }
+  .pager { display: flex; align-items: center; gap: 10px; margin-top: 14px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+  #pageSummary { flex: 1; }
+  #bfContainer { max-height: 54vh; overflow: auto; }
+  #bfContainer th { position: sticky; top: 0; background: var(--surface); }
+  #bfContainer td:nth-child(n+3) { min-width: 165px; white-space: pre-wrap; }
+  #bfContainer .comparison { table-layout: fixed; min-width: 740px; }
+  .comparison th:first-child { width: 42px; }
+  .comparison th:nth-child(2) { width: 17%; }
+  .comparison th:last-child { width: 22%; }
+  .comparison td:nth-child(4) { font-weight: 500; }
+  .comparison td:last-child .note { font-size: 12px; line-height: 1.45; }
+  .comparison td:nth-child(2) { word-break: normal; }
+  #outdatedSummary { flex: 1 1 250px; }
+  #outdatedActions { margin-bottom: 8px; }
+  #outdatedInfo { margin-bottom: 10px; }
+  #outdatedActions select { max-width: 100%; }
+  .batch-actions { margin-top: 14px; margin-bottom: 0; }
+  .settings-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 0.94fr); gap: 16px; align-items: start; }
+  #scopeOptions { border-bottom: 1px solid var(--border); padding-bottom: 12px; margin-bottom: 14px; }
+  #desktopOption { display: grid; gap: 8px; margin-top: 10px; }
+  #customFields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 18px; }
+  #customFields label, .width-line { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
+  #customFields label input, .width-line input { flex: 1; }
+  .width-line output { font-variant-numeric: tabular-nums; color: var(--text); }
+  .preview-pane { position: sticky; top: 16px; }
+  #previewRows { margin-top: 16px; }
+  #previewRows > div { display: grid; grid-template-columns: 68px minmax(0,1fr); align-items: center; gap: 12px; min-height: 36px; }
+  #previewRows > div:nth-child(9) { border-top: 1px solid var(--border); padding-top: 10px; margin-top: 10px; }
+  #previewRows span:first-child { color: var(--muted); font-size: 13px; }
+  #previewRows span:last-child { width: min(100%, var(--sample-width)); padding: 5px 10px; background: var(--bg); white-space: pre; overflow: hidden; text-overflow: ellipsis; }
   .toast {
     position: fixed; right: 20px; bottom: 20px; background: #232a37;
     border: 1px solid var(--accent); color: var(--text); padding: 10px 16px;
@@ -233,8 +301,23 @@ const HTML_PAGE = `<!doctype html>
   .empty { text-align: center; padding: 36px; color: var(--muted); }
   .switch-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
   .check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  @media (max-width: 900px) {
+    .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .preview-pane { position: static; }
+    .sessions-table thead { display: none; }
+    .sessions-table tr { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border-bottom: 1px solid var(--border); padding: 14px 0; }
+    .sessions-table td { display: block; padding: 0; border: 0; }
+    .sessions-table .title-cell { order: -1; flex-basis: 100%; width: 100%; max-width: 100%; }
+    .title-sub { max-width: calc(100vw - 100px); }
+    .sessions-table .actions-cell { flex-wrap: wrap; }
+  }
   @media (max-width: 720px) {
+    .wrap { padding: 16px 12px 32px; }
+    .tab { padding: 6px 9px; }
+    .card { padding: 14px; }
+    .toast { left: 12px; right: 12px; bottom: 12px; }
     .form-row { grid-template-columns: 1fr; gap: 4px; }
+    #customFields { grid-template-columns: minmax(0, 1fr); }
   }
 </style>
 </head>
@@ -243,7 +326,7 @@ const HTML_PAGE = `<!doctype html>
   <header>
     <div class="brand">
       <h1>Agent Title Sync</h1>
-      <p>统一管理 Claude Code · Codex · Antigravity · OpenCode · Cursor · Gemini CLI · DeepSeek Harness · WorkBuddy 会话标题与状态</p>
+      <p>${pageVersion.version === 'unknown' ? '版本未知' : 'v' + pageVersion.version}${pageVersion.fingerprint ? ' · ' + pageVersion.fingerprint : ''} · <span id="versionStatus" role="status">正在核对本地版本…</span></p>
     </div>
     <div class="header-actions">
       <span id="globalBadge" class="pill"><span class="dot muted"></span><span>加载中...</span></span>
@@ -256,14 +339,14 @@ const HTML_PAGE = `<!doctype html>
     <button class="tab active" data-tab="sessions" onclick="switchTab('sessions')">会话总览</button>
     <button class="tab" data-tab="hooks" onclick="switchTab('hooks')">钩子与连通性</button>
     <button class="tab" data-tab="config" onclick="switchTab('config')">规则与模型</button>
-    <button class="tab" data-tab="backfill" onclick="switchTab('backfill')">旧标题清洗 &amp; 日志</button>
+    <button class="tab" data-tab="backfill" onclick="switchTab('backfill')">批量修复与日志</button>
   </nav>
 
   <!-- Tab 1: Sessions -->
   <section id="tab-sessions" class="panel active">
     <div class="card">
       <div class="toolbar">
-        <select id="fAgent" onchange="loadSessions()">
+        <select id="fAgent" aria-label="筛选客户端" onchange="loadSessions(0)">
           <option value="all">全部 Agent</option>
           <option value="claude">Claude Code</option>
           <option value="codex">OpenAI Codex</option>
@@ -274,20 +357,26 @@ const HTML_PAGE = `<!doctype html>
           <option value="dsh">DeepSeek Harness</option>
           <option value="workbuddy">WorkBuddy / CodeBuddy</option>
         </select>
-        <select id="fStatus" onchange="loadSessions()">
+        <select id="fStatus" aria-label="筛选进度" onchange="loadSessions(0)">
           <option value="all">全部状态</option>
           <option value="running">⏳ 进行中</option>
           <option value="waiting">⏸️ 待确认</option>
+          <option value="permission">🔐 待授权</option>
+          <option value="review">📋 待验收</option>
           <option value="done">✅ 已完成</option>
           <option value="error">❌ 异常/中断</option>
+          <option value="interrupted">⏹️ 已中断</option>
+          <option value="unknown">⚪ 未知状态</option>
           <option value="untagged">未标记</option>
         </select>
-        <input id="fQuery" type="text" placeholder="搜索标题、目录或会话 ID..." style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadSessions()" />
-        <button class="primary" onclick="loadSessions()">查询</button>
+        <input id="fQuery" type="text" aria-label="搜索标题、目录或会话 ID" placeholder="搜索标题、目录或会话 ID" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadSessions(0)" />
+        <label class="check"><input id="includeInternal" type="checkbox" onchange="loadSessions(0)">显示子任务</label>
+        <button class="primary" onclick="loadSessions(0)">查询</button>
+        <button onclick="checkMissing()">检查 Codex 遗漏</button>
       </div>
       <div id="offlineBanner" style="display:none;margin-bottom:12px;padding:10px 14px;border-radius:8px;background:#2b2314;border:1px solid #8a6d28;color:#f5d580;font-size:13px"></div>
-      <div style="overflow-x:auto">
-        <table>
+      <div class="table-wrap">
+        <table class="sessions-table">
           <thead>
             <tr>
               <th>Agent</th>
@@ -302,6 +391,12 @@ const HTML_PAGE = `<!doctype html>
           </tbody>
         </table>
       </div>
+      <div class="pager">
+        <span class="note" id="pageSummary" role="status"></span>
+        <select id="pageSize" aria-label="每页会话数" onchange="loadSessions(0)"><option value="25">每页 25 条</option><option value="50">每页 50 条</option><option value="100">每页 100 条</option></select>
+        <button id="prevPage" onclick="loadSessions(pageOffset - pageLimit())" disabled>上一页</button>
+        <button id="nextPage" onclick="loadSessions(pageOffset + pageLimit())" disabled>下一页</button>
+      </div>
     </div>
   </section>
 
@@ -313,95 +408,58 @@ const HTML_PAGE = `<!doctype html>
           <strong>摘要模型与本地接口连通性</strong>
           <span id="llmInfo" class="mono" style="margin-left:10px"></span>
         </div>
-        <div style="display:flex;gap:8px">
-          <button onclick="testLlm()">测试摘要模型</button>
+        <div class="switch-row">
+          <button id="testModel" onclick="testLlm()">测试摘要模型</button>
           <button class="primary" onclick="manageHooks('install','all')">全部挂载/修复 Hooks</button>
           <button class="danger" onclick="manageHooks('uninstall','all')">全部卸载 Hooks</button>
         </div>
       </div>
-      <div id="healthResult" class="mono"></div>
+      <div id="modelResult" class="note" role="status"></div>
+      <div id="healthResult" class="note"></div>
+      <div id="hookResults" class="results" role="status"></div>
+    </div>
+    <div class="card">
+      <div class="toolbar between"><h2>Codex 同步诊断</h2><button onclick="checkMissing()">检查遗漏状态</button></div>
+      <div id="syncHealth" class="results note"></div>
     </div>
     <div id="hooksGrid" class="grid"></div>
   </section>
 
   <!-- Tab 3: Config -->
   <section id="tab-config" class="panel">
-    <div class="card">
-      <div class="form-row">
-        <label>全局总开关</label>
-        <label class="check"><input type="checkbox" id="cfgEnabled" /> 启用所有 Agent 自动标题与状态同步</label>
-      </div>
-      <div class="form-row">
-        <label>状态前缀风格</label>
-        <select id="cfgPrefixStyle" style="max-width:280px">
-          <option value="emoji">Emoji（⏳ / ⏸️ / ✅ / ❌）</option>
-          <option value="bracket">中文标签（[进行中] / [待确认] / [已完成] / [异常]）</option>
-        </select>
-      </div>
-      <div class="form-row">
-        <label>后台摘要开关</label>
-        <label class="check"><input type="checkbox" id="cfgLlmEnabled" /> 使用 LLM 生成纯中文标题与判断完成状态</label>
-      </div>
-      <div class="form-row">
-        <label>标题目标语言</label>
-        <select id="cfgLanguage" style="max-width:280px">
-          <option value="zh-CN">简体中文（zh-CN）</option>
-          <option value="ja">日本語（ja）</option>
-          <option value="ko">한국어（ko）</option>
-          <option value="en">English（en）</option>
-        </select>
-      </div>
-      <div class="form-row">
-        <label>OpenAI 兼容接口地址</label>
-        <input type="text" id="cfgBaseUrl" placeholder="http://127.0.0.1:11434/v1" />
-      </div>
-      <div class="form-row">
-        <label>首选摘要模型</label>
-        <input type="text" id="cfgModel" placeholder="qwen2.5:3b / deepseek-chat / gpt-4o-mini" />
-      </div>
-      <div class="form-row">
-        <label>标题最大汉字数</label>
-        <input type="number" id="cfgMaxChars" min="8" max="36" style="max-width:120px" />
-      </div>
-      <div class="form-row">
-        <label>自动重算轮次</label>
-        <input type="text" id="cfgRetitleTurns" placeholder="1, 3" style="max-width:200px" />
-      </div>
-      <div class="form-row">
-        <label>额外命名要求（可选）</label>
-        <textarea id="cfgCustomInstr" rows="2" placeholder="例如：保留核心模块名，不要出现项目路径"></textarea>
-      </div>
-      <div class="form-row">
-        <label>分 Agent 开关</label>
-        <div id="agentToggles" style="display:flex;flex-direction:column;gap:8px"></div>
-      </div>
-      <div style="margin-top:16px;display:flex;gap:10px">
-        <button class="primary" onclick="saveConfigForm()">保存配置（立即生效）</button>
-      </div>
-    </div>
+    ${settingsForm}
   </section>
 
   <!-- Tab 4: Backfill & Logs -->
   <section id="tab-backfill" class="panel">
     <div class="card">
-      <div class="toolbar">
-        <select id="bfAgent">
-          <option value="all">全部 Agent</option>
-          <option value="claude">Claude Code</option>
-          <option value="codex">OpenAI Codex</option>
-          <option value="antigravity">Antigravity</option>
-          <option value="opencode">OpenCode</option>
-          <option value="cursor">Cursor</option>
-          <option value="gemini">Gemini CLI</option>
-          <option value="dsh">DeepSeek Harness</option>
-          <option value="workbuddy">WorkBuddy / CodeBuddy</option>
+      <div class="toolbar" id="batchControls">
+        <select id="batchMode" aria-label="批量操作">
+          <option value="outdated">更新旧版标题</option>
+          <option value="backfill">重新生成标题</option>
+          <option value="restyle">重排已有标题</option>
+          <option value="reconcile">补齐 Codex 遗漏状态</option>
         </select>
-        <input id="bfLimit" type="number" value="10" min="1" max="40" style="width:86px" title="单次清洗上限" />
-        <label class="check"><input type="checkbox" id="bfOnlyNeeds" checked /> 仅处理英文/乱码/未标记状态的会话</label>
-        <button class="primary" id="btnPreviewBf" onclick="previewBackfill()">预览清洗方案</button>
-        <button id="btnApplyBf" onclick="applyBackfill()" disabled>确认写入选中项</button>
+        <select id="bfAgent" aria-label="批量处理客户端"></select>
+        <select id="previewVersion" aria-label="预览版本" hidden><option value="current">当前预览</option></select>
+        <label id="batchLimit">最多 <input id="bfLimit" type="number" value="10" min="1" max="500" style="width:82px" /> 条</label>
+        <label class="check" id="batchNeeds"><input type="checkbox" id="bfOnlyNeeds" checked /> 仅处理需要重命名或缺少进度的会话</label>
+        <button class="primary" id="btnPreviewBf" onclick="previewBackfill()">生成预览</button>
       </div>
-      <div id="bfContainer" class="empty">点击「预览清洗方案」生成新旧标题对照表，确认后再写入。</div>
+      <div class="toolbar" id="outdatedActions" hidden>
+        <span id="outdatedSummary" role="status"></span>
+        <button id="previewOutdated" onclick="outdatedBatch('preview')">生成预览</button>
+        <button id="retryOutdated" onclick="outdatedBatch('retry')">仅重试失败项</button>
+        <button id="regenerateOutdated" onclick="outdatedBatch('regenerate')">全部重新生成</button>
+        <button class="primary" id="applyOutdated" onclick="outdatedBatch('apply')">一键生成并写入</button>
+      </div>
+      <div id="outdatedInfo" class="note" hidden></div>
+      <div id="bfContainer" class="table-wrap" aria-live="polite"></div>
+      <div class="toolbar between batch-actions">
+        <span id="batchSummary" class="note" role="status"></span>
+        <button class="primary" id="btnApplyBf" onclick="applyBackfill()" disabled>写入选中项</button>
+      </div>
+      <div id="snapshots" class="results" aria-live="polite"></div>
     </div>
     <div class="card">
       <div class="toolbar" style="justify-content:space-between;margin-bottom:8px">
@@ -412,22 +470,35 @@ const HTML_PAGE = `<!doctype html>
     </div>
   </section>
 </div>
-<div id="toast" class="toast"></div>
+<div id="toast" class="toast" role="status"></div>
 
 <script>
-const AGENT_NAMES = {
-  claude: 'Claude Code',
-  codex: 'OpenAI Codex',
-  antigravity: 'Antigravity',
-  opencode: 'OpenCode',
-  cursor: 'Cursor',
-  gemini: 'Gemini CLI',
-  dsh: 'DeepSeek Harness',
-  workbuddy: 'WorkBuddy / CodeBuddy',
-};
-const STATUS_LABELS = { running:'⏳ 进行中', waiting:'⏸️ 待确认', done:'✅ 已完成', error:'❌ 异常', untagged:'未标记' };
-let currentConfig = null;
-let bfPreviewItems = [];
+const AGENT_NAMES = ${JSON.stringify(AGENT_LABELS)};
+const STATUS_LABELS = { running:'⏳ 进行中', waiting:'⏸️ 待确认', permission:'🔐 待授权', review:'📋 待验收', done:'✅ 已完成', error:'❌ 异常', interrupted:'⏹️ 已中断', unknown:'⚪ 未知状态', none:'无标记' };
+const get = id => document.getElementById(id);
+const { loadConfigUI, hasUnsavedSettings } = (${mountSettings})({api, toast, updateGlobalBadge, previewExisting, onSaved: invalidateTitlePreview, agents:AGENT_NAMES, presets:${JSON.stringify(PREFIX_PRESETS)}});
+let pageOffset = 0;
+let requestVersion = 0;
+let previewId = '';
+let pendingPreview;
+let outdatedScan;
+const skippedChoices = new Set(readPreference('unchecked', []));
+function readPreference(key, fallback) {
+  try { return JSON.parse(localStorage.getItem('ats.' + key)) ?? fallback; } catch { return fallback; }
+}
+function savePreference(key, value) {
+  try { localStorage.setItem('ats.' + key, JSON.stringify(value)); } catch {}
+}
+const pageLimit = () => Number(get('pageSize').value);
+get('bfAgent').innerHTML = get('fAgent').innerHTML;
+const savedAgent = readPreference('agent', 'all');
+if (Object.hasOwn(AGENT_NAMES, savedAgent)) get('bfAgent').value = savedAgent;
+get('batchControls').addEventListener('change', event => {
+  if (event.target.id === 'bfAgent') savePreference('agent', get('bfAgent').value);
+  if (get('batchMode').value === 'outdated') outdatedBatch();
+  else resetBatch();
+});
+resetBatch();
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -464,18 +535,31 @@ function switchTab(name) {
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
   if (name === 'hooks') loadHooks();
   if (name === 'config') loadConfigUI();
-  if (name === 'backfill') loadLogs();
+  if (name === 'backfill') {
+    loadLogs();
+    if (get('batchMode').value === 'outdated' && !outdatedScan && !pendingPreview) outdatedBatch();
+  }
+  if (name === 'sessions') loadSessions();
 }
 
-async function loadSessions() {
+async function loadSessions(offset = pageOffset) {
+  const revision = ++requestVersion;
+  pageOffset = Math.max(0, offset);
+  get('prevPage').disabled = true;
+  get('nextPage').disabled = true;
+  get('pageSummary').textContent = '';
   const agent = document.getElementById('fAgent').value;
   const status = document.getElementById('fStatus').value;
   const query = document.getElementById('fQuery').value;
   const tbody = document.getElementById('sessionsBody');
   tbody.innerHTML = '<tr><td colspan="5" class="empty">加载中...</td></tr>';
   try {
-    const qs = new URLSearchParams({ agent, status, query, limit: '100' });
+    const qs = new URLSearchParams({ agent, status, query, limit: pageLimit(), offset: pageOffset, includeInternal: get('includeInternal').checked });
     const data = await api('/api/sessions?' + qs);
+    if (revision !== requestVersion) return;
+    get('prevPage').disabled = !pageOffset;
+    get('nextPage').disabled = !data.hasMore;
+    get('pageSummary').textContent = data.sessions.length ? '第 ' + (pageOffset + 1) + '–' + (pageOffset + data.sessions.length) + ' 条' : '';
     const offlineRows = (data.sessions || []).filter(s => s.offline);
     const banner = document.getElementById('offlineBanner');
     if (offlineRows.length > 0) {
@@ -488,37 +572,54 @@ async function loadSessions() {
       tbody.innerHTML = '<tr><td colspan="5" class="empty">没有匹配的会话记录</td></tr>';
       return;
     }
-    tbody.innerHTML = data.sessions.map(s => {
+    tbody.innerHTML = data.sessions.map((s, index) => {
       const sidShort = s.id.length > 14 ? s.id.slice(0, 12) + '…' : s.id;
-      const lockIcon = s.locked ? '🔒' : '🔓';
-      const offlineBadge = s.offline ? ' <span class="pill" style="color:#f1c40f;border-color:#6e5b1e;font-size:11px">离线缓存</span>' : '';
-      const encodedCore = encodeURIComponent(s.coreTitle || s.title || '').replace(/'/g, '%27');
-      return \`<tr>
-        <td><span class="pill">\${esc(s.agentLabel)}</span>\${offlineBadge}</td>
+      const progress = s.status === 'untagged' ? 'none' : s.statusDetail || s.status;
+      const blocked = s.offline || s.fullyLocked;
+      const reason = s.fullyLocked ? '完全锁定，标题与进度均保持不变' : s.locked ? '锁定正文，允许更新进度' : '允许自动同步';
+      const lengths = ['short','standard','detailed'].map((key, position) => s.titles?.[key] ? ['简洁','标准','详细'][position] + ' · ' + s.titles[key] : '').filter(Boolean);
+      const note = s.offline ? '离线缓存' : s.internal ? '子任务' : '';
+      return \`<tr data-index="\${index}">
+        <td>\${esc(s.agentLabel)}\${note ? '<div class="note">'+note+'</div>' : ''}</td>
         <td class="title-cell">
           <div class="title-main">\${esc(s.title || '(无标题)')}</div>
-          <div class="title-sub" title="\${esc(s.cwd || s.id)}">\${esc(s.cwd || sidShort)}</div>
+          <div class="title-sub" title="\${esc([s.cwd, s.id].filter(Boolean).join(' · '))}">\${esc(s.cwd || sidShort)}</div>
+          \${lengths.length && !s.locked ? '<details class="note"><summary>标题候选</summary>' + lengths.map(esc).join('<br>') + '</details>' : ''}
+          \${s.lastWriteError ? '<div class="issue">' + esc(s.lastWriteError) + '</div>' : ''}
         </td>
         <td>
-          <select class="sm" onchange="quickStatus('\${esc(s.agent)}','\${esc(s.id)}',this.value)" style="padding:3px 6px;font-size:12px">
-            <option value="running" \${s.status==='running'?'selected':''}>⏳ 进行中</option>
-            <option value="waiting" \${s.status==='waiting'?'selected':''}>⏸️ 待确认</option>
-            <option value="done" \${s.status==='done'?'selected':''}>✅ 已完成</option>
-            <option value="error" \${s.status==='error'?'selected':''}>❌ 异常</option>
-            <option value="none" \${s.status==='untagged'?'selected':''}>无前缀</option>
+          <select class="status-picker" data-action="status" aria-label="切换进度" \${blocked?'disabled':''}>
+            \${Object.entries(STATUS_LABELS).map(([key,label]) => '<option value="' + key + '"' + (key === progress ? ' selected' : '') + '>' + label + '</option>').join('')}
           </select>
         </td>
         <td class="mono">\${fmtTime(s.updatedAt)}</td>
         <td>
           <div class="actions-cell">
-            <button class="sm" onclick="promptRename('\${esc(s.agent)}','\${esc(s.id)}',decodeURIComponent('\${encodedCore}'))">改名</button>
-            <button class="sm" \${s.locked?'disabled title="请先解锁标题"':''} onclick="regenOne('\${esc(s.agent)}','\${esc(s.id)}',this)">AI重算</button>
-            <button class="sm" title="\${s.locked?'已锁定文字，点击解锁':'未锁定，点击锁定防覆盖'}" onclick="toggleLock('\${esc(s.agent)}','\${esc(s.id)}',\${!s.locked})">\${lockIcon}</button>
+            <button class="sm" data-action="rename" \${blocked?'disabled':''}>改名</button>
+            <button class="sm" data-action="regenerate" \${s.locked || blocked?'disabled title="请先解锁标题并确认客户端在线"':''}>AI 重算</button>
+            <select data-action="lock" aria-label="名称保护" title="\${esc(reason + (s.lockReason ? ' · ' + s.lockReason : ''))}" \${s.offline?'disabled':''}>
+              <option value="unlocked" \${!s.locked && !s.fullyLocked?'selected':''}>未锁定</option>
+              <option value="text" \${s.locked && !s.fullyLocked?'selected':''}>锁定正文</option>
+              <option value="full" \${s.fullyLocked?'selected':''}>完全锁定</option>
+            </select>
           </div>
         </td>
       </tr>\`;
     }).join('');
+    tbody.onchange = event => {
+      const control = event.target;
+      const item = data.sessions[control.closest('tr').dataset.index];
+      if (control.dataset.action === 'status') quickStatus(item.agent, item.id, control.value);
+      if (control.dataset.action === 'lock') toggleLock(item.agent, item.id, control.value);
+    };
+    tbody.onclick = event => {
+      if (!event.target.matches('button[data-action]')) return;
+      const item = data.sessions[event.target.closest('tr').dataset.index];
+      if (event.target.dataset.action === 'rename') promptRename(item.agent, item.id, item.coreTitle || item.title || '');
+      else regenOne(item.agent, item.id, event.target);
+    };
   } catch (e) {
+    if (revision !== requestVersion) return;
     tbody.innerHTML = \`<tr><td colspan="5" class="empty">加载失败：\${esc(e.message)}</td></tr>\`;
   }
 }
@@ -537,16 +638,17 @@ async function quickStatus(agent, id, status) {
   try {
     const res = await api('/api/sessions/rename', { method: 'POST', body: { agent, sessionId: id, status } });
     toast(res.ok ? ('状态已切换：' + res.title) : ('切换失败：' + res.error));
-    loadSessions();
   } catch (e) { toast('失败：' + e.message); }
+  finally { loadSessions(); }
 }
 
-async function toggleLock(agent, id, locked) {
+async function toggleLock(agent, id, value) {
   try {
-    await api('/api/sessions/lock', { method: 'POST', body: { agent, sessionId: id, locked } });
-    toast(locked ? '已锁定标题文字（仅自动更新状态图标）' : '已解除标题锁定');
-    loadSessions();
+    const result = await api('/api/sessions/lock', { method: 'POST', body: { agent, sessionId: id, locked: value !== 'unlocked', fullyLocked: value === 'full' } });
+    if (!result.ok) throw new Error(result.error || '锁定失败');
+    toast({ unlocked: '已解除锁定', text: '已锁定正文，仍会同步进度', full: '已锁定正文和进度' }[value]);
   } catch (e) { toast('失败：' + e.message); }
+  finally { loadSessions(); }
 }
 
 async function regenOne(agent, id, btn) {
@@ -562,13 +664,20 @@ async function regenOne(agent, id, btn) {
 async function loadHooks() {
   try {
     const data = await api('/api/status');
-    currentConfig = data.config;
     updateGlobalBadge(data.config);
     document.getElementById('llmInfo').textContent = (data.config.llm.baseUrl || '') + ' · ' + (data.config.llm.model || '');
     const agyNote = data.agy?.ok
       ? ('Antigravity 本地 RPC 已连接 (' + data.agy.address + ')')
       : ('Antigravity 本地 RPC 离线，请启动 Antigravity 后刷新。');
     document.getElementById('healthResult').textContent = agyNote;
+    const health = data.syncHealth?.codex;
+    const when = timestamp => timestamp ? fmtTime(timestamp) : '暂无记录';
+    get('syncHealth').textContent = health ? [
+      '上次触发 ' + when(health.lastHookAt) + '   ·   上次写入 ' + when(health.lastWriteAt) + '   ·   待补齐 ' + (health.pending ?? '未知') + ' 条',
+      '最近模型耗时 ' + (health.lastModelMs == null ? '尚未记录' : health.lastModelMs + ' ms'),
+      health.desktop === 'verified' ? '桌面侧栏已验证' : '桌面侧栏尚未核验。写入成功后，客户端可能尚未刷新。',
+      health.lastError ? '最近异常 ' + when(health.lastErrorAt) + '   ' + health.lastError : '',
+    ].filter(Boolean).join('\\n') : '暂无诊断记录';
 
     const grid = document.getElementById('hooksGrid');
     grid.innerHTML = Object.values(data.hooks).map(h => {
@@ -580,6 +689,7 @@ async function loadHooks() {
           <span class="pill"><span class="dot \${dotCls}"></span>\${stText}</span>
         </div>
         <div class="mono" style="word-break:break-all;margin-bottom:10px">\${esc(h.path || '')}</div>
+        \${h.expectedCount ? '<p class="note">' + h.trustedEnabledCount + '/' + h.expectedCount + ' 条钩子已启用并受信任</p>' : ''}
         \${h.detail ? '<div style="margin-bottom:10px">' + esc(h.detail) + '</div>' : ''}
         <div style="display:flex;gap:8px">
           <button class="sm primary" onclick="manageHooks('install','\${esc(h.agent)}')">挂载 / 修复</button>
@@ -591,91 +701,285 @@ async function loadHooks() {
 }
 
 async function manageHooks(action, agent) {
+  if (action === 'uninstall' && !confirm('卸载' + (agent === 'all' ? '所有客户端' : AGENT_NAMES[agent]) + '的标题同步钩子？')) return;
+  const box = get('hookResults');
+  box.textContent = '正在处理钩子…';
   try {
-    await api('/api/hooks', { method: 'POST', body: { action, agent } });
-    toast((action === 'install' ? '已写入钩子配置：' : '已卸载 ') + (agent === 'all' ? '全部 Agent' : AGENT_NAMES[agent]));
-    loadHooks();
-  } catch (e) { toast('操作失败：' + e.message); }
+    const response = await api('/api/hooks', { method: 'POST', body: { action, agent } });
+    box.className = 'results ' + (response.ok ? 'success' : 'notice');
+    box.textContent = Object.entries(response.result).map(([key, result]) => {
+      const label = result.skipped ? '已跳过' : !result.ok ? '操作失败' : action === 'install' ? '已写入配置' : '已卸载';
+      return [AGENT_NAMES[key], label, result.error || result.detail].filter(Boolean).join(' · ');
+    }).join('\\n') || '没有可操作的客户端。';
+    await loadHooks();
+  } catch (e) { box.className = 'issue'; box.textContent = '操作失败，' + e.message; }
 }
 
 async function testLlm() {
-  const el = document.getElementById('healthResult');
+  const el = get('modelResult');
+  get('testModel').disabled = true;
+  el.className = 'note';
   el.textContent = '正在测试摘要模型连接...';
   try {
     const r = await api('/api/test-llm', { method: 'POST' });
-    el.textContent = r.ok
-      ? \`✅ 模型连通正常 (\${r.model}, \${r.latencyMs}ms) → 示例输出：\${r.sampleTitle} [\${r.sampleState}]\`
-      : \`❌ 调用失败 (\${r.model})：\${r.error || '未知错误'}\`;
-  } catch (e) { el.textContent = '❌ 测试异常：' + e.message; }
+    const check = value => value === undefined ? '未检验' : value ? '通过' : '未通过';
+    el.className = 'results ' + (r.ok ? 'success' : 'issue');
+    const examples = r.schemaOk && r.sampleTitles ? ['简洁  ' + (r.sampleTitles.short || '无可用候选'), '标准  ' + (r.sampleTitles.standard || '无可用候选'), '详细  ' + (r.sampleTitles.detailed || '无可用候选')] : [];
+    el.textContent = ['连接' + check(r.transportOk) + ' · 格式' + check(r.schemaOk) + ' · 主题' + check(r.topicOk) + ' · ' + r.latencyMs + ' ms',
+      r.error, ...examples].filter(Boolean).join('\\n');
+  } catch (e) { el.className = 'issue'; el.textContent = '测试异常，' + e.message; }
+  finally { get('testModel').disabled = false; }
 }
 
-async function loadConfigUI() {
-  const data = await api('/api/config');
-  currentConfig = data.config;
-  updateGlobalBadge(currentConfig);
-  document.getElementById('cfgEnabled').checked = !!currentConfig.enabled;
-  document.getElementById('cfgPrefixStyle').value = currentConfig.prefixStyle || 'emoji';
-  document.getElementById('cfgLlmEnabled').checked = !!currentConfig.llm.enabled;
-  document.getElementById('cfgLanguage').value = currentConfig.llm.language || 'zh-CN';
-  document.getElementById('cfgBaseUrl').value = currentConfig.llm.baseUrl || '';
-  document.getElementById('cfgModel').value = currentConfig.llm.model || '';
-  document.getElementById('cfgMaxChars').value = currentConfig.llm.maxTitleChars || 22;
-  document.getElementById('cfgRetitleTurns').value = (currentConfig.llm.retitleOnTurns || [1,3]).join(', ');
-  document.getElementById('cfgCustomInstr').value = currentConfig.llm.customInstruction || '';
-
-  const box = document.getElementById('agentToggles');
-  box.innerHTML = Object.entries(AGENT_NAMES).map(([k, label]) => {
-    const a = currentConfig.agents[k] || {};
-    return \`<div class="switch-row">
-      <strong style="width:140px">\${label}</strong>
-      <label class="check"><input type="checkbox" data-ag="\${k}" data-field="enabled" \${a.enabled?'checked':''}/> 启用</label>
-      <label class="check"><input type="checkbox" data-ag="\${k}" data-field="autoRename" \${a.autoRename?'checked':''}/> 自动中文改名</label>
-      <label class="check"><input type="checkbox" data-ag="\${k}" data-field="statusPrefix" \${a.statusPrefix?'checked':''}/> 状态前缀</label>
-      \${k === 'codex' ? \`<label class="check" title="向当前桌面会话提供同步提示，每轮开始和结束时可各调用一次查询和改名工具"><input type="checkbox" data-ag="codex" data-field="desktopSync" \${a.desktopSync?'checked':''}/> 桌面侧栏同步（额外工具调用）</label>\` : ''}
-    </div>\`;
-  }).join('');
+function resetBatch() {
+  previewId = '';
+  clearInterval(pendingPreview?.timer);
+  pendingPreview = null;
+  outdatedScan = null;
+  const mode = get('batchMode').value;
+  const outdated = mode === 'outdated';
+  get('bfAgent').hidden = mode === 'reconcile';
+  get('batchLimit').hidden = mode === 'reconcile' || outdated;
+  get('batchNeeds').hidden = mode !== 'backfill';
+  get('outdatedActions').hidden = true;
+  get('outdatedInfo').hidden = true;
+  get('previewVersion').hidden = true;
+  get('btnPreviewBf').textContent = outdated ? '刷新名单' : '生成预览';
+  get('btnPreviewBf').title = outdated ? '只核对本地记录，保留已生成的预览' : '';
+  get('btnPreviewBf').classList.toggle('primary', !outdated);
+  get('btnApplyBf').hidden = outdated;
+  get('btnApplyBf').disabled = true;
+  get('bfContainer').replaceChildren();
+  get('batchSummary').textContent = {
+    backfill: '点击「生成预览」后按已保存的规则调用模型，跳过已锁定的会话。',
+    outdated: '扫描当前范围内的全部旧版标题，不调用模型。',
+    restyle: '只用已有标题和缓存候选排版。锁定正文的会话只更新进度，完全锁定的会话会跳过。',
+    reconcile: '核对 Codex 已记录的会话，确认后仅补齐遗漏的状态。',
+  }[mode];
 }
 
-async function saveConfigForm() {
-  const agents = {};
-  document.querySelectorAll('#agentToggles input[data-ag]').forEach(inp => {
-    const ag = inp.dataset.ag;
-    if (!agents[ag]) agents[ag] = {};
-    agents[ag][inp.dataset.field] = inp.checked;
-  });
-  const turns = document.getElementById('cfgRetitleTurns').value
-    .split(/[,，\\s]+/).map(n => parseInt(n, 10)).filter(n => Number.isFinite(n) && n > 0);
-  const patch = {
-    enabled: document.getElementById('cfgEnabled').checked,
-    prefixStyle: document.getElementById('cfgPrefixStyle').value,
-    llm: {
-      enabled: document.getElementById('cfgLlmEnabled').checked,
-      language: document.getElementById('cfgLanguage').value,
-      baseUrl: document.getElementById('cfgBaseUrl').value.trim(),
-      model: document.getElementById('cfgModel').value.trim(),
-      maxTitleChars: parseInt(document.getElementById('cfgMaxChars').value, 10) || 22,
-      retitleOnTurns: turns.length ? turns : [1, 3],
-      customInstruction: document.getElementById('cfgCustomInstr').value.trim(),
-    },
-    agents,
-  };
+function invalidateTitlePreview() {
+  const mode = get('batchMode').value;
+  if (mode === 'reconcile' || pendingPreview?.action === 'apply' || (!previewId && !pendingPreview && !outdatedScan)) return;
+  if (mode === 'outdated') return outdatedBatch();
+  resetBatch();
+  batchBusy(false);
+  get('batchSummary').textContent = '规则已更新，请重新生成预览。';
+}
+
+function needsSettingsSave() {
+  if (get('batchMode').value === 'reconcile' || !hasUnsavedSettings()) return false;
+  toast('请先到「规则与模型」保存修改，再继续操作。');
+  return true;
+}
+
+function previewExisting(agent, mode) {
+  if (get('btnPreviewBf').disabled) return toast('上一批仍在处理中，请稍后再试。');
+  const sameView = mode === 'outdated' && get('batchMode').value === mode && get('bfAgent').value === agent && outdatedScan;
+  get('batchMode').value = mode;
+  get('bfAgent').value = agent;
+  savePreference('agent', agent);
+  if (!sameView) resetBatch();
+  switchTab('backfill');
+  if (mode === 'outdated') return;
+  if (mode === 'restyle') previewBackfill();
+  else get('btnPreviewBf').focus();
+}
+
+function checkMissing() {
+  if (get('btnPreviewBf').disabled) return toast('上一批仍在处理中，请稍后再试。');
+  get('batchMode').value = 'reconcile';
+  switchTab('backfill');
+  resetBatch();
+  previewBackfill();
+}
+
+function batchBusy(busy) {
+  document.querySelectorAll('#batchControls input, #batchControls button, #batchControls select, #bfContainer input, #outdatedActions button').forEach(control => control.disabled = busy);
+  get('btnApplyBf').disabled = busy || !previewId || !document.querySelector('.bf-chk:checked');
+}
+
+function showOutdatedScan(result, progress = false) {
+  const { items, uncertain, history = [], version = 'current' } = result;
+  const total = items.length;
+  if (result.error || (!progress && total && !result.scanId)) throw new Error(result.error || '扫描结果无效');
+  if (!progress) outdatedScan = result;
+  const pending = items.filter(item => item.pending).length;
+  const failed = items.filter(item => (item.ok === false || item.lastError) && !item.skipped && !item.applied).length;
+  const unfinished = items.filter(item => !item.applied).length;
+  const stale = items.filter(item => item.stale).length;
+  const current = version === 'current';
+  const versions = get('previewVersion');
+  versions.hidden = history.length === 0;
+  versions.replaceChildren(new Option('当前预览', 'current'), ...history.map(entry => new Option(entry.label, entry.id)));
+  versions.value = version;
+  get('outdatedActions').hidden = false;
+  const offline = (result.offlineAgents || []).map(agent => AGENT_NAMES[agent] || agent).join('、');
+  const notes = [uncertain && '已保留 ' + uncertain + ' 条来源不明的标题', offline && offline + ' 离线，启动后可刷新名单'];
+  if (current && items.some(item => item.error?.includes('旧版未细分格式和宽度错误'))) {
+    notes.push('旧版没有记录具体失败原因。新版已放宽长度和格式要求，可仅重试失败项，保留成功预览。');
+  }
+  get('outdatedSummary').textContent = total ? ['共 ' + total + ' 条', pending && '待生成 ' + pending + ' 条',
+    failed && '失败 ' + failed + ' 条', stale && '已失效 ' + stale + ' 条'].filter(Boolean).join('，') : '没有需要更新的旧版标题';
+  get('previewOutdated').hidden = !current || !pending;
+  get('previewOutdated').textContent = (pending === total ? '生成预览 ' : '只生成待处理的 ') + pending + ' 条';
+  get('applyOutdated').hidden = !current || !total || pending !== total;
+  get('applyOutdated').textContent = '一键生成并写入 ' + total + ' 条';
+  get('retryOutdated').hidden = !current || !failed;
+  get('retryOutdated').textContent = '仅重试失败的 ' + failed + ' 条';
+  get('regenerateOutdated').hidden = !current || !unfinished || pending === unfinished;
+  get('regenerateOutdated').textContent = unfinished === total ? '全部重新生成' : '重新生成未写入项';
+  const info = get('outdatedInfo');
+  info.hidden = false;
+  if (total) notes.unshift(current ? '刷新名单和写入已有预览不调用模型。' : '已保存的历史预览，可勾选写入。');
+  info.textContent = notes.filter(Boolean).join('  ');
+  for (const saved of result.snapshots || []) addSnapshot(saved);
+  renderBatch(result, true);
+  get('btnApplyBf').hidden = !progress && (!result.previewId || !document.querySelector('.bf-chk'));
+  if (progress) batchBusy(true);
+}
+
+async function outdatedBatch(action) {
+  if (action && (pendingPreview || !outdatedScan?.total || needsSettingsSave())) return;
+  const agent = get('bfAgent').value;
+  const version = get('previewVersion').value || 'current';
+  const { scanId, items = [] } = outdatedScan || {};
+  const total = items.filter(item => action === 'retry' ? (item.ok === false || item.lastError) && !item.skipped && !item.applied : action === 'preview' ? item.pending : !item.applied).length;
+  const prompts = { apply: '生成并直接写入，写入前会保存快照', preview: '仅生成尚未预览的标题，不写入',
+    retry: '只重试失败项，保留已有候选，不写入', regenerate: '重新生成未写入的标题，成功后替换当前预览，不写入' };
+  if (action && !confirm(prompts[action] + '。将调用摘要模型处理 ' + total + ' 条会话，可能产生费用。确认继续？')) return;
+  if (!action) {
+    clearInterval(pendingPreview?.timer);
+    get('batchLimit').hidden = get('batchNeeds').hidden = get('btnApplyBf').hidden = true;
+    get('btnPreviewBf').textContent = '刷新名单';
+    get('btnPreviewBf').classList.remove('primary');
+    get('bfAgent').hidden = false;
+    if (outdatedScan?.agent !== agent) resetBatch();
+  }
+  const request = { action };
+  pendingPreview = request;
+  batchBusy(true);
+  const summary = get('batchSummary');
+  summary.textContent = action ? '正在生成标题，0 / ' + total : '正在核对名单和已保存的预览，不调用模型。';
+  const post = body => api('/api/outdated', { method: 'POST', body });
+  function follow(id, resumed) {
+    let polling = false;
+    request.timer = setInterval(async () => {
+      if (polling) return;
+      polling = true;
+      try {
+        const progress = await post({ scanId: id, action: 'progress' });
+        if (pendingPreview !== request) return;
+        if (!progress.stage && resumed) return outdatedBatch();
+        if (progress.stage) {
+          if (progress.items) showOutdatedScan(progress, true);
+          summary.textContent = (progress.stage === 'write' ? '正在写入，' : '正在生成标题，') + progress.done + ' / ' + progress.total;
+        }
+      } catch (error) {
+        if (pendingPreview === request && resumed) {
+          clearInterval(request.timer);
+          pendingPreview = null;
+          batchBusy(false);
+          summary.textContent = '进度读取失败，可刷新名单恢复已生成的预览。';
+        }
+      } finally { polling = false; }
+    }, 1200);
+  }
+  if (action) follow(scanId, false);
   try {
-    const data = await api('/api/config', { method: 'POST', body: patch });
-    currentConfig = data.config;
-    updateGlobalBadge(currentConfig);
-    toast('配置已保存，所有 Agent Hook 立即生效');
-  } catch (e) { toast('保存失败：' + e.message); }
+    const result = await post(action ? { scanId, action } : { agent, version });
+    if (pendingPreview !== request) return;
+    if (result.busy) {
+      request.resumed = true;
+      showOutdatedScan(result, true);
+      summary.textContent = '已接回正在处理的任务，' + result.done + ' / ' + result.total;
+      follow(result.scanId, true);
+    } else if (action === 'apply') {
+      showBatchResult(result);
+      get('outdatedActions').hidden = get('outdatedInfo').hidden = true;
+      outdatedScan = null;
+    } else {
+      showOutdatedScan(result);
+    }
+  } catch (error) {
+    if (pendingPreview === request) summary.textContent = error.message + '。可刷新名单，已保存的预览不会丢失。';
+  } finally {
+    if (!request.resumed) clearInterval(request.timer);
+    if (pendingPreview === request && !request.resumed) {
+      pendingPreview = null;
+      batchBusy(false);
+    }
+  }
+}
+
+function renderBatch(result, preview) {
+  const items = result.items || [];
+  const box = get('bfContainer');
+  const scrollTop = box.scrollTop;
+  const outdated = get('batchMode').value === 'outdated';
+  previewId = preview ? result.previewId : '';
+  if (!items.length) {
+    box.innerHTML = outdated ? '' : '<div class="empty">' + (get('batchMode').value === 'reconcile' ? '未发现遗漏的 Codex 状态。' : '本次没有匹配的会话，请调整范围后重试。') + '</div>';
+    get('batchSummary').textContent = result.error || '';
+    return;
+  }
+  const all = preview ? '<input type="checkbox" id="pickAll" checked aria-label="选择所有可写入的会话">' : '';
+  box.innerHTML = '<table class="comparison"><thead><tr><th>' + all + '</th><th>客户端</th><th>原标题</th><th>新标题预览</th><th>处理结果</th></tr></thead><tbody>' + items.map((item, index) => {
+    const canApply = item.ok && !item.skipped && !item.applied && !item.pending && item.newTitle;
+    const checked = skippedChoices.has(item.candidateId) || item.lastError ? '' : ' checked';
+    const check = preview && canApply ? '<input type="checkbox" class="bf-chk"' + checked + ' data-idx="' + index + '" aria-label="选择会话 ' + (index + 1) + '">' : '';
+    const state = item.pending ? '待生成' : item.applied ? '已写入' : item.stale ? '已失效' : item.skipped ? '已跳过' :
+      !item.ok ? '失败' : item.writeError ? '写入失败' : item.lastError ? '保留上次预览' : preview ? '可写入' : '已写入';
+    const detail = item.writeError || item.lastError || item.error || item.reason || (item.skipped ? '受保护、内容无变化或已被修改' : '');
+    const color = item.pending ? 'note' : item.skipped || item.lastError ? 'notice' : !item.ok || item.writeError ? 'issue' : 'success';
+    return '<tr><td>' + check + '</td><td>' + esc(AGENT_NAMES[item.agent] || item.agent || 'Codex') + '<div class="mono">' + esc(item.sessionId?.slice(0,12)) + '</div></td>' +
+      '<td>' + esc(item.oldTitle || '(空)') + '</td><td>' + esc(item.newTitle || '—') + '</td><td class="' + color + '">' + state + (detail ? '<div class="note">' + esc(detail) + '</div>' : '') + '</td></tr>';
+  }).join('') + '</tbody></table>';
+  box.scrollTop = scrollTop;
+  const summary = '已跳过 ' + (result.skipped || 0) + ' 条，失败 ' + (result.failed || 0) + ' 条';
+  if (!preview) {
+    get('batchSummary').textContent = '已写入 ' + result.succeeded + ' 条，' + summary;
+    return;
+  }
+  const boxes = [...box.querySelectorAll('.bf-chk')];
+  const pickAll = get('pickAll');
+  pickAll.hidden = !boxes.length;
+  const count = event => {
+    if (event && outdated) {
+      for (const control of boxes) {
+        const id = items[Number(control.dataset.idx)].candidateId;
+        if (control.checked) skippedChoices.delete(id);
+        else if (id) skippedChoices.add(id);
+      }
+      savePreference('unchecked', [...skippedChoices].slice(-4000));
+    }
+    const selected = boxes.filter(control => control.checked).length;
+    pickAll.indeterminate = selected > 0 && selected < boxes.length;
+    pickAll.checked = selected === boxes.length;
+    get('btnApplyBf').disabled = !selected || !previewId;
+    get('btnApplyBf').textContent = outdated ? '写入选中 ' + selected + ' 条' : '写入选中项';
+    const applied = items.filter(item => item.applied).length;
+    get('batchSummary').textContent = outdated ? [applied && '已写入 ' + applied + ' 条', boxes.length && '已选 ' + selected + ' / ' + boxes.length + ' 条可写入预览'].filter(Boolean).join('，') :
+      '已选 ' + selected + ' / ' + boxes.length + ' 条，' + summary;
+  };
+  pickAll.onchange = event => { boxes.forEach(control => control.checked = pickAll.checked); count(event); };
+  boxes.forEach(control => control.onchange = count);
+  count();
 }
 
 async function previewBackfill() {
-  const btn = document.getElementById('btnPreviewBf');
-  const applyBtn = document.getElementById('btnApplyBf');
-  const box = document.getElementById('bfContainer');
-  btn.disabled = true; btn.textContent = '生成预览中...';
-  applyBtn.disabled = true;
-  box.innerHTML = '<div class="empty">正在调用摘要模型生成对照预览，请稍候...</div>';
+  const mode = get('batchMode').value;
+  if (mode === 'outdated') return outdatedBatch();
+  if (needsSettingsSave()) return;
+  if (mode !== 'reconcile' && !get('bfLimit').reportValidity()) return;
+  resetBatch();
+  const request = {};
+  pendingPreview = request;
+  batchBusy(true);
+  const box = get('bfContainer');
+  box.innerHTML = '<div class="empty">正在生成预览…</div>';
   try {
-    const res = await api('/api/backfill', {
+    const res = await api('/api/' + mode, {
       method: 'POST',
       body: {
         agent: document.getElementById('bfAgent').value,
@@ -684,51 +988,84 @@ async function previewBackfill() {
         dryRun: true,
       },
     });
-    bfPreviewItems = (res.items || []).filter(item => item.ok && !item.skipped && item.newTitle);
-    if (!bfPreviewItems.length) {
-      box.innerHTML = '<div class="empty">没有需要清洗的历史会话标题。</div>';
-      return;
-    }
-    box.innerHTML = \`<table><thead><tr>
-      <th><input type="checkbox" checked onchange="document.querySelectorAll('.bf-chk').forEach(c=>c.checked=this.checked)"/></th>
-      <th>Agent</th><th>原标题</th><th>新中文标题（预览）</th>
-    </tr></thead><tbody>\` + bfPreviewItems.map((it, i) => \`<tr>
-      <td><input type="checkbox" class="bf-chk" data-idx="\${i}" checked /></td>
-      <td><span class="pill">\${esc(AGENT_NAMES[it.agent] || it.agent)}</span></td>
-      <td class="mono">\${esc(it.oldTitle || '(空)')}</td>
-      <td><strong>\${esc(it.newTitle)}</strong></td>
-    </tr>\`).join('') + '</tbody></table>';
-    applyBtn.disabled = false;
+    if (pendingPreview === request) renderBatch(res, true);
   } catch (e) {
-    box.innerHTML = '<div class="empty">预览失败：' + esc(e.message) + '</div>';
+    if (pendingPreview === request) box.innerHTML = '<div class="empty">预览失败：' + esc(e.message) + '</div>';
   } finally {
-    btn.disabled = false; btn.textContent = '预览清洗方案';
+    if (pendingPreview === request) {
+      pendingPreview = null;
+      batchBusy(false);
+    }
   }
 }
 
-async function applyBackfill() {
-  const selected = [];
-  document.querySelectorAll('.bf-chk:checked').forEach(c => {
-    const it = bfPreviewItems[parseInt(c.dataset.idx, 10)];
-    if (it) selected.push(it);
-  });
-  if (!selected.length) return toast('请至少勾选一条会话');
-  const btn = document.getElementById('btnApplyBf');
-  btn.disabled = true; btn.textContent = '写入中...';
-  let ok = 0;
-  for (const it of selected) {
-    try {
-      const r = await api('/api/sessions/rename', {
-        method: 'POST',
-        body: { agent: it.agent, sessionId: it.sessionId, title: it.newTitle, status: it.status, lock: false, expectedTitle: it.expectedTitle ?? it.oldTitle },
-      });
-      if (r.ok) ok++;
-    } catch {}
-  }
-  toast(\`已完成批量写回：\${ok} / \${selected.length} 条\`);
-  btn.textContent = '确认写入选中项';
+function showBatchResult(result) {
+  renderBatch(result, false);
+  if (result.snapshotId) addSnapshot(result);
   loadLogs();
   loadSessions();
+}
+
+async function applyBackfill() {
+  if (needsSettingsSave()) return;
+  const indices = [...document.querySelectorAll('.bf-chk:checked')].map(control => Number(control.dataset.idx));
+  if (!indices.length || !previewId) return;
+  const selection = { previewId, indices };
+  const outdated = get('batchMode').value === 'outdated';
+  if (outdated && !confirm('写入已勾选的 ' + indices.length + ' 条预览？不调用模型，写入前会保存快照。')) return;
+  batchBusy(true);
+  get('btnApplyBf').textContent = '正在写入…';
+  try {
+    const result = await api('/api/apply-preview', { method: 'POST', body: selection });
+    if (outdated) {
+      result.items.forEach((item, index) => {
+        const previous = outdatedScan.items[indices[index]];
+        if (item.skipped) Object.assign(previous, { skipped: true, error: item.error });
+        else if (item.ok) previous.applied = true;
+        else previous.writeError = item.error || '写入失败，已保留预览';
+      });
+      if (result.snapshotId) addSnapshot(result);
+      showOutdatedScan(outdatedScan);
+      get('batchSummary').textContent = '本次写入 ' + result.succeeded + ' 条，跳过 ' + result.skipped + ' 条，失败 ' + result.failed + ' 条。未写入的预览已保留。';
+      loadLogs();
+      loadSessions();
+    } else showBatchResult(result);
+  } catch (error) {
+    if (!outdated) resetBatch();
+    get('batchSummary').textContent = '写入失败，' + error.message;
+  } finally {
+    if (!outdated) get('btnApplyBf').textContent = '写入选中项';
+    else get('btnApplyBf').textContent = '写入选中 ' + document.querySelectorAll('.bf-chk:checked').length + ' 条';
+    batchBusy(false);
+  }
+}
+
+function addSnapshot({ snapshotId, snapshotPath }) {
+  if ([...get('snapshots').children].some(entry => entry.dataset.id === snapshotId)) return;
+  const row = document.createElement('div');
+  row.dataset.id = snapshotId;
+  row.className = 'toolbar between batch-actions';
+  const info = document.createElement('span');
+  info.className = 'note';
+  info.textContent = '快照已保存至 ' + snapshotPath;
+  const button = document.createElement('button');
+  button.textContent = '撤销这次写入';
+  button.onclick = async () => {
+    if (!confirm('还原这次写入前的标题？已锁定或另有修改的会话可能被跳过。')) return;
+    button.disabled = true;
+    try {
+      const result = await api('/api/restore', { method:'POST', body:{ snapshotId } });
+      const reasons = [...new Set((result.skippedItems || []).map(item => item.reason))];
+      info.textContent = '已还原 ' + result.restored + ' 条，跳过 ' + result.skipped + ' 条，失败 ' + result.failed + ' 条。' + (reasons.length ? reasons.join('。') + '。' : '') + '快照 ' + snapshotPath;
+      if (result.failed) button.disabled = false;
+      else button.remove();
+      if (result.restored && get('batchMode').value === 'outdated' && !get('btnPreviewBf').disabled) outdatedBatch();
+      loadSessions();
+      loadLogs();
+    } catch (error) { button.disabled = false; toast('还原失败，' + error.message); }
+  };
+  row.append(info, button);
+  get('snapshots').prepend(row);
 }
 
 async function loadLogs() {
@@ -737,7 +1074,7 @@ async function loadLogs() {
     const data = await api('/api/logs?limit=60');
     if (!data.logs.length) { box.textContent = '(暂无事件日志)'; return; }
     box.textContent = data.logs.map(l =>
-      \`[\${(l.ts||'').replace('T',' ').slice(0,19)}] [\${l.agent||'-'}] \${l.event||l.action||''} → \${l.title||''} \${l.ok===false ? ('ERR: '+l.error) : ''} \${l.latencyMs ? '('+l.latencyMs+'ms)' : ''}\`
+      \`[\${fmtTime(l.ts)}] [\${l.agent||'-'}] \${l.event||l.action||''} → \${l.title||''} \${l.error || ''} \${l.latencyMs ? '('+l.latencyMs+'ms)' : ''}\`
     ).join('\\n');
   } catch (e) { box.textContent = '加载日志失败：' + e.message; }
 }
@@ -751,16 +1088,61 @@ function updateGlobalBadge(cfg) {
 
 async function shutdownPanel() {
   if (!confirm('关闭后仅退出本地管理网页，不影响各 Agent 后台 Hooks 运行。确定退出？')) return;
-  try { await api('/api/shutdown', { method: 'POST' }); } catch {}
+  try { await api('/api/shutdown', { method: 'POST' }); } catch (error) { return toast(error.message); }
   document.body.innerHTML = '<div style="padding:60px;text-align:center;color:#93a0b8">管理面板已退出，可关闭此标签页。各 Agent Hooks 仍在后台正常运行。</div>';
 }
 
-async function refreshAll() {
-  const data = await api('/api/config');
-  updateGlobalBadge(data.config);
-  loadSessions();
+const pageVersion = ${JSON.stringify(pageVersion)};
+let versionCheck = 0;
+async function checkVersion() {
+  const status = get('versionStatus');
+  if (!status) return;
+  const check = ++versionCheck;
+  let message = '无法核实本地版本';
+  let detail = '请确认面板可用并重新检查。';
+  try {
+    const response = await fetch('/api/version', { cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(4000) });
+    const { running, disk } = response.ok ? (await response.json() ?? {}) : {};
+    const valid = build => typeof build?.version === 'string' && build.version && typeof build.fingerprint === 'string' && build.fingerprint;
+    const same = (left, right) => left.version === right.version && left.fingerprint === right.fingerprint;
+    const label = build => 'v' + build.version + ' · ' + build.fingerprint;
+    if (valid(running) && valid(disk)) {
+      detail = '运行中 ' + label(running) + '，本机文件 ' + label(disk) + '。';
+      if (!same(running, disk)) {
+        message = '需重启面板';
+        detail += '请退出面板后重新打开。';
+      } else if (valid(pageVersion)) {
+        message = same(pageVersion, running) ? '本地已是最新' : '页面可刷新';
+        if (message === '页面可刷新') detail += '请用浏览器重新加载本页。';
+      }
+    }
+  } catch (error) {
+    if (error.name === 'TypeError') {
+      message = '连接已断开';
+      detail = '请确认本地面板正在运行。';
+    }
+  }
+  if (check !== versionCheck) return;
+  status.textContent = message;
+  status.title = detail;
+  status.classList.toggle('notice', message !== '本地已是最新');
 }
 
+async function refreshAll() {
+  checkVersion();
+  const active = document.querySelector('.tab.active')?.dataset.tab;
+  if (active === 'hooks') return loadHooks();
+  if (active === 'config') return loadConfigUI();
+  if (active === 'backfill') return loadLogs();
+  try {
+    const data = await api('/api/config');
+    updateGlobalBadge(data.config);
+    loadSessions();
+  } catch (error) { toast('刷新失败，' + error.message); }
+}
+
+window.addEventListener('pageshow', event => { if (event.persisted) checkVersion(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkVersion(); });
 refreshAll();
 </script>
 </body>
@@ -780,8 +1162,83 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
     return { url: existing.url, port: existing.port, server: null, alreadyRunning: true };
   }
 
+  const running = readLocalVersion() ?? { version: PACKAGE_VERSION, fingerprint: null };
+  const html = renderPage(running);
   let lastActivity = Date.now();
   let server;
+  const previews = new Map();
+  const snapshots = new Map();
+  const scans = new Map();
+  const drafts = openTitlePreviews();
+  let updating;
+
+  function withSnapshot(result) {
+    if (!result.snapshotPath) return result;
+    return { ...result, snapshotId: remember(snapshots, result.snapshotPath) };
+  }
+
+  function publishScan(scan) {
+    const items = scan.items;
+    const scanId = items.length ? remember(scans, scan) : null;
+    const previewId = items.some(writable) ? remember(previews, scan) : null;
+    const undo = [...snapshots].map(([snapshotId, snapshotPath]) => ({ snapshotId, snapshotPath }));
+    return { ...scan, total: items.length, scanId, previewId, snapshots: undo };
+  }
+
+  async function outdatedRequest(body, res) {
+    const { action, agent = 'all', scanId, version = 'current' } = body;
+    if (action === 'progress') {
+      return sendJson(res, 200, updating?.scanId === scanId ? updating?.progress ?? {} : {});
+    }
+    if (updating) {
+      if (!action && updating.agent === agent && updating.progress) {
+        return sendJson(res, 200, { ...updating.progress, scanId: updating.scanId, busy: true });
+      }
+      return sendJson(res, 409, { error: '另一批旧版标题仍在处理中，请稍后再试' });
+    }
+    if (action === undefined) {
+      if (agent !== 'all' && !Object.hasOwn(AGENT_LABELS, agent)) return sendJson(res, 400, { error: '无效的客户端' });
+      const scan = await scanOutdatedTitles({ agent });
+      const view = drafts.view(scan.items, version);
+      return sendJson(res, 200, publishScan({ ...scan, ...view, agent }));
+    }
+    if (!['preview', 'apply', 'regenerate', 'retry'].includes(action)) return sendJson(res, 400, { error: '无效的更新操作' });
+    const scan = scans.get(scanId);
+    if (!scan) return sendJson(res, 409, { error: '旧版标题名单已失效，请重新扫描以恢复已保存的预览' });
+    if (scan.version !== 'current') return sendJson(res, 409, { error: '历史预览不可重新生成，请先切换到当前预览' });
+    if (!drafts.unchanged(scan.items)) return sendJson(res, 409, { error: '其他页面已更新预览，请刷新名单' });
+    const direct = action === 'apply' && scan.items.every(item => item.pending);
+    if (action === 'apply' && !direct) return sendJson(res, 409, { error: '已有预览，请勾选确认后写入' });
+    const generate = scan.items.filter(item => !item.applied && (direct || action === 'regenerate' ||
+      (action === 'preview' && item.pending) || (action === 'retry' && (item.ok === false || item.lastError) && !item.skipped)));
+    const working = scan.items.slice();
+    const position = new Map(working.map((item, index) => [previewKey(item), index]));
+    const progress = { ...scan, items: working, stage: 'llm', done: 0, total: generate.length };
+    scans.delete(scanId);
+    updating = { scanId, agent: scan.agent, progress };
+    try {
+      if (generate.length) {
+        const rows = generate.map(({ agent, sessionId, variant, oldTitle, eventId, titleRule }) =>
+          ({ agent, sessionId, variant, oldTitle, eventId, titleRule }));
+        await backfillSessions({ agent: scan.agent, limit: 0, outdatedOnly: true, scannedItems: rows,
+          dryRun: true, retryOnFailure: false, onItem(item) {
+            const index = position.get(previewKey(item));
+            working[index] = drafts.save(scan.items[index], item);
+            progress.done++;
+            if (progress.done % 10 === 0) drafts.flush();
+          } });
+        drafts.flush();
+      }
+      if (direct) {
+        const result = await applyBackfillPreview(working, update => Object.assign(progress, update));
+        return sendJson(res, 200, withSnapshot(result));
+      }
+      return sendJson(res, 200, publishScan({ ...scan, items: working }));
+    } finally {
+      updating = null;
+      drafts.flush();
+    }
+  }
 
   const cleanupInfo = () => {
     try {
@@ -799,26 +1256,37 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
 
     try {
       if (req.method === 'GET' && pathname === '/') {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(HTML_PAGE);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(html);
         return;
+      }
+      if (req.method === 'GET' && pathname === '/api/version') {
+        return sendJson(res, 200, { running, disk: readLocalVersion() });
       }
       if (req.method === 'GET' && pathname === '/api/ping') {
         return sendJson(res, 200, { ok: true, pid: process.pid });
       }
       if (req.method === 'GET' && pathname === '/api/config') {
-        return sendJson(res, 200, { config: loadConfig() });
+        return sendJson(res, 200, { config: publicConfig(loadConfig()) });
       }
       if (req.method === 'POST' && pathname === '/api/config') {
         const patch = await readJsonBody(req);
-        return sendJson(res, 200, { config: updateConfig(patch) });
+        const config = updateConfig(patch);
+        previews.clear();
+        scans.clear();
+        return sendJson(res, 200, { config: publicConfig(config) });
+      }
+      if (req.method === 'POST' && pathname === '/api/style-preview') {
+        const { config, agent } = await readJsonBody(req);
+        return sendJson(res, 200, previewStyle(config, agent));
       }
       if (req.method === 'GET' && pathname === '/api/status') {
-        const [hooks, agy] = await Promise.all([
+        const [hooks, agy, syncHealth] = await Promise.all([
           getVerifiedHooksStatus('all'),
           pingAgy(),
+          getSyncHealth(),
         ]);
-        return sendJson(res, 200, { config: loadConfig(), hooks, agy });
+        return sendJson(res, 200, { config: publicConfig(loadConfig()), hooks, agy, syncHealth });
       }
       if (req.method === 'POST' && pathname === '/api/hooks') {
         const body = await readJsonBody(req);
@@ -826,20 +1294,26 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
           body.action === 'uninstall'
             ? uninstallHooks(body.agent || 'all')
             : installHooks(body.agent || 'all');
-        return sendJson(res, 200, { ok: true, result });
+        const values = Object.values(result);
+        const ok = values.length > 0 && values.every(item => item.ok && !item.skipped);
+        return sendJson(res, 200, { ok, result });
       }
       if (req.method === 'POST' && pathname === '/api/test-llm') {
         const result = await testLlmConnection(loadConfig());
         return sendJson(res, 200, result);
       }
       if (req.method === 'GET' && pathname === '/api/sessions') {
+        const limit = Math.min(500, Math.max(1, Number.parseInt(u.searchParams.get('limit'), 10) || 40));
+        const offset = Math.max(0, Number.parseInt(u.searchParams.get('offset'), 10) || 0);
         const sessions = await listAllSessions({
           agent: u.searchParams.get('agent') || 'all',
           status: u.searchParams.get('status') || 'all',
           query: u.searchParams.get('query') || '',
-          limit: Number(u.searchParams.get('limit') || 40),
+          includeInternal: u.searchParams.get('includeInternal') === 'true',
+          offset,
+          limit: limit + 1,
         });
-        return sendJson(res, 200, { sessions });
+        return sendJson(res, 200, { sessions: sessions.slice(0, limit), hasMore: sessions.length > limit, offset });
       }
       if (req.method === 'POST' && pathname === '/api/sessions/rename') {
         const b = await readJsonBody(req);
@@ -848,7 +1322,7 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
       }
       if (req.method === 'POST' && pathname === '/api/sessions/lock') {
         const b = await readJsonBody(req);
-        const r = await lockSession(b.agent, b.sessionId, b.locked);
+        const r = await lockSession(b.agent, b.sessionId, b.locked, Boolean(b.fullyLocked));
         return sendJson(res, 200, r);
       }
       if (req.method === 'POST' && pathname === '/api/sessions/regenerate') {
@@ -856,22 +1330,64 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
         const r = await regenerateSingleSession(b.agent, b.sessionId, { apply: true });
         return sendJson(res, 200, r);
       }
-      if (req.method === 'POST' && pathname === '/api/backfill') {
+      if (req.method === 'POST' && pathname === '/api/outdated') {
+        return await outdatedRequest(await readJsonBody(req), res);
+      }
+      if (req.method === 'POST' && ['/api/backfill', '/api/restyle', '/api/reconcile'].includes(pathname)) {
         const b = await readJsonBody(req);
-        const r = await backfillSessions({
-          agent: b.agent || 'all',
-          limit: Number(b.limit || 10),
-          dryRun: b.dryRun !== false,
-          onlyNeedsFix: b.onlyNeedsFix !== false,
-          sessionIds: b.sessionIds,
-        });
-        return sendJson(res, 200, r);
+        const agent = b.agent || 'all';
+        const limit = Math.min(500, Math.max(1, Number.parseInt(b.limit, 10) || 10));
+        let result;
+        if (pathname === '/api/reconcile') result = await reconcileCodex({ apply: false });
+        else if (pathname === '/api/restyle') result = await restyleSessions({ agent, limit });
+        else result = await backfillSessions({ agent, limit, dryRun: b.dryRun !== false, onlyNeedsFix: b.onlyNeedsFix !== false, sessionIds: b.sessionIds });
+        if (result.dryRun === false) return sendJson(res, 200, withSnapshot(result));
+        const previewId = remember(previews, result.items);
+        return sendJson(res, 200, { ...result, previewId });
+      }
+      if (req.method === 'POST' && pathname === '/api/apply-preview') {
+        const { previewId, indices } = await readJsonBody(req);
+        const stored = previews.get(previewId);
+        if (!stored) return sendJson(res, 409, { error: '预览已失效，请刷新名单后再写入。' });
+        const outdated = !Array.isArray(stored);
+        const items = outdated ? stored.items : stored;
+        if (!Array.isArray(indices) || !indices.length || indices.some(index => !Number.isInteger(index) ||
+          !writable(items[index]))) {
+          return sendJson(res, 400, { error: '选中项无效，请重新预览。' });
+        }
+        const selected = [...new Set(indices)].map(index => items[index]);
+        if (outdated && stored.version === 'current' && !drafts.unchanged(selected)) return sendJson(res, 409, { error: '预览已更新，请刷新名单' });
+        if (outdated && updating) return sendJson(res, 409, { error: '另一批旧版标题仍在处理中，请稍后再试' });
+        if (!outdated) previews.delete(previewId);
+        if (outdated) updating = { scanId: previewId, agent: stored.agent, progress: { ...stored, stage: 'write', done: 0, total: selected.length } };
+        try {
+          const result = await applyBackfillPreview(selected, outdated ? update => Object.assign(updating.progress, update) : undefined);
+          if (outdated) {
+            for (const [index, item] of result.items.entries()) {
+              if (item.ok && !item.skipped) selected[index].applied = true;
+            }
+            if (!items.some(writable)) previews.delete(previewId);
+          }
+          return sendJson(res, 200, withSnapshot(result));
+        } finally {
+          if (outdated) updating = null;
+        }
+      }
+      if (req.method === 'POST' && pathname === '/api/restore') {
+        const { snapshotId } = await readJsonBody(req);
+        const snapshotPath = snapshots.get(snapshotId);
+        if (!snapshotPath) return sendJson(res, 409, { error: '找不到本次写入的快照。请核对保存的快照后通过命令行还原。' });
+        snapshots.delete(snapshotId);
+        const result = await restoreSnapshot(snapshotPath);
+        if (result.failed) snapshots.set(snapshotId, snapshotPath);
+        return sendJson(res, 200, result);
       }
       if (req.method === 'GET' && pathname === '/api/logs') {
         const limit = Number(u.searchParams.get('limit') || 60);
         return sendJson(res, 200, { logs: readEventLogs(limit) });
       }
       if (req.method === 'POST' && pathname === '/api/shutdown') {
+        if (updating) return sendJson(res, 409, { error: '旧版标题仍在处理中，请完成后再退出' });
         sendJson(res, 200, { ok: true });
         setTimeout(() => {
           cleanupInfo();
@@ -898,12 +1414,14 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
   });
 
   const addr = server.address();
+  const stopReconciliation = startReconciliation();
+  server.once('close', () => stopReconciliation?.());
   const actualPort = typeof addr === 'object' && addr ? addr.port : desiredPort;
   const url = `http://${host}:${actualPort}`;
   atomicWriteJson(UI_INFO_PATH, { url, port: actualPort, pid: process.pid, startedAt: new Date().toISOString() });
 
   const idleTimer = setInterval(() => {
-    if (Date.now() - lastActivity > idleMs) {
+    if (!updating && Date.now() - lastActivity > idleMs) {
       cleanupInfo();
       clearInterval(idleTimer);
       server.close(() => process.exit(0));

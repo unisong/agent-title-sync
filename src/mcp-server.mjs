@@ -1,6 +1,11 @@
 import {
   SUPPORTED_AGENTS,
+  MIN_TITLE_CHARS,
+  MAX_TITLE_CHARS,
+  STYLE_OPTIONS,
+  PREFIX_PRESETS,
   loadConfig,
+  publicConfig,
   updateConfig,
   readEventLogs,
   saveAgyEndpoint,
@@ -12,22 +17,27 @@ import {
   lockSession,
   regenerateSingleSession,
   backfillSessions,
+  getSyncHealth,
+  reconcileCodex,
+  restyleSessions,
+  startReconciliation,
 } from './engine.mjs';
 import { getVerifiedHooksStatus, installHooks, uninstallHooks } from './hooks-installer.mjs';
 import { testLlmConnection } from './llm.mjs';
 import { pingEndpoint as pingAgy } from './adapters/antigravity.mjs';
 import { launchUiDetached } from './web-ui.mjs';
+import { PACKAGE_VERSION } from './version.mjs';
 
 const SERVER_INFO = {
   name: 'agent-titles',
-  version: '1.0.0',
+  version: PACKAGE_VERSION,
 };
 
 const TOOLS = [
   {
     name: 'title_status',
     description:
-      '查看多 Agent 标题同步工具的整体状态，包括总开关、当前摘要模型配置、8 个主流内置 Agent（Claude Code / OpenAI Codex / Antigravity / OpenCode / Cursor / Gemini CLI / DeepSeek Harness / WorkBuddy）的 Hook 挂载健康度，以及可选测试摘要模型连通性。',
+      '查看标题同步健康度、各客户端钩子和公开配置，可选测试摘要模型连通性、响应格式和主线保留情况。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -50,11 +60,13 @@ const TOOLS = [
         },
         status: {
           type: 'string',
-          enum: ['all', 'running', 'waiting', 'done', 'error', 'untagged'],
+          enum: ['all', ...Object.keys(PREFIX_PRESETS.emoji), 'untagged'],
           description: '按任务状态筛选，默认 all',
         },
         query: { type: 'string', description: '按标题关键词、目录路径或会话 ID 过滤' },
         limit: { type: 'integer', minimum: 1, maximum: 100, description: '返回最大条数，默认 25' },
+        offset: { type: 'integer', minimum: 0, description: '跳过的匹配条数，默认 0' },
+        includeInternal: { type: 'boolean', description: '包含内部会话，默认 false' },
       },
     },
   },
@@ -71,7 +83,7 @@ const TOOLS = [
         title: { type: 'string', description: '新的核心标题；若只改状态可留空' },
         status: {
           type: 'string',
-          enum: ['running', 'waiting', 'done', 'error', 'none'],
+          enum: [...Object.keys(PREFIX_PRESETS.emoji), 'none'],
           description: '可选：强制切换状态前缀（none 表示去掉前缀）',
         },
         lock: { type: 'boolean', description: '是否锁定核心标题防止后续自动改写' },
@@ -81,7 +93,7 @@ const TOOLS = [
   },
   {
     name: 'title_lock',
-    description: '锁定或解锁某个会话的核心标题文字。锁定后，钩子只会自动切换最前面的状态 Emoji，绝不覆盖你自定义的标题文字。',
+    description: '锁定或解锁会话标题。默认只锁定正文，完全锁定还可阻止自动切换状态标记。',
     inputSchema: {
       type: 'object',
       required: ['agent', 'sessionId', 'locked'],
@@ -89,28 +101,35 @@ const TOOLS = [
         agent: { type: 'string', enum: SUPPORTED_AGENTS },
         sessionId: { type: 'string' },
         locked: { type: 'boolean' },
+        fullyLocked: { type: 'boolean', description: '与 locked=true 配合，完全锁定正文和状态' },
       },
     },
   },
   {
     name: 'title_config',
     description:
-      '读取或更新全局配置（修改后所有 Agent Hook 立即生效，无需重启）。支持启停总开关、分 Agent 开关、切换前缀风格（emoji/bracket）、切换目标语言（zh-CN/ja/ko/en）、修改 OpenAI 兼容摘要网关与模型及额外提示词。',
+      '读取或更新标题同步配置。传入 agent 时，标题长度、文风、状态标记和保护模式只覆盖该客户端，使用 inherit 可恢复继承。模型、语言与总开关全局生效。',
     inputSchema: {
       type: 'object',
       properties: {
         enabled: { type: 'boolean', description: '全局总开关' },
-        prefixStyle: { type: 'string', enum: ['emoji', 'bracket'], description: '状态前缀风格' },
+        ...Object.fromEntries(Object.entries(STYLE_OPTIONS).map(([field, values]) => [field, { type: 'string', enum: [...values, 'inherit'] }])),
+        prefixes: {
+          type: 'object', additionalProperties: false, description: '自定义状态标记，空串表示静默，配合 prefixStyle=custom 使用',
+          properties: Object.fromEntries(Object.keys(PREFIX_PRESETS.emoji).map(key => [key, { type: 'string', maxLength: 24 }])),
+        },
         language: { type: 'string', enum: ['zh-CN', 'ja', 'ko', 'en'], description: '目标标题语言，默认 zh-CN' },
         model: { type: 'string', description: '摘要模型 ID（支持任意 OpenAI 兼容轻量模型）' },
         baseUrl: { type: 'string', description: '摘要模型网关地址（如 Ollama / Magpie / OpenRouter / DeepSeek / OpenAI）' },
         llmEnabled: { type: 'boolean', description: '是否启用 LLM 总结' },
-        maxTitleChars: { type: 'integer', minimum: 8, maximum: 40, description: '标题最大视觉字符宽度' },
+        maxTitleChars: { type: 'integer', minimum: MIN_TITLE_CHARS, maximum: MAX_TITLE_CHARS, description: '全局标题总字数上限，包含进度标记和空格' },
         customInstruction: { type: 'string', description: '追加到标题总结的系统偏好' },
         agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '配合 agentEnabled/autoRename/statusPrefix 单独配置某个 Agent' },
         agentEnabled: { type: 'boolean' },
         autoRename: { type: 'boolean' },
         statusPrefix: { type: 'boolean' },
+        desktopSync: { type: 'boolean', description: '仅 Codex 使用，控制桌面侧栏同步' },
+        reconcile: { type: 'boolean', description: '仅 Codex 使用，控制自动核对状态' },
       },
     },
   },
@@ -130,14 +149,15 @@ const TOOLS = [
   {
     name: 'title_backfill',
     description:
-      '批量清洗历史会话的英文或未标记状态标题。默认 dryRun=true 先返回新旧标题对照预览，用户确认后传 dryRun=false 实际写回。',
+      '批量清洗标题（backfill）、更新旧版标题（outdated）、修复 Codex 遗漏状态（reconcile）或按样式重排（restyle）。默认只预览，确认后传 dryRun=false 写回。backfill 和 outdated 预览可能产生模型费用。',
     inputSchema: {
       type: 'object',
       properties: {
         agent: { type: 'string', enum: ['all', ...SUPPORTED_AGENTS], description: '默认 all' },
+        mode: { type: 'string', enum: ['backfill', 'outdated', 'reconcile', 'restyle'], description: '默认 backfill，outdated 只处理经核实的旧版标题' },
         limit: { type: 'integer', minimum: 0, maximum: 500, description: '单次最多处理条数（0 表示不限条数），默认 10' },
         dryRun: { type: 'boolean', description: 'true=仅预览不写入（默认），false=实际写入' },
-        onlyNeedsFix: { type: 'boolean', description: 'true=仅处理英文/偏题/未标记状态的会话（默认）' },
+        onlyNeedsFix: { type: 'boolean', description: '仅适用于 backfill，默认只处理需要修复或未标记状态的会话' },
         sessionIds: {
           type: 'array',
           items: { type: 'string' },
@@ -166,8 +186,8 @@ async function executeTool(name, args = {}) {
   switch (name) {
     case 'title_status': {
       const config = loadConfig();
-      const [hooks, agy] = await Promise.all([getVerifiedHooksStatus('all'), pingAgy()]);
-      const out = { config, hooks, antigravityRpc: agy };
+      const [hooks, agy, syncHealth] = await Promise.all([getVerifiedHooksStatus('all'), pingAgy(), getSyncHealth()]);
+      const out = { config: publicConfig(config), hooks, antigravityRpc: agy, syncHealth };
       if (args.testLlm) out.llmTest = await testLlmConnection(config);
       if (args.includeLogs) out.recentLogs = readEventLogs(15);
       return out;
@@ -178,6 +198,8 @@ async function executeTool(name, args = {}) {
         status: args.status || 'all',
         query: args.query || '',
         limit: Number(args.limit || 25),
+        offset: Number(args.offset || 0),
+        includeInternal: args.includeInternal === true,
       });
       const desktopSync = args.agent === 'codex' && sessions.some(session => session.id === args.query)
         ? await getDesktopSync(args.query) : undefined;
@@ -193,14 +215,18 @@ async function executeTool(name, args = {}) {
       });
     }
     case 'title_lock': {
-      return await lockSession(args.agent, args.sessionId, Boolean(args.locked));
+      if (typeof args.locked !== 'boolean') throw new Error('locked 必须为布尔值');
+      return await lockSession(args.agent, args.sessionId, args.locked, args.fullyLocked === true);
     }
     case 'title_config': {
-      const hasUpdates = Object.keys(args || {}).length > 0;
-      if (!hasUpdates) return { config: loadConfig() };
+      if (args.agent && !SUPPORTED_AGENTS.includes(args.agent)) throw new Error('无效的 Agent');
       const patch = {};
       if (args.enabled !== undefined) patch.enabled = Boolean(args.enabled);
-      if (args.prefixStyle) patch.prefixStyle = args.prefixStyle;
+      const options = {};
+      for (const field of Object.keys(STYLE_OPTIONS)) {
+        if (args[field] !== undefined) options[field] = args.agent && args[field] === 'inherit' ? null : args[field];
+      }
+      if (args.prefixes !== undefined) options.prefixes = args.prefixes;
       const llmPatch = {};
       if (args.language !== undefined) llmPatch.language = args.language;
       if (args.model !== undefined) llmPatch.model = args.model;
@@ -210,13 +236,17 @@ async function executeTool(name, args = {}) {
       if (args.customInstruction !== undefined) llmPatch.customInstruction = String(args.customInstruction);
       if (Object.keys(llmPatch).length) patch.llm = llmPatch;
       if (args.agent) {
-        const agPatch = {};
-        if (args.agentEnabled !== undefined) agPatch.enabled = Boolean(args.agentEnabled);
-        if (args.autoRename !== undefined) agPatch.autoRename = Boolean(args.autoRename);
-        if (args.statusPrefix !== undefined) agPatch.statusPrefix = Boolean(args.statusPrefix);
-        if (Object.keys(agPatch).length) patch.agents = { [args.agent]: agPatch };
+        if (args.agentEnabled !== undefined) options.enabled = Boolean(args.agentEnabled);
+        if (args.autoRename !== undefined) options.autoRename = Boolean(args.autoRename);
+        if (args.statusPrefix !== undefined) options.statusPrefix = Boolean(args.statusPrefix);
+        if (args.agent === 'codex' && args.desktopSync !== undefined) options.desktopSync = Boolean(args.desktopSync);
+        if (args.agent === 'codex' && args.reconcile !== undefined) options.reconcile = Boolean(args.reconcile);
+        if (Object.keys(options).length) patch.agents = { [args.agent]: options };
+      } else {
+        Object.assign(patch, options);
       }
-      return { updated: true, config: updateConfig(patch) };
+      if (!Object.keys(patch).length) return { config: publicConfig(loadConfig()) };
+      return { updated: true, config: publicConfig(updateConfig(patch)) };
     }
     case 'title_hooks': {
       const ag = args.agent || 'all';
@@ -225,13 +255,20 @@ async function executeTool(name, args = {}) {
       return { action: 'status', hooks: await getVerifiedHooksStatus(ag) };
     }
     case 'title_backfill': {
-      return await backfillSessions({
-        agent: args.agent || 'all',
-        limit: args.limit !== undefined ? Number(args.limit) : 10,
-        dryRun: args.dryRun !== false,
-        onlyNeedsFix: args.onlyNeedsFix !== false,
-        sessionIds: args.sessionIds,
-      });
+      const { agent = 'all', mode = 'backfill', limit = 10, sessionIds } = args;
+      if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('limit 必须为非负整数');
+      if (sessionIds !== undefined && (!Array.isArray(sessionIds) || !sessionIds.length || sessionIds.some(id => typeof id !== 'string' || !id.trim()))) {
+        throw new Error('sessionIds 需要一个或多个会话 ID');
+      }
+      const apply = args.dryRun === false;
+      if (mode === 'reconcile') {
+        if (!['all', 'codex'].includes(agent)) throw new Error('reconcile 仅支持 Codex');
+        return await reconcileCodex({ apply, limit, sessionIds });
+      }
+      if (mode === 'restyle') return await restyleSessions({ agent, apply, limit, sessionIds });
+      if (!['backfill', 'outdated'].includes(mode)) throw new Error('无效的批处理模式');
+      return await backfillSessions({ agent, limit, dryRun: !apply, sessionIds,
+        outdatedOnly: mode === 'outdated', onlyNeedsFix: mode === 'backfill' && args.onlyNeedsFix !== false });
     }
     case 'title_open_ui': {
       return await launchUiDetached({ openBrowser: args.openBrowser !== false });
@@ -246,6 +283,8 @@ export function startMcpServer() {
     saveAgyEndpoint(process.env.ANTIGRAVITY_LS_ADDRESS, process.env.ANTIGRAVITY_CSRF_TOKEN);
   }
 
+  const stop = startReconciliation();
+  process.stdin.once('close', stop);
   let framingMode = 'newline'; // auto-detects Content-Length if client uses LSP framing
   let buffer = Buffer.alloc(0);
 

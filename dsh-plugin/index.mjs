@@ -1,19 +1,24 @@
+import { randomUUID } from 'node:crypto';
 import {
+  DSH_TITLE_BYTES,
   loadConfig,
+  forAgent,
   getSessionRecord,
   upsertSessionRecord,
   appendEventLog,
 } from '../src/config.mjs';
 import {
-  parseTitlePrefix,
   resolveTitleProtection,
   composeTitle,
   extractFallbackCoreTitle,
-  needsChineseRetitle,
+  isGreeting,
+  selectDisplayTitle,
+  titleBudget,
+  statusDetail,
   heuristicInferFinalState,
 } from '../src/title-utils.mjs';
 import { dshTitleSource } from '../src/adapters/dsh.mjs';
-import { summarizeTitleAndState } from '../src/llm.mjs';
+import { generatedTitleFields, summarizeTitleAndState, titleRuleId } from '../src/llm.mjs';
 
 export const name = 'dsh-agent-title-sync';
 export const inject = ['sessions', 'sessionTitle'];
@@ -35,7 +40,10 @@ function collectMessagesFromLog(session) {
   for (const ev of log) {
     if (ev.type === 'user/message' && ev.data?.source?.kind === 'user') {
       const t = extractText(ev.data.content ?? ev.data.message?.content);
-      if (t) userMessages.push(t);
+      if (t) {
+        userMessages.push(t);
+        lastAssistant = '';
+      }
     } else if (ev.type === 'assistant/message' && ev.data) {
       const t = extractText(ev.data.message?.content ?? ev.data.content);
       if (t) lastAssistant = t;
@@ -45,94 +53,65 @@ function collectMessagesFromLog(session) {
 }
 
 export function apply(ctx) {
-  const inflight = new Map();
+  const byteLimit = () => ctx.sessionTitle.config?.maxTitleBytes || DSH_TITLE_BYTES;
 
-  function currentTitle(session, record) {
+  function currentTitle(session, record, cfg) {
     const snapshot = ctx.sessionTitle.get(session);
     const rawTitle = snapshot?.title || '';
-    const protection = resolveTitleProtection(record, { rawTitle, titleSource: dshTitleSource(snapshot) });
-    return { rawTitle, ...protection };
+    const changed = record.lastWrittenTitle && rawTitle !== record.lastWrittenTitle;
+    const statusOnly = cfg.protectionMode === 'status-only' || cfg.agents.dsh.autoRename === false;
+    const source = dshTitleSource(snapshot);
+    const titleSource = changed && (cfg.protectionMode === 'strict' || statusOnly) ? 'unknown' : source;
+    const protection = resolveTitleProtection(record, { rawTitle, titleSource });
+    if (statusOnly && source === 'automatic') protection.locked = Boolean(record.locked);
+    return { rawTitle, ...protection, preserve: protection.locked || statusOnly };
   }
 
-  function writeTitle(session, current, status, core, cfg, extra = {}) {
-    const finalTitle = composeTitle(status, core, cfg, cfg.agents.dsh.statusPrefix !== false, current.locked);
-    if (!finalTitle) return false;
-    try {
-      if (ctx.sessions.get(session.id) !== session) return false;
-      if ((ctx.sessionTitle.get(session)?.title || '') !== current.rawTitle) return false;
-      const limit = ctx.sessionTitle.config?.maxTitleBytes;
-      if (current.locked && limit && Buffer.byteLength(finalTitle) > limit) return false;
-      if (current.rawTitle !== finalTitle) ctx.sessionTitle.rename(session, finalTitle);
-      const written = parseTitlePrefix(finalTitle).coreTitle;
-      upsertSessionRecord('dsh', session.id, {
-        ...extra,
-        coreTitle: current.locked ? core : written,
-        lastWrittenCore: current.locked ? core : written,
-        lastWrittenTitle: finalTitle,
-        locked: current.locked,
-        unlockedCore: undefined,
-        status,
-      });
-      return true;
-    } catch {
-      return false;
-    }
+  function writeTitle(session, current, core, cfg, record, patch) {
+    const title = composeTitle(patch.statusDetail, core, cfg, cfg.agents.dsh.statusPrefix !== false, true);
+    if (!title || ctx.sessions.get(session.id) !== session) return;
+    if ((ctx.sessionTitle.get(session)?.title || '') !== current.rawTitle) return;
+    if (Buffer.byteLength(title) > byteLimit()) return;
+    if (current.rawTitle !== title) ctx.sessionTitle.rename(session, title);
+    return upsertSessionRecord('dsh', session.id, {
+      ...patch,
+      coreTitle: core,
+      lastWrittenCore: core,
+      lastWrittenTitle: title,
+      locked: current.locked,
+      ...(current.locked ? { titles: undefined, titleRule: null } : {}),
+      unlockedCore: undefined,
+      lastWriteError: '',
+    }, record.eventId);
   }
 
-  async function refineInBackground(session, eventKind, turnCount) {
+  async function refineInBackground(session, eventKind, record, cfg, messages) {
     const sid = session.id;
-    const rev = Symbol();
-    inflight.set(sid, rev);
-
     try {
-      const cfg = loadConfig();
-      const agentCfg = cfg?.agents?.dsh;
-      if (!cfg.enabled || !agentCfg?.enabled) return;
-
-      const rec = getSessionRecord('dsh', sid) || {};
-      const currentSnap = ctx.sessionTitle.get(session);
-      const currentRaw = currentSnap?.title || '';
-      const parsed = parseTitlePrefix(currentRaw);
-      const { userMessages, lastAssistant } = collectMessagesFromLog(session);
-
-      if (userMessages.length === 0) return;
-
-      const llmRes = await summarizeTitleAndState(
-        {
-          userMessages,
-          assistantMessage: lastAssistant,
-          currentTitle: parsed.coreTitle || rec.coreTitle || '',
-          eventHint: eventKind,
-        },
-        cfg,
-      );
-
-      // Superseded by newer event on this session
-      if (inflight.get(sid) !== rev) return;
-
-      const existingCore = rec.coreTitle || parsed.coreTitle || '';
-      let core = rec.locked
-        ? existingCore
-        : llmRes.keepTitle && existingCore && !needsChineseRetitle(existingCore)
-          ? existingCore
-          : agentCfg.autoRename !== false
-            ? llmRes.title
-            : existingCore || llmRes.title;
-
-      if (!core) core = extractFallbackCoreTitle(userMessages[0], cfg.llm.maxTitleChars);
-
-      let status = eventKind === 'start' ? 'running' : eventKind === 'error' ? 'error' : llmRes.state || heuristicInferFinalState(lastAssistant, 'stop');
-      const latestRec = getSessionRecord('dsh', sid) || {};
-      if (eventKind === 'start' && latestRec?.status && latestRec.status !== 'running') {
-        status = latestRec.status;
-      }
-
-      const current = currentTitle(session, latestRec);
-      if (current.locked) core = current.coreTitle;
-      const ok = writeTitle(session, current, status, core, cfg, {
-        turnCount,
-        llmTitledTurn: !current.locked && llmRes.source === 'llm' ? turnCount : latestRec.llmTitledTurn || 0,
-        cwd: session.header?.cwd || rec.cwd || '',
+      const llmRes = await summarizeTitleAndState({
+        userMessages: messages.userMessages,
+        assistantMessage: messages.lastAssistant,
+        currentTitle: record.coreTitle,
+        forceRetitle: !record.llmTitledTurn,
+        eventHint: eventKind,
+        titleBudget: titleBudget(cfg, 'dsh', record.statusDetail, byteLimit()),
+      }, cfg);
+      const latest = getSessionRecord('dsh', sid);
+      if (!latest || latest.eventId !== record.eventId || latest.fullyLocked) return;
+      const active = forAgent(loadConfig(), 'dsh');
+      if (!active.enabled || !active.agents.dsh.enabled || active.protectionMode === 'manual') return;
+      const current = currentTitle(session, latest, active);
+      const eligible = !current.preserve && active.llm.enabled && llmRes.source === 'llm' && titleRuleId(cfg) === titleRuleId(active);
+      const status = eventKind === 'stop' && eligible ? llmRes.state : latest.status;
+      const detail = statusDetail(status, messages.lastAssistant);
+      const candidate = eligible && !llmRes.keepTitle
+        ? selectDisplayTitle(llmRes.titles, active, detail, active.agents.dsh.statusPrefix !== false, byteLimit()) : '';
+      const accepted = eligible && (llmRes.keepTitle || Boolean(candidate));
+      const core = accepted && candidate ? candidate : current.coreTitle;
+      const saved = writeTitle(session, current, core, active, latest, {
+        status, statusDetail: detail,
+        ...(accepted ? { llmTitledTurn: latest.turnCount } : {}),
+        ...(accepted && !llmRes.keepTitle ? generatedTitleFields(llmRes, cfg) : {}),
       });
       appendEventLog({
         agent: 'dsh',
@@ -143,8 +122,8 @@ export function apply(ctx) {
         latencyMs: llmRes.latencyMs,
         status,
         title: ctx.sessionTitle.get(session)?.title,
-        ok,
-        error: llmRes.error,
+        ok: Boolean(saved) && !llmRes.error && (!eligible || accepted),
+        error: llmRes.error || (eligible && !accepted ? `完整标题及进度标记超过字符上限或 DSH 的 ${byteLimit()} 字节限制` : undefined),
       });
     } catch (err) {
       appendEventLog({
@@ -154,56 +133,50 @@ export function apply(ctx) {
         action: 'dsh-plugin-error',
         error: String(err?.message || err),
       });
-    } finally {
-      if (inflight.get(sid) === rev) inflight.delete(sid);
     }
   }
 
   ctx.on('session/event', (session, event) => {
     try {
-      const cfg = loadConfig();
-      const agentCfg = cfg?.agents?.dsh;
-      if (!cfg.enabled || !agentCfg?.enabled) return;
-
+      const starting = event.type === 'user/message' && event.data?.source?.kind === 'user';
+      if (!starting && event.type !== 'turn/end') return;
+      const cfg = forAgent(loadConfig(), 'dsh');
+      if (!cfg.enabled || !cfg.agents.dsh.enabled || cfg.protectionMode === 'manual') return;
       const sid = session.id;
-
-      if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
-        const promptText = extractText(event.data.content);
-        if (!promptText) return;
-        const rec = getSessionRecord('dsh', sid) || {};
-        inflight.delete(sid);
-        const current = currentTitle(session, rec);
-        let core = current.locked ? current.coreTitle : rec.coreTitle || '';
-        if (!core) {
-          core = !needsChineseRetitle(current.coreTitle)
-            ? current.coreTitle
-            : extractFallbackCoreTitle(promptText, cfg.llm.maxTitleChars);
-        }
-
-        const turnCount = (rec.turnCount || 0) + 1;
-        const ok = writeTitle(session, current, 'running', core, cfg, {
-          turnCount,
-          cwd: session.header?.cwd || rec.cwd || '',
-        });
-
-        const turns = Array.isArray(cfg.llm?.retitleOnTurns) ? cfg.llm.retitleOnTurns : [1, 3];
-        if (ok && !current.locked && (needsChineseRetitle(core) || turns.includes(turnCount))) {
-          void refineInBackground(session, 'start', turnCount);
-        }
-      } else if (event.type === 'turn/end') {
-        const reasonKind = String(event.data?.reason?.kind || 'completed').toLowerCase();
-        const isErr = /error|abort|cancel|fail|max/i.test(reasonKind);
-        const rec = getSessionRecord('dsh', sid) || {};
-        const turnCount = rec.turnCount || 1;
-        if (isErr) {
-          inflight.delete(sid);
-          const current = currentTitle(session, rec);
-          const ok = writeTitle(session, current, 'error', current.coreTitle || rec.coreTitle || '对话任务', cfg);
-          appendEventLog({ agent: 'dsh', sessionId: sid, event: 'error', action: 'dsh-live-error', title: ctx.sessionTitle.get(session)?.title, ok });
-        } else {
-          // Immediately mark done or refine via LLM for done vs waiting + clean Chinese
-          void refineInBackground(session, 'stop', turnCount);
-        }
+      const previous = getSessionRecord('dsh', sid) || {};
+      if (previous.fullyLocked) return;
+      const prompt = starting ? extractText(event.data.content ?? event.data.message?.content) : '';
+      if (starting && !prompt) return;
+      const current = currentTitle(session, previous, cfg);
+      const greeting = starting ? (!previous.turnCount || previous.greeting) && isGreeting(prompt) : previous.greeting;
+      const firstTask = starting && previous.greeting && !greeting;
+      const turnCount = starting ? (firstTask ? 1 : (previous.turnCount || 0) + 1) : previous.turnCount || 1;
+      const messages = collectMessagesFromLog(session);
+      if (starting && messages.userMessages.at(-1) !== prompt) messages.userMessages.push(prompt);
+      if (starting) messages.lastAssistant = '';
+      const reason = String(event.data?.reason?.kind || '');
+      const interrupted = /abort|cancel|interrupt/i.test(reason);
+      const failed = interrupted || /error|fail|max/i.test(reason);
+      const status = starting ? 'running' : failed ? 'error' : heuristicInferFinalState(messages.lastAssistant);
+      const detail = interrupted ? 'interrupted' : statusDetail(status, messages.lastAssistant);
+      const record = upsertSessionRecord('dsh', sid, {
+        eventId: randomUUID(), turnCount, greeting: Boolean(greeting), status, statusDetail: detail,
+        cwd: session.header?.cwd || previous.cwd || '',
+      }, previous.eventId ?? null);
+      if (!record) return;
+      const budget = titleBudget(cfg, 'dsh', detail, byteLimit());
+      const core = current.preserve || (previous.coreTitle && !firstTask) || !prompt
+        ? current.coreTitle : extractFallbackCoreTitle(prompt, budget.chars, budget.bytes);
+      const saved = writeTitle(session, current, core, cfg, record, { status, statusDetail: detail });
+      const eventKind = starting ? 'start' : failed ? 'error' : 'stop';
+      const scheduled = record.llmTitledTurn !== turnCount &&
+        (turnCount === 1 || record.unlockedCore !== undefined || cfg.llm.retitleOnTurns?.includes(turnCount));
+      if (!failed && !current.preserve && !greeting && scheduled && cfg.llm.enabled && messages.userMessages.length &&
+          budget.chars > 0 && budget.bytes > 0 && ctx.sessions.get(sid) === session &&
+          (saved || (ctx.sessionTitle.get(session)?.title || '') === current.rawTitle)) {
+        void refineInBackground(session, eventKind, saved || record, cfg, messages);
+      } else {
+        appendEventLog({ agent: 'dsh', sessionId: sid, event: eventKind, action: 'dsh-status-only', status, title: saved?.lastWrittenTitle, ok: Boolean(saved) });
       }
     } catch {
       // never disrupt DSH session loop

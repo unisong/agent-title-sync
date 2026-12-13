@@ -12,6 +12,7 @@ import {
   atomicWriteJson,
 } from './config.mjs';
 import { ensureRunnerShim } from './engine.mjs';
+import { PACKAGE_VERSION } from './version.mjs';
 
 const MARKER = 'agent-title-sync';
 const DSH_PLUGIN_NAME = 'dsh-agent-title-sync';
@@ -185,7 +186,7 @@ function listCodexHooks(home) {
         finish(message.result?.data?.[0]?.hooks ?? null);
       }
     });
-    send('initialize', { clientInfo: { name: 'agent_title_sync', version: '1.0.0' }, capabilities: { experimentalApi: true } }, 1);
+    send('initialize', { clientInfo: { name: 'agent_title_sync', version: PACKAGE_VERSION }, capabilities: { experimentalApi: true } }, 1);
   });
 }
 
@@ -204,6 +205,9 @@ export async function getVerifiedHooksStatus(agent = 'all') {
     expected.includes(hook.eventName) && isOurHookEntry(hook));
   info.untrustedEvents = ours.filter(hook => !['trusted', 'managed'].includes(hook.trustStatus)).map(hook => hook.eventName);
   info.disabledEvents = ours.filter(hook => !hook.enabled).map(hook => hook.eventName);
+  info.expectedCount = expected.length;
+  info.trustedEnabledCount = new Set(ours.filter(hook => hook.enabled && ['trusted', 'managed'].includes(hook.trustStatus))
+    .map(hook => hook.eventName)).size;
   if (info.disabledEvents.length) {
     info.status = 'disabled';
     info.detail = '请在 Codex 的 /hooks 中检查并启用已禁用的标题钩子。';

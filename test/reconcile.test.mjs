@@ -1,0 +1,128 @@
+import test, { after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+
+const tmp = fs.realpathSync(os.tmpdir());
+const home = fs.mkdtempSync(path.join(tmp, 'ats-reconcile-'));
+const originalEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, CODEX_HOME: process.env.CODEX_HOME };
+Object.assign(process.env, { HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex') });
+const config = await import('../src/config.mjs');
+const { planReconciliation } = await import('../src/reconcile.mjs');
+const codex = await import('../src/adapters/codex.mjs');
+assert.equal(config.DATA_DIR, path.join(home, '.agent-title-sync'));
+assert.equal(codex.CODEX_DIR, path.join(home, '.codex'));
+after(() => {
+  for (const [key, value] of Object.entries(originalEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  assert.equal(path.dirname(fs.realpathSync(home)), tmp);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+const now = Date.now() - 10000;
+const name = '【Project Atlas】  α?';
+const record = {
+  status: 'running', lastWrittenCore: name, coreTitle: name, lastWrittenTitle: `⏳ ${name}`,
+  eventId: 'hook-1', turnId: 'turn-1', locked: true, lastHookAt: now - 1000,
+};
+const event = {
+  sessionId: 'example', transcriptPath: path.join(home, 'sample.jsonl'), rawTitle: record.lastWrittenTitle,
+  titleSource: 'unknown', event: 'stop', at: now, turnId: 'turn-1', assistantMessage: '已完成',
+};
+beforeEach(() => {
+  const settings = config.defaultConfig();
+  settings.llm.apiKey = '';
+  config.saveConfig(settings);
+  config.saveState({ sessions: { 'codex:example': record } });
+});
+
+test('reconciliation previews the latest explicit transition, retaining the locked text and applied style', async () => {
+  config.updateConfig({ agents: { codex: { prefixStyle: 'bracket', prefixPosition: 'suffix' } } });
+  const state = config.loadState();
+  const items = await planReconciliation({ events: [event, { ...event, event: 'error', at: now - 10 }] });
+  assert.deepEqual(items, [{
+    agent: 'codex', sessionId: event.sessionId, transcriptPath: event.transcriptPath, oldTitle: event.rawTitle,
+    expectedTitle: event.rawTitle, newTitle: `${name} [已完成]`, coreTitle: name, locked: true,
+    lifecycleAt: now, turnId: event.turnId, eventId: record.eventId, status: 'done', statusDetail: 'done',
+    ok: true, styleOnly: true, source: 'reconcile',
+  }]);
+  assert.deepEqual(config.loadState(), state);
+});
+
+test('reconciliation never infers a terminal state from age or stale data', async () => {
+  for (const patch of [{ internal: true }, { offline: true }, { rawTitle: 'my new name' }, { assistantMessage: '' },
+    { event: 'other' }, { at: now - 1000 }, { at: now - 86400001 }, { sessionId: 'unknown' }]) {
+    assert.deepEqual(await planReconciliation({ events: [{ ...event, ...patch }] }), []);
+  }
+  for (const patch of [{ fullyLocked: true }, { lastReconciledAt: now }, { manualAt: now + 1 },
+    { lastWrittenCore: '' }, { statusDetail: 'permission', status: 'waiting' }]) {
+    config.saveState({ sessions: { 'codex:example': { ...record, ...patch } } });
+    assert.deepEqual(await planReconciliation({ events: [event] }), []);
+  }
+  assert.equal((await planReconciliation({ events: [{ ...event, turnId: 'turn-2' }] })).length, 1);
+});
+
+test('optional background reconciliation respects agent and global controls', async () => {
+  config.updateConfig({ agents: { codex: { reconcile: false } } });
+  assert.deepEqual(await planReconciliation({ events: [event], auto: true }), []);
+  assert.equal((await planReconciliation({ events: [event] })).length, 1);
+  for (const patch of [{ agents: { codex: { protectionMode: 'manual' } } }, { enabled: false },
+    { agents: { codex: { enabled: false } } }, { agents: { codex: { statusPrefix: false } } }, { prefixStyle: 'off' }]) {
+    config.saveConfig(patch);
+    assert.deepEqual(await planReconciliation({ events: [event] }), []);
+  }
+});
+
+test('automatic repair defers recent hook events, rejects repeated starts and leaves style-only changes alone', async () => {
+  const recent = { ...event, at: Date.now() };
+  assert.deepEqual(await planReconciliation({ events: [recent], auto: true }), []);
+  assert.equal((await planReconciliation({ events: [recent] })).length, 1);
+  config.updateConfig({ agents: { codex: { prefixStyle: 'bracket' } } });
+  const start = { ...event, event: 'start' };
+  assert.deepEqual(await planReconciliation({ events: [start] }), []);
+  const next = { ...start, turnId: 'turn-2' };
+  assert.deepEqual(await planReconciliation({ events: [next], auto: true }), []);
+  assert.equal((await planReconciliation({ events: [next] }))[0].newTitle, `[进行中] ${name}`);
+  config.saveState({ sessions: { 'codex:example': { ...record, statusDetail: 'review', status: 'waiting' } } });
+  assert.deepEqual(await planReconciliation({ events: [{ ...event, assistantMessage: '请验收' }], auto: true }), []);
+  assert.equal((await planReconciliation({ events: [{ ...event, assistantMessage: '请授权' }], auto: true }))[0].statusDetail, 'permission');
+});
+
+test('a missed start, interruption and review get distinct status details', async () => {
+  const oldTitle = `✅ ${name}`;
+  config.saveState({ sessions: { 'codex:example': { ...record, lastWrittenTitle: oldTitle, status: 'done' } } });
+  for (const [kind, status, detail] of [['start', 'running', 'running'], ['error', 'error', 'interrupted'], ['stop', 'waiting', 'review']]) {
+    const [preview] = await planReconciliation({ events: [{ ...event, turnId: 'turn-2', event: kind, rawTitle: oldTitle, assistantMessage: '请验收' }] });
+    assert.equal(preview.status, status);
+    assert.equal(preview.statusDetail, detail);
+  }
+});
+
+test('the real lifecycle reader produces previews without changing Codex metadata', async () => {
+  fs.mkdirSync(codex.CODEX_DIR, { recursive: true });
+  const database = new DatabaseSync(codex.CODEX_DB_PATH);
+  try {
+    database.exec('CREATE TABLE threads (id TEXT, name TEXT, rollout_path TEXT, updated_at_ms INTEGER)');
+    database.prepare('INSERT INTO threads VALUES (?,?,?,?)').run(event.sessionId, event.rawTitle, event.transcriptPath, now);
+    fs.writeFileSync(event.transcriptPath, JSON.stringify({ timestamp: new Date(now).toISOString(), type: 'event_msg',
+      payload: { type: 'task_complete', turn_id: event.turnId, last_agent_message: '已完成' } }));
+    const [preview] = await planReconciliation({ auto: true });
+    assert.equal(preview.newTitle, `✅ ${name}`);
+    assert.equal(database.prepare('SELECT name FROM threads').get().name, event.rawTitle);
+    assert.equal(fs.existsSync(codex.CODEX_INDEX_PATH), false);
+    const { reconcileCodex, restoreSnapshot } = await import('../src/engine.mjs');
+    const applied = await reconcileCodex({ apply: true, sessionIds: [event.sessionId] });
+    assert.equal(applied.succeeded, 1);
+    assert.equal(codex.readTitle(event.sessionId).rawTitle, preview.newTitle);
+    assert.equal(codex.readTitle(event.sessionId).needsSync, false);
+    assert.equal((await reconcileCodex()).processed, 0);
+    assert.equal((await restoreSnapshot(applied.snapshotPath)).restored, 1);
+    assert.equal(codex.readTitle(event.sessionId).rawTitle, event.rawTitle);
+    assert.equal(config.getSessionRecord('codex', event.sessionId).locked, true);
+    assert.equal((await reconcileCodex()).processed, 0);
+  } finally { database.close(); }
+});

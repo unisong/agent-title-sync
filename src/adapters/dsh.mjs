@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { DSH_TITLE_BYTES } from '../config.mjs';
 import { parseTitlePrefix } from '../title-utils.mjs';
 
 export const DSH_DIR = path.join(os.homedir(), '.dsh');
@@ -186,6 +187,9 @@ export async function readContext(sessionId, hint = {}) {
 }
 
 export async function writeTitle(sessionId, newTitle, hint = {}) {
+  if (!hint.manual && !hint.restore && Buffer.byteLength(newTitle) > DSH_TITLE_BYTES) {
+    return { ok: false, error: `DSH 自动标题及进度标记超过 ${DSH_TITLE_BYTES} 字节限制` };
+  }
   const fp = findDshSessionFile(sessionId, hint.transcriptPath);
   if (!fp) return { ok: false, error: `DSH session file not found for ${sessionId}` };
   try {

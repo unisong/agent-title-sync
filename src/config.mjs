@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -10,6 +12,7 @@ export const PROJECT_ROOT = path.resolve(__dirname, '..');
 export const DATA_DIR = path.join(os.homedir(), '.agent-title-sync');
 export const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 export const STATE_PATH = path.join(DATA_DIR, 'state.json');
+export const STATE_DB_PATH = path.join(DATA_DIR, 'state.sqlite');
 export const EVENTS_LOG_PATH = path.join(DATA_DIR, 'events.jsonl');
 export const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 export const RUNTIME_DIR = path.join(DATA_DIR, 'runtime');
@@ -39,6 +42,11 @@ export const AGENT_LABELS = {
 };
 
 export const SUPPORTED_LANGUAGES = ['zh-CN', 'ja', 'ko', 'en'];
+export const DEFAULT_TITLE_CHARS = 60;
+export const MIN_TITLE_CHARS = 8;
+export const MAX_TITLE_CHARS = 80;
+export const DSH_TITLE_BYTES = 80;
+export const LEGACY_TITLE_DEFAULTS = [22, 28];
 
 export const PREFIX_PRESETS = {
   emoji: {
@@ -46,19 +54,52 @@ export const PREFIX_PRESETS = {
     waiting: '⏸️',
     done: '✅',
     error: '❌',
+    permission: '🔐', review: '📋', interrupted: '⏹️', unknown: '⚪',
   },
   bracket: {
     running: '[进行中]',
     waiting: '[待确认]',
     done: '[已完成]',
     error: '[异常]',
+    permission: '[待授权]', review: '[待验收]', interrupted: '[中断]', unknown: '[未知]',
   },
+  plain: { running: '◐', waiting: '?', done: '✓', error: '×', permission: '!', review: '◇', interrupted: '■', unknown: '·' },
+  focus: { running: '⏳', waiting: '⏸️', done: '', error: '❌', permission: '🔐', review: '📋', interrupted: '', unknown: '' },
+  off: { running: '', waiting: '', done: '', error: '', permission: '', review: '', interrupted: '', unknown: '' },
 };
+
+export const STYLE_OPTIONS = {
+  titleLength: ['short', 'standard', 'detailed'],
+  titleStyle: ['topic', 'action', 'question', 'result', 'natural', 'keywords', 'project'],
+  prefixStyle: [...Object.keys(PREFIX_PRESETS), 'custom'],
+  prefixPosition: ['prefix', 'suffix'],
+  protectionMode: ['strict', 'smart', 'status-only', 'manual'],
+};
+
+export function forAgent(config, agent) {
+  const options = config.agents?.[agent] || {};
+  const merged = { ...config };
+  for (const field of Object.keys(STYLE_OPTIONS)) merged[field] = options[field] ?? config[field];
+  const preset = PREFIX_PRESETS[merged.prefixStyle];
+  merged.prefixes = merged.prefixStyle === 'custom'
+    ? { ...PREFIX_PRESETS.emoji, ...config.prefixes, ...(options.prefixStyle === 'custom' ? options.prefixes : {}) }
+    : { ...preset };
+  return merged;
+}
+
+export function publicConfig(config) {
+  const { apiKey, ...llm } = config.llm;
+  return { ...config, llm };
+}
 
 export function defaultConfig() {
   return {
-    version: 1,
+    version: 2,
     enabled: true,
+    titleLength: 'standard',
+    titleStyle: 'topic',
+    protectionMode: 'strict',
+    prefixPosition: 'prefix',
     prefixStyle: 'emoji',
     prefixes: { ...PREFIX_PRESETS.emoji },
     llm: {
@@ -69,7 +110,7 @@ export function defaultConfig() {
       apiKey: process.env.AGENT_TITLE_API_KEY || process.env.OPENAI_API_KEY || '',
       modelAliases: {},
       timeoutMs: 15000,
-      maxTitleChars: 22,
+      maxTitleChars: DEFAULT_TITLE_CHARS,
       retitleOnTurns: [1, 3],
       customInstruction: '',
     },
@@ -80,7 +121,7 @@ export function defaultConfig() {
     },
     agents: {
       claude: { enabled: true, autoRename: true, statusPrefix: true },
-      codex: { enabled: true, autoRename: true, statusPrefix: true, desktopSync: false },
+      codex: { enabled: true, autoRename: true, statusPrefix: true, desktopSync: false, reconcile: true },
       antigravity: { enabled: true, autoRename: true, statusPrefix: true },
       opencode: { enabled: true, autoRename: true, statusPrefix: true },
       cursor: { enabled: true, autoRename: true, statusPrefix: true },
@@ -134,13 +175,16 @@ export function loadConfig() {
   try {
     const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
     const merged = deepMerge(base, raw);
+    const limit = Number(merged.llm.maxTitleChars);
+    const legacyDefault = (raw.version ?? 1) < 2 && LEGACY_TITLE_DEFAULTS.includes(limit);
+    merged.llm.maxTitleChars = legacyDefault || !Number.isInteger(limit) || limit < MIN_TITLE_CHARS || limit > MAX_TITLE_CHARS
+      ? DEFAULT_TITLE_CHARS : limit;
+    merged.version = base.version;
     merged.llm.model = normalizeModelId(merged.llm.model, merged.llm.modelAliases);
     if (!SUPPORTED_LANGUAGES.includes(merged.llm.language)) {
       merged.llm.language = 'zh-CN';
     }
-    if (merged.prefixStyle && PREFIX_PRESETS[merged.prefixStyle] && !raw.prefixes) {
-      merged.prefixes = { ...PREFIX_PRESETS[merged.prefixStyle] };
-    }
+    if (PREFIX_PRESETS[merged.prefixStyle]) merged.prefixes = { ...PREFIX_PRESETS[merged.prefixStyle] };
     return merged;
   } catch {
     return base;
@@ -151,16 +195,27 @@ export function saveConfig(cfg) {
   ensureDataDirs();
   const base = defaultConfig();
   const merged = deepMerge(base, cfg);
+  merged.version = base.version;
+  const limit = merged.llm.maxTitleChars;
+  if (!Number.isInteger(limit) || limit < MIN_TITLE_CHARS || limit > MAX_TITLE_CHARS) {
+    throw new Error(`标题总字数上限须为 ${MIN_TITLE_CHARS}–${MAX_TITLE_CHARS} 之间的整数`);
+  }
   merged.llm.model = normalizeModelId(merged.llm.model, merged.llm.modelAliases);
   if (!SUPPORTED_LANGUAGES.includes(merged.llm.language)) {
     merged.llm.language = 'zh-CN';
   }
-  if (merged.prefixStyle && PREFIX_PRESETS[merged.prefixStyle]) {
-    merged.prefixes = {
-      ...PREFIX_PRESETS[merged.prefixStyle],
-      ...(cfg?.prefixes && cfg.prefixStyle === 'custom' ? cfg.prefixes : {}),
-    };
+  for (const options of [merged, ...Object.values(merged.agents)]) {
+    for (const [field, values] of Object.entries(STYLE_OPTIONS)) {
+      if (options !== merged && options[field] == null) continue;
+      if (!values.includes(options[field])) throw new Error(`无效的 ${field}`);
+    }
+    for (const [key, value] of Object.entries(options.prefixes || {})) {
+      if (!Object.hasOwn(PREFIX_PRESETS.emoji, key) || typeof value !== 'string' || /[\r\n\t]/.test(value) || Array.from(value).length > 24) {
+        throw new Error(`无效的状态标记 ${key}`);
+      }
+    }
   }
+  if (PREFIX_PRESETS[merged.prefixStyle]) merged.prefixes = { ...PREFIX_PRESETS[merged.prefixStyle] };
   atomicWriteJson(CONFIG_PATH, merged);
   return merged;
 }
@@ -177,30 +232,41 @@ export function updateConfig(patch) {
   return saveConfig(next);
 }
 
-export function loadState() {
+function withState(operation, write = false) {
   ensureDataDirs();
-  if (!fs.existsSync(STATE_PATH)) {
-    return { sessions: {} };
-  }
+  const db = new DatabaseSync(STATE_DB_PATH);
   try {
-    const parsed = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || typeof parsed.sessions !== 'object') {
-      return { sessions: {} };
+    db.exec('PRAGMA busy_timeout = 3500');
+    const initialize = !db.prepare('PRAGMA user_version').get().user_version;
+    if (initialize || write) db.exec('BEGIN IMMEDIATE');
+    if (initialize && !db.prepare('PRAGMA user_version').get().user_version) {
+      db.exec('CREATE TABLE IF NOT EXISTS sessions (key TEXT PRIMARY KEY, record TEXT NOT NULL)');
+      if (fs.existsSync(STATE_PATH)) {
+        const legacy = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+        if (!legacy?.sessions || typeof legacy.sessions !== 'object' || Array.isArray(legacy.sessions)) throw new Error('旧版状态文件格式错误，已保留原文件');
+        const insert = db.prepare('INSERT OR IGNORE INTO sessions VALUES (?, ?)');
+        for (const [key, record] of Object.entries(legacy.sessions)) insert.run(key, JSON.stringify(record));
+      }
+      db.exec('PRAGMA user_version = 1');
     }
-    return parsed;
-  } catch {
-    return { sessions: {} };
+    const result = operation(db);
+    if (initialize || write) db.exec('COMMIT');
+    return result;
+  } finally {
+    db.close();
   }
 }
 
+export function loadState() {
+  return withState(db => ({ sessions: Object.fromEntries(db.prepare('SELECT key, record FROM sessions').all()
+    .map(row => [row.key, JSON.parse(row.record)])) }));
+}
+
 export function saveState(state) {
-  ensureDataDirs();
-  const entries = Object.entries(state.sessions || {});
-  if (entries.length > 2000) {
-    entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
-    state.sessions = Object.fromEntries(entries.slice(0, 1500));
-  }
-  atomicWriteJson(STATE_PATH, state);
+  return withState(db => {
+    const insert = db.prepare('INSERT OR REPLACE INTO sessions VALUES (?, ?)');
+    for (const [key, record] of Object.entries(state.sessions || {})) insert.run(key, JSON.stringify(record));
+  }, true);
 }
 
 export function sessionKey(agent, sessionId) {
@@ -208,33 +274,31 @@ export function sessionKey(agent, sessionId) {
 }
 
 export function getSessionRecord(agent, sessionId) {
-  const state = loadState();
-  return state.sessions[sessionKey(agent, sessionId)] || null;
+  return withState(db => JSON.parse(db.prepare('SELECT record FROM sessions WHERE key = ?').get(sessionKey(agent, sessionId))?.record ?? 'null'));
 }
 
-export function upsertSessionRecord(agent, sessionId, patch) {
-  const state = loadState();
-  const key = sessionKey(agent, sessionId);
-  const prev = state.sessions[key] || {
-    agent,
-    sessionId,
-    coreTitle: '',
-    status: '',
-    locked: false,
-    turnCount: 0,
-    llmTitledTurn: 0,
-    createdAt: Date.now(),
-  };
-  const next = {
-    ...prev,
-    ...patch,
-    agent,
-    sessionId,
-    updatedAt: Date.now(),
-  };
-  state.sessions[key] = next;
-  saveState(state);
-  return next;
+export function upsertSessionRecord(agent, sessionId, patch, expectedEventId, { replace = false } = {}) {
+  return withState(db => {
+    const key = sessionKey(agent, sessionId);
+    const record = db.prepare('SELECT record FROM sessions WHERE key = ?').get(key);
+    const previous = record ? JSON.parse(record.record) : {
+      coreTitle: '', status: '', locked: false, turnCount: 0, llmTitledTurn: 0, createdAt: Date.now(),
+    };
+    if (expectedEventId !== undefined && (previous.eventId ?? null) !== expectedEventId) return null;
+    const next = { ...(replace ? {} : previous), ...patch, agent, sessionId, updatedAt: Date.now() };
+    db.prepare('INSERT OR REPLACE INTO sessions VALUES (?, ?)').run(key, JSON.stringify(next));
+    return next;
+  }, true);
+}
+
+export function claimReconciliation(now, interval) {
+  return withState(db => {
+    db.exec('CREATE TABLE IF NOT EXISTS checkpoints (name TEXT PRIMARY KEY, started_at INTEGER NOT NULL)');
+    const result = db.prepare(`INSERT INTO checkpoints VALUES ('codex', ?)
+      ON CONFLICT(name) DO UPDATE SET started_at = excluded.started_at
+      WHERE started_at <= ? OR started_at > excluded.started_at`).run(now, now - interval);
+    return result.changes > 0;
+  }, true);
 }
 
 export function appendEventLog(entry) {
@@ -273,7 +337,7 @@ export function readEventLogs(limit = 50) {
 export function atomicWriteJson(filePath, data) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
   try {
     fs.renameSync(tmp, filePath);

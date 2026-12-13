@@ -15,7 +15,7 @@ import {
   heuristicInferFinalState,
 } from '../src/title-utils.mjs';
 import { buildConversationArc } from '../src/llm.mjs';
-import { decompressZstdFrames, parseDshSessionFile } from '../src/adapters/dsh.mjs';
+import { decompressZstdFrames, parseDshSessionFile, writeTitle as writeDshTitle } from '../src/adapters/dsh.mjs';
 import { parseClaudeTranscript } from '../src/adapters/claude.mjs';
 import { parseRollout as parseCodexRollout } from '../src/adapters/codex.mjs';
 import { getHooksStatus, installHooks, uninstallHooks } from '../src/hooks-installer.mjs';
@@ -38,12 +38,12 @@ test('parseTitlePrefix & composeTitle handle emoji and bracket styles idempotent
   assert.equal(composeTitle('none', '无前缀标题', cfgEmoji), '无前缀标题');
 });
 
-test('sanitizeCoreTitle respects CJK+ASCII visual width without chopping tech names mid-word', () => {
+test('sanitizeCoreTitle counts visible characters without chopping tech names mid-word', () => {
   const mixed = '开发Magpie接入Pi-Desktop插件';
   const result = sanitizeCoreTitle(mixed, 22);
   assert.equal(result, mixed);
 
-  const longTitle = '这是一个非常非常长的测试标题用于验证超过二十二个汉字宽度时的安全截断逻辑';
+  const longTitle = '这是一个非常非常长的测试标题用于验证超过字数上限时的安全截断逻辑';
   const clipped = sanitizeCoreTitle(longTitle, 16);
   assert.equal(Array.from(clipped).length, 16);
 
@@ -53,11 +53,9 @@ test('sanitizeCoreTitle respects CJK+ASCII visual width without chopping tech na
   assert.equal(sanitizeCoreTitle('》孤立右书名号测试', 22), '孤立右书名号测试');
   assert.equal(sanitizeCoreTitle('【整句外括号】', 22), '整句外括号');
 
-  // Complete version/short ASCII token right before a space/CJK truncation boundary must be preserved
-  // '升级核心框架 Vue 3' width = 6 CJK (6) + 6 ASCII (3.3) = 9.3 <= 10; next char is ' ' (10.4 > 10? ' ' is 0.55 -> 9.85, '与' is +1 -> 10.85 > 10)
-  assert.equal(sanitizeCoreTitle('升级核心框架 Vue 3 与构建脚本优化', 10), '升级核心框架 Vue 3');
-  // Mid-word cut ASCII fragment ('SMART' cut at 'SM') must be stripped cleanly
-  // '查看固态硬盘健康度SM' = 9 CJK (9) + 2 ASCII (1.1) = 10.1? With limit=11: 9 + 1.1 = 10.1 <= 11, next 'A' (10.65 <= 11), next 'R' (11.2 > 11) -> 'SMA' cut before 'R' -> stripped!
+  assert.equal(sanitizeCoreTitle('升级核心框架 Vue 3 与构建脚本优化', 12), '升级核心框架 Vue 3');
+  assert.equal(sanitizeCoreTitle('升级核心框架 Vue 3 与构建脚本优化', 10), '升级核心框架 Vue');
+  assert.equal(sanitizeCoreTitle('检查 👩‍💻 API 版本', 8), '检查 👩‍💻 API');
   assert.equal(sanitizeCoreTitle('查看固态硬盘健康度SMART指标异常排查', 11), '查看固态硬盘健康度');
 });
 
@@ -164,6 +162,25 @@ test('decompressZstdFrames round-trips concatenated multi-frame Zstd streams', (
   const lines = text.split('\n').filter(Boolean).map((l) => JSON.parse(l));
   assert.equal(lines.length, 2);
   assert.equal(lines[1].data.title, '✅ 测试标题');
+});
+
+test('DSH enforces the automatic UTF-8 limit while preserving explicit edits and rollback', async context => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ats-dsh-'));
+  const transcriptPath = path.join(directory, 'session.v4.jsonl.zstd');
+  context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.writeFileSync(transcriptPath, zlib.zstdCompressSync(Buffer.from('{"type":"session","id":"dsh"}\n')));
+  const bounded = '⏳ ' + '测'.repeat(25) + 'A';
+  const original = bounded + 'B';
+  assert.equal(Buffer.byteLength(bounded), 80);
+  assert.ok((await writeDshTitle('dsh', bounded, { transcriptPath })).ok);
+  assert.match((await writeDshTitle('dsh', original, { transcriptPath })).error, /80 字节/);
+  assert.equal(parseDshSessionFile(transcriptPath).rawTitle, bounded);
+  assert.ok((await writeDshTitle('dsh', original, { transcriptPath, manual: true })).ok);
+  assert.equal(parseDshSessionFile(transcriptPath).rawTitle, original);
+  const restore = { transcriptPath, restore: true, expectedTitle: original };
+  assert.ok((await writeDshTitle('dsh', original + 'C', restore)).ok);
+  assert.equal(parseDshSessionFile(transcriptPath).rawTitle, original + 'C');
+  assert.ok((await writeDshTitle('dsh', original, restore)).titleChanged);
 });
 
 test('SVG assets exist, are strictly well-formed XML, and contain no script tags', () => {

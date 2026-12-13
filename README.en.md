@@ -31,6 +31,12 @@ When running multiple local AI coding agents side by side (**Claude Code, OpenAI
 
 **Agent Title Sync** combines lifecycle hooks and native plugins with a conversation summarizer, a standard MCP server (8 tools), and an on-demand Web Console. Each client controls when its sidebar refreshes.
 
+## Upgrading to 1.2.1
+
+Version 1.2.1 separates the preferred level of detail from the total character limit. The Web Console header shows the version and source fingerprint. When you open, refresh or return to the page, the console compares the page, the running server and the files on disk. “本地已是最新” means all three match. This check never contacts GitHub. If you see “页面可刷新”, reload the page in your browser. If you see “需重启面板”, close and reopen the console.
+
+Before upgrading, close the old console, stop the old `agent-titles` MCP server and back up `config.json` and the existing state files in `~/.agent-title-sync/`. On first access, the new database imports `state.json` into `state.sqlite` and leaves the original file in place. Subsequent changes go to SQLite. Restart the console, reconnect the MCP server and reload any persistent client plugins after updating the code. Existing processes keep running the old code until reloaded.
+
 ---
 
 ## Architecture
@@ -41,12 +47,12 @@ When running multiple local AI coding agents side by side (**Claude Code, OpenAI
 
 ### Key Features
 
-- **Live Lifecycle Status Prefixes**: Automatically flips between `⏳` Running, `⏸️` Waiting for input/approval, `✅` Completed, and `❌` Error/Interrupted (switchable to bracket labels anytime).
-- **Decoupled Global Topic vs. Latest Turn State (`keepTitle`)**: Summarizes from the **full conversation arc** (`[Turn 1 Root Goal] + [Sampled Middle Turns] + [Latest Prompt]`). Side questions only update the status icon without drifting the main title.
-- **Manual rename protection**. Before writing, the tool checks the live title again. It preserves external edits and names of uncertain origin, including short names, long text, punctuation and symbols. When a client omits the source, some native auto-generated names may also be protected.
+- **Status before or after the title**. Default markers cover `⏳` running, `⏸️` awaiting a reply, `🔐` awaiting permission, `📋` awaiting review, `✅` done, `❌` error, `⏹️` interrupted and `⚪` unknown. Detection depends on client events and the assistant's reply.
+- **Independent topic and progress updates**. The model samples the opening request, intermediate turns and latest prompt. It can return `keepTitle` for a side question. By default, it attempts a title on turns 1 and 3. An opening greeting defers generation until the first task.
+- **Manual rename protection**. Strict protection is on by default. Before writing, the tool checks the current name against its last write. It preserves external edits and names of uncertain origin. When a client omits the source, native auto-generated names may also be protected.
 - **Zero npm Dependencies & Cross-Platform**: Built solely on Node.js `>= 22.5` standard library (`node:sqlite`, native `zlib.zstd`, `fetch`, `http`) for **macOS, Linux, and Windows**.
-- **Surgical Hook Installation**: Only adds/removes entries tagged `agent-title-sync`. Never touches pre-existing hooks (such as Pebrel, Orca, RTK, or `mcpServers`), automatically backs up original configs, and uninstalls cleanly.
-- **Batch Historical Backfill + Snapshot Rollback**: Preview (`dry-run`) and concurrently clean up hundreds of legacy sessions while skipping empty drafts/subagents, with automatic pre-write snapshots and one-command restore.
+- **Scoped hook installation**. The installer manages entries tagged `agent-title-sync` and keeps backups of existing configurations in `~/.agent-title-sync/backups/`.
+- **Selective batch updates**. Preview, select sessions and apply. The tool saves a title snapshot before writing and skips subsequent edits on undo.
 - **Multi-Language Support**: Configurable output language (`zh-CN`, `ja`, `ko`, `en`) using any OpenAI-compatible fast model (Ollama, LM Studio, Magpie, DeepSeek, Gemini Flash, Claude Haiku, GPT-4o-mini).
 
 ---
@@ -59,7 +65,7 @@ When running multiple local AI coding agents side by side (**Claude Code, OpenAI
 | :--- | :--- | :--- | :--- |
 | **Claude Code** (CLI / Desktop / VS Code) | `~/.claude/settings.json` Hooks | `UserPromptSubmit`, `PermissionRequest`, `Stop`, `StopFailure` | `hookSpecificOutput.sessionTitle` + JSONL `custom-title` |
 | **OpenAI Codex** (CLI / Desktop / IDE) | `~/.codex/hooks.json` Hooks | `UserPromptSubmit`, `PermissionRequest`, `Stop`, `Interrupt` | Dual-write `session_index.jsonl` + `state_5.sqlite` (`threads.name`) |
-| **Google Antigravity** (Desktop / IDE / `agy`) | `~/.gemini/config/hooks.json` | `PreInvocation` (`invocationNum==0`), `Stop` | Official local RPC `ConversationService/UpdateConversation` (instant live UI) |
+| **Google Antigravity** (Desktop / IDE / `agy`) | `~/.gemini/config/hooks.json` | `PreInvocation` (`invocationNum==0`), `Stop` | Official local RPC `ConversationService/UpdateConversation` while online, cached titles while offline |
 | **OpenCode** (TUI / Desktop) | `~/.config/opencode/plugins/agent-title-sync.mjs` | `session.status`, `session.idle`, `session.error`, `permission.asked` | `opencode.db` (`session.title`) |
 | **Cursor** | `~/.cursor/hooks.json` | `beforeSubmitPrompt`, `stop` | Unified Web Console & MCP sidecar index (non-blocking `{"continue": true}`) |
 | **Gemini CLI** (`@google/gemini-cli`) | `~/.gemini/settings.json` Hooks | `BeforeAgent`, `AfterAgent` | `~/.gemini/tmp/*/chats/session-*.json` (`title`, `summary`) |
@@ -98,26 +104,66 @@ node --no-warnings ./bin/agent-title-sync.mjs ui
 - **Codex:** After installation or a command change, review and trust the four `agent-title-sync` hooks in the Codex CLI's `/hooks` menu. On Windows, upgrade older commands first with `node --no-warnings ./bin/agent-title-sync.mjs hooks install codex`. Check `hooks status codex`: `untrusted` means approval is pending; `unverified` means the local Codex `hooks/list` check was unavailable. The installer never grants trust.
 - **Antigravity:** If the previous address stops working, the adapter looks for live local instances in `~/.gemini/antigravity/daemon/hub_*.json` and caches a working connection. While the client is closed, only cached titles are available. Start it again and refresh to reconnect.
 
-### Codex Desktop sidebar
+The following commands use `agent-title-sync` as shorthand for `node --no-warnings ./bin/agent-title-sync.mjs`. Hooks read the saved rules from `~/.agent-title-sync/config.json`.
 
-Codex hooks publish the status before returning. During the first turn they briefly recheck for a native overwrite that exactly echoes the opening prompt. Other unexpected names are protected. If you intentionally rename a new session to the exact opening prompt, lock it explicitly to avoid ambiguity.
+### Troubleshooting missing Codex titles or progress
 
-Desktop can cache names after the underlying files change. Enable `agents.codex.desktopSync` in the Web Console to request a sidebar refresh (off by default). `UserPromptSubmit` adds a short `additionalContext` hint asking the current Desktop session to call `agent-titles.title_list` at the start and before its final reply. After checking the turn ID and live name, it can use `codex_app.set_thread_title` to show the result. This adds up to four tool calls per turn. The hint contains no title or conversation text. A session needs the updated MCP server and Desktop tools. If tools are unavailable, the assistant skips the hint, or the name has changed, the sidebar may lag until it refreshes. Check persisted titles with `agent-title-sync list --agent codex`.
+1. Check the Web Console's Codex sync diagnostics or `syncHealth.codex` in `agent-title-sync status --test-llm`. Compare the most recent hook and write times, model latency, recent errors and pending corrections. An installed hook may still have missed this turn. Run `agent-title-sync list --agent codex --query <sessionId>` to check the stored title and lock reason.
+2. Automatic reconciliation runs only while the updated MCP server or Web Console is running. With `agents.codex.reconcile` enabled (the default), it checks up to 80 recent Codex sessions from the past 24 hours roughly every 20 seconds. It corrects progress only when the current title still matches a previous write and a newer start, completion or interruption is verifiable. It skips full locks, manual mode and disabled status display. Missing title text still requires a hook or a manual action. Use `agent-title-sync reconcile --limit 80` to preview corrections.
+3. If the saved title is current, try switching sessions or refreshing the client. `desktop: "unverified"` means the actual sidebar refresh cannot be confirmed. On the first turn, the hook briefly rechecks for a client overwrite that exactly echoes the opening prompt. If you deliberately use that same text as a name, lock it to avoid ambiguity.
 
-### Batch Backfill & Rollback
+Enable `agents.codex.desktopSync` in the Web Console to request a Desktop sidebar refresh (off by default). `UserPromptSubmit` adds an `additionalContext` hint asking the current Desktop session to call `agent-titles.title_list` at the start and before its final reply. After checking the turn ID and live name, it can use `codex_app.set_thread_title` to show the result. This adds up to four tool calls per turn. The hint contains no title or conversation text. A session needs the updated MCP server and Desktop tools. If tools are unavailable, the assistant skips the hint, or the name has changed, the sidebar may lag until it refreshes.
 
-Regeneration, batch backfill and rollback skip protected names. To allow automated changes again, unlock a session in the Web Console or run `agent-title-sync lock codex <sessionId> false`. `--include-locked` cannot bypass this protection.
+### Title, progress and protection settings
+
+Choose global or per-agent settings in the Web Console and preview the sample sidebar before saving. Individual overrides can revert to `inherit`. Saving settings affects subsequent syncs. To update existing titles, preview a batch separately.
+
+| Option | Values and behavior |
+| :--- | :--- |
+| `titleLength` | `short`, `standard` (default) and `detailed` express how much detail you prefer. Each uses the same overall character limit. |
+| `llm.maxTitleChars` | Set **Total title character limit** under **Rules and model → Title and progress**. All clients share the limit, which defaults to 60 and accepts 8–80. Generated titles count visible characters (grapheme clusters), including the progress marker, separators and spaces. Manual names stay intact. |
+| `titleStyle` | Choose a topic, action, question, result, natural phrase, keyword + project summary or project name with `topic`, `action`, `question`, `result`, `natural`, `keywords` or `project`. |
+| `prefixStyle`, `prefixPosition` | Choose `emoji`, `plain`, `bracket` (Chinese), `focus`, `off` or `custom`. Focus mode hides the marker when a task is complete. An empty custom label hides that state. Place markers at the `prefix` or `suffix` position. |
+| `protectionMode` | `strict` (default) prioritizes preserving changed names. `smart` gives more weight to client-reported automatic names. `status-only` limits automatic updates to progress. `manual` disables automatic changes. |
+
+When loading a v1 configuration, the tool treats the old defaults of 22 and 28 as 60 and preserves other valid custom values. DeepSeek Harness also enforces a client limit of 80 UTF-8 bytes by default. For example, `⏸️` counts as one grapheme cluster and takes six bytes.
+
+The **keyword + project summary** style puts one recognizable project, product or topic on the left and a short action on the right, as in `Magpie · Configure gemini-4-neon1`. The tool assembles all three title variants locally and skips writing a new title if the model response fails the format check.
+
+Renaming through the tool locks the text by default. Text locks allow progress changes. A full lock freezes both. AI regeneration and batch retitling skip protected names.
 
 ```bash
-# Preview before modifying anything
-node --no-warnings ./bin/agent-title-sync.mjs backfill --limit 15
-
-# Apply across all sessions (automatically saves a pre-write backup snapshot)
-node --no-warnings ./bin/agent-title-sync.mjs backfill --all --apply
-
-# One-command restore if needed
-node --no-warnings ./bin/agent-title-sync.mjs restore ~/.agent-title-sync/backups/titles-snapshot-<ts>.json
+agent-title-sync config --max-title-chars 60
+agent-title-sync config --agent codex --length short --title-style action --style plain --position suffix --protection strict
+agent-title-sync config --agent codex --length inherit
+agent-title-sync lock <agent> <sessionId> <true|false|full>
+agent-title-sync list --agent codex --limit 25 --offset 0
 ```
+
+### Batch preview and rollback
+
+Open **Rules and model → Update outdated titles** to scan all sessions in the selected scope. Scanning, viewing previews and switching clients do not call the model. The scan checks each client's effective settings, including overrides, against the prompt version, language, title style, model ID, total character limit and custom instructions. If only the level of detail or progress marker changed, use `restyle` to reuse cached titles.
+
+For older titles without version information, the tool cross-checks past batch reports, event logs and saved candidates for evidence that it generated the title. It skips manual names, locked, running or offline sessions, titles with insufficient evidence and clients with syncing or auto-renaming disabled.
+
+The batch page shows original names, proposed titles and write results in one table. On the first run, you can confirm a one-step generation and update or generate a preview first. Select existing candidates to apply them without regenerating. Only explicit generation, regeneration and retries of failed items call the model and may incur costs.
+
+You can recover the last preview after leaving the page, refreshing or restarting the console. Upgrading or saving settings never regenerates or applies saved candidates automatically. Select valid candidates and confirm to apply them. If a change to a name, status or rule invalidates a candidate, switch to **Current preview**, confirm regeneration, then select and apply the new result. The console stores previews only on this device in `~/.agent-title-sync/runtime/title-previews.json`, without conversation text or API keys.
+
+`restyle` uses cached candidates without calling the model. `backfill` can regenerate titles and may incur model costs even for previews. `reconcile` checks Codex progress only. The console reports writes, skips and failures separately.
+
+```bash
+# Scan all outdated titles locally, then preview up to ten using the current model.
+agent-title-sync backfill --outdated-only --scan-only --limit 0
+agent-title-sync backfill --outdated-only --limit 10
+# Preview by default. Replace id1,id2 with the selected session IDs before applying.
+agent-title-sync backfill --agent codex --limit 15
+agent-title-sync restyle --agent codex --limit 15
+agent-title-sync reconcile --limit 80
+agent-title-sync reconcile --ids id1,id2 --apply
+```
+
+Batch writes save a snapshot under `~/.agent-title-sync/backups/`. Use the console's undo button or pass the returned `snapshotPath` to `agent-title-sync restore <snapshotPath>`. Undo skips empty original names, full locks and sessions that have changed since the batch.
 
 ---
 
@@ -136,7 +182,16 @@ Register the stdio MCP server in your client config (or via `magpie library mcp 
 }
 ```
 
-Available tools: `title_status`, `title_list`, `title_rename`, `title_lock`, `title_config`, `title_hooks`, `title_backfill`, `title_open_ui`.
+| Tool | Usage |
+| :--- | :--- |
+| `title_status` | Inspect public configuration, hook health and `syncHealth`. Optional `testLlm` and `includeLogs`. |
+| `title_list` | Filter with `agent`, `status` and `query`. Use `limit` and `offset` for pagination or `includeInternal` to show subtasks. |
+| `title_rename` | Change the title or progress manually, or use `regenerate: true` for AI regeneration. |
+| `title_lock` | Set `locked: true` to lock the text. Add `fullyLocked: true` to freeze progress too. Set `locked: false` to unlock. |
+| `title_config` | Read or update settings. Specify `agent` for style and protection overrides or use `inherit` to reset them. Codex also accepts `desktopSync` and `reconcile`. |
+| `title_hooks` | Check, install or uninstall a client's hooks. |
+| `title_backfill` | Choose `backfill` (default), `outdated` (eligible outdated titles only), `restyle` or `reconcile` in `mode`. Preview by default. Apply to selected sessions with a `sessionIds` array and `dryRun: false`. |
+| `title_open_ui` | Launch the local Web Console. |
 
 ---
 

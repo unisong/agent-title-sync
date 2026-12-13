@@ -4,7 +4,9 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getSessionRecord } from '../config.mjs';
 import { parseTitlePrefix } from '../title-utils.mjs';
-import { decompressZstdFrames } from './dsh.mjs';
+import { cleanCodexUserText, internalSource, meaningfulMessages, parseMessages, readLifecycle, readSessionMeta } from './codex-rollout.mjs';
+
+export { cleanCodexUserText };
 
 export const CODEX_DIR = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 export const CODEX_DB_PATH = path.join(CODEX_DIR, 'state_5.sqlite');
@@ -35,36 +37,8 @@ function readIndexMap() {
   return map;
 }
 
-function extractTextBlocks(content) {
-  if (typeof content === 'string') return content.trim();
-  if (!Array.isArray(content)) return '';
-  return content
-    .map((b) => {
-      if (typeof b === 'string') return b;
-      if (b && typeof b.text === 'string') return b.text;
-      return '';
-    })
-    .filter(Boolean)
-    .join('\n')
-    .trim();
-}
-
 function stripWinLongPrefix(p) {
   return String(p || '').replace(/^\\\\\?\\/, '');
-}
-
-function cleanCodexUserText(raw) {
-  let s = String(raw || '').trim();
-  if (!s) return '';
-  if (s.startsWith('# AGENTS.md') || s.startsWith('<environment_context>') || s.startsWith('<turn_aborted>')) return '';
-  // Strip Codex desktop clipboard/file attachment preamble if followed by actual request
-  if (/^#\s*Files mentioned by the user:/i.test(s)) {
-    const stripped = s
-      .replace(/^#\s*Files mentioned by the user:[\s\S]*?(?=\n(?![#\s-]|codex-clipboard)[^\n]+)/i, '')
-      .trim();
-    if (stripped && !/^##\s*codex-clipboard/i.test(stripped)) s = stripped;
-  }
-  return s.trim();
 }
 
 function resolveRolloutPath(rawPath, sessionId) {
@@ -81,70 +55,26 @@ function resolveRolloutPath(rawPath, sessionId) {
 }
 
 export function parseRollout(filePath, sessionId = '') {
-  filePath = resolveRolloutPath(filePath, sessionId);
-  const userMessages = [];
-  let lastAssistant = '';
-  if (!filePath || !fs.existsSync(filePath)) return { userMessages, lastAssistant };
-
-  const st = fs.statSync(filePath);
-  let lines;
-  if (filePath.endsWith('.zst') || filePath.endsWith('.zstd')) {
-    try {
-      lines = decompressZstdFrames(fs.readFileSync(filePath)).split('\n');
-    } catch {
-      return { userMessages, lastAssistant };
-    }
-  } else if (st.size <= 24 * 1024 * 1024) {
-    lines = fs.readFileSync(filePath, 'utf8').split('\n');
-  } else {
-    const maxBytes = 1024 * 1024;
-    const fd = fs.openSync(filePath, 'r');
-    try {
-      const h = Buffer.alloc(maxBytes);
-      const t = Buffer.alloc(maxBytes);
-      fs.readSync(fd, h, 0, maxBytes, 0);
-      fs.readSync(fd, t, 0, maxBytes, Math.max(0, st.size - maxBytes));
-      lines = [...h.toString('utf8').split('\n').slice(0, -1), ...t.toString('utf8').split('\n').slice(1)];
-    } finally {
-      fs.closeSync(fd);
-    }
-  }
-
-  for (const line of lines) {
-    if (!line) continue;
-    if (!line.includes('user_message') && !line.includes('agent_message') && !line.includes('response_item')) {
-      continue;
-    }
-    let o;
-    try { o = JSON.parse(line); } catch { continue; }
-    if (o.type === 'event_msg' && o.payload) {
-      if (o.payload.type === 'user_message' && typeof o.payload.message === 'string') {
-        const msg = cleanCodexUserText(o.payload.message);
-        if (msg) userMessages.push(msg);
-      } else if (o.payload.type === 'agent_message' && typeof o.payload.message === 'string') {
-        const msg = o.payload.message.trim();
-        if (msg) lastAssistant = msg;
-      }
-    } else if (o.type === 'response_item' && o.payload?.type === 'message') {
-      const role = o.payload.role;
-      const text = extractTextBlocks(o.payload.content);
-      if (role === 'user') {
-        const msg = cleanCodexUserText(text);
-        if (msg && !userMessages.includes(msg)) userMessages.push(msg);
-      } else if (role === 'assistant' && text) {
-        lastAssistant = text;
-      }
-    }
-  }
-  return { userMessages, lastAssistant };
+  return parseMessages(resolveRolloutPath(filePath, sessionId));
 }
 
 function titleInfo(row, indexedName) {
   const name = row?.name || indexedName;
   const rawTitle = name || row?.title || row?.first_user_message || '';
-  const prompt = name && name === row?.first_user_message?.trim();
+  const prompt = rawTitle && rawTitle.trim() === row?.first_user_message?.trim();
   const needsSync = Boolean(name && (indexedName !== name || (row && !row.name)));
-  return { rawTitle, titleSource: !name ? 'automatic' : prompt ? 'prompt' : 'unknown', needsSync };
+  const titleSource = !rawTitle || (!name && prompt) ? 'automatic' : prompt ? 'prompt' : 'unknown';
+  return { rawTitle, titleSource, needsSync };
+}
+
+function internalThread(row, transcriptPath) {
+  if (internalSource(row)) return true;
+  if (row?.source && row?.agent_path !== undefined && row?.thread_source !== undefined) return false;
+  return internalSource(readSessionMeta(transcriptPath));
+}
+
+export function isInternalThread(sessionId, transcriptPath) {
+  return readTitle(sessionId, { transcriptPath, immediate: true }).internal;
 }
 
 export function isDesktopThread(sessionId, transcriptPath) {
@@ -171,47 +101,72 @@ export function readTitle(sessionId, hint = {}) {
   try {
     const row = db?.prepare('SELECT * FROM threads WHERE id = ?').get(sessionId);
     const info = titleInfo(row, readIndexMap().get(sessionId));
-    return { ...info, createdAt: row?.created_at * 1000 || 0 };
+    return { ...info, createdAt: row?.created_at_ms || row?.created_at * 1000 || 0,
+      internal: internalThread(row, hint.transcriptPath || stripWinLongPrefix(row?.rollout_path)) };
   } finally {
     db?.close();
   }
 }
 
-export async function listSessions({ limit = 30 } = {}) {
+function recentThreads({ limit, id, includeInternal = false, since = 0, lifecycle = false }) {
   const db = openDb(true);
   if (!db) return [];
-  const indexMap = readIndexMap();
   try {
-    const rows = db
-      .prepare(
-        `SELECT id, rollout_path, cwd, title, name, first_user_message, updated_at, updated_at_ms, archived
-         FROM threads
-         WHERE COALESCE(archived, 0) = 0
-           AND (COALESCE(has_user_event, 1) = 1 OR COALESCE(name, '') != '' OR COALESCE(title, '') != '')
-         ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC
-         LIMIT ?`,
-      )
-      .all(limit);
-
-    return rows.map((r) => {
-      const { rawTitle: displayTitle, titleSource } = titleInfo(r, indexMap.get(r.id));
-      const { status, coreTitle } = parseTitlePrefix(displayTitle);
-      const ts = r.updated_at_ms || (r.updated_at ? r.updated_at * 1000 : Date.now());
-      return {
-        agent: 'codex',
-        id: r.id,
-        title: displayTitle,
-        titleSource,
-        coreTitle,
-        status,
-        cwd: stripWinLongPrefix(r.cwd || ''),
-        updatedAt: Number(ts),
-        transcriptPath: stripWinLongPrefix(r.rollout_path || ''),
-      };
-    });
+    const columns = new Set(db.prepare('PRAGMA table_info(threads)').all().map(column => column.name));
+    const fields = ['id', 'rollout_path', 'cwd', 'title', 'name', 'first_user_message', 'source', 'thread_source',
+      'agent_role', 'agent_nickname', 'agent_path', 'attached_thread_parent_id', 'parent_thread_id', 'has_user_event'];
+    const stamp = columns.has('updated_at') ? 'updated_at * 1000' : '0';
+    const updated = columns.has('updated_at_ms') ? `COALESCE(updated_at_ms, ${stamp})` : stamp;
+    const filters = [];
+    const args = [];
+    if (columns.has('archived')) filters.push('COALESCE(archived, 0) = 0');
+    if (id) { filters.push('id = ?'); args.push(id); }
+    if (since && updated !== '0') { filters.push(`${updated} >= ?`); args.push(Math.floor(since / 1000) * 1000); }
+    const query = `SELECT ${fields.filter(field => columns.has(field)).join(', ')}, ${updated} AS updatedMs FROM threads
+      ${filters.length ? 'WHERE ' + filters.join(' AND ') : ''} ORDER BY updatedMs DESC`;
+    const rows = [];
+    for (const row of db.prepare(query).iterate(...args)) {
+      if (!lifecycle && !id && row.has_user_event === 0 && !row.name && !row.title && !row.first_user_message) continue;
+      row.transcriptPath = stripWinLongPrefix(row.rollout_path);
+      row.internal = internalThread(row, row.transcriptPath);
+      if (!includeInternal && row.internal) continue;
+      rows.push(row);
+      if (limit > 0 && rows.length >= limit) break;
+    }
+    return rows;
   } finally {
     db.close();
   }
+}
+
+export async function listSessions({ limit = 30, id, sessionId, includeInternal = false } = {}) {
+  const indexMap = readIndexMap();
+  return recentThreads({ limit, id: id || sessionId, includeInternal }).map(row => {
+    const { rawTitle, titleSource } = titleInfo(row, indexMap.get(row.id));
+    return {
+      agent: 'codex', id: row.id, title: rawTitle, titleSource, ...parseTitlePrefix(rawTitle),
+      cwd: stripWinLongPrefix(row.cwd), updatedAt: Number(row.updatedMs) || 0,
+      transcriptPath: row.transcriptPath, internal: row.internal,
+    };
+  });
+}
+
+export function listLifecycle({ limit = 80, since = 0 } = {}) {
+  const rows = recentThreads({ limit, since, lifecycle: true });
+  const indexMap = readIndexMap();
+  const result = [];
+  for (const row of rows) {
+    if (!row.transcriptPath) continue;
+    try {
+      const recent = readLifecycle(row.transcriptPath, since);
+      if (!recent) continue;
+      const { rawTitle, titleSource } = titleInfo(row, indexMap.get(row.id));
+      if (!recent.prompt && recent.firstStartedAt === recent.at) recent.prompt = cleanCodexUserText(row.first_user_message).slice(0, 500);
+      result.push({ sessionId: row.id, ...recent, rawTitle, titleSource, internal: row.internal,
+        transcriptPath: row.transcriptPath, cwd: stripWinLongPrefix(row.cwd) });
+    } catch {}
+  }
+  return result.sort((first, second) => second.at - first.at);
 }
 
 export async function readContext(sessionId, hint = {}) {
@@ -219,9 +174,7 @@ export async function readContext(sessionId, hint = {}) {
   let row = null;
   if (db) {
     try {
-      row = db
-        .prepare('SELECT id, rollout_path, cwd, title, name, first_user_message FROM threads WHERE id = ?')
-        .get(sessionId);
+      row = db.prepare('SELECT * FROM threads WHERE id = ?').get(sessionId);
     } finally {
       db.close();
     }
@@ -230,16 +183,16 @@ export async function readContext(sessionId, hint = {}) {
   const rolloutPath = hint.transcriptPath || row?.rollout_path || '';
   const { userMessages, lastAssistant } = parseRollout(rolloutPath, sessionId);
   if (userMessages.length === 0 && row?.first_user_message) {
-    const cleaned = cleanCodexUserText(row.first_user_message) || row.first_user_message;
-    userMessages.push(cleaned);
+    const cleaned = cleanCodexUserText(row.first_user_message);
+    if (cleaned) userMessages.push(cleaned);
   }
-  if (hint.prompt && (!userMessages.length || userMessages[userMessages.length - 1] !== hint.prompt)) {
-    userMessages.push(hint.prompt);
-  }
+  const prompt = cleanCodexUserText(hint.prompt);
+  if (prompt && userMessages.at(-1) !== prompt) userMessages.push(prompt);
   return {
     sessionId,
     ...titleInfo(row, indexMap.get(sessionId)),
-    userMessages,
+    internal: internalThread(row, rolloutPath),
+    userMessages: meaningfulMessages(userMessages),
     assistantMessage: lastAssistant,
     cwd: row?.cwd || hint.cwd || '',
     transcriptPath: rolloutPath,
@@ -253,7 +206,7 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
   try {
     db = openDb(false, hint.immediate ? 120 : 5000);
     if (db) db.exec('BEGIN IMMEDIATE');
-    const row = db?.prepare('SELECT name,title,first_user_message FROM threads WHERE id = ?').get(sessionId);
+    const row = db?.prepare('SELECT * FROM threads WHERE id = ?').get(sessionId);
     const indexedName = readIndexMap().get(sessionId);
     const { rawTitle } = titleInfo(row, indexedName);
     const conflict = row?.name && indexedName && row.name !== indexedName &&
@@ -261,8 +214,8 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
     if (hint.expectedTitle !== undefined && (rawTitle !== hint.expectedTitle || conflict)) {
       return { ok: false, titleChanged: true, error: 'Title changed before write' };
     }
-    if (row) {
-      if (hint.lifecycle && row.name !== newTitle && db.prepare('PRAGMA table_info(threads)').all().some(column => column.name === 'updated_at_ms')) {
+    if (row && Object.hasOwn(row, 'name')) {
+      if (hint.lifecycle && row.name !== newTitle && Object.hasOwn(row, 'updated_at_ms') && Object.hasOwn(row, 'updated_at')) {
         const now = Date.now();
         db.prepare(`UPDATE threads SET name = ?, updated_at = MAX(updated_at, ?),
           updated_at_ms = MAX(COALESCE(updated_at_ms, 0), ?) WHERE id = ?`)

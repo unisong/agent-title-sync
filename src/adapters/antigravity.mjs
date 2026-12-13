@@ -308,11 +308,11 @@ export async function readTitle(sessionId) {
   const { result } = await callConversationService('GetConversation', { conversationId: sessionId });
   const conversation = result?.conversation || result;
   if (conversation?.id !== sessionId) throw new Error('Conversation ID mismatch');
-  return { ...conversationTitle(conversation), summary: conversation.state?.summary || '' };
+  return { ...conversationTitle(conversation), summary: conversation.state?.summary || '', runState: conversation.state?.runState };
 }
 
 export async function readContext(sessionId, hint = {}) {
-  const { rawTitle, titleSource, summary, offline } = await readTitle(sessionId).catch(() => ({
+  const { rawTitle, titleSource, summary, offline, runState } = await readTitle(sessionId).catch(() => ({
     rawTitle: '', titleSource: 'unknown', offline: true,
   }));
 
@@ -329,6 +329,7 @@ export async function readContext(sessionId, hint = {}) {
     rawTitle,
     titleSource,
     offline,
+    runState,
     userMessages,
     assistantMessage: lastAssistant,
     cwd: hint.cwd || '',

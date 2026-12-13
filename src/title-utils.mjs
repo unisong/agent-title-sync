@@ -1,4 +1,4 @@
-import { PREFIX_PRESETS } from './config.mjs';
+import { DEFAULT_TITLE_CHARS, DSH_TITLE_BYTES, MAX_TITLE_CHARS, PREFIX_PRESETS } from './config.mjs';
 
 const ALL_PREFIX_PATTERNS = [
   { status: 'running', rx: /^(?:⏳|🔄|▶️|\[进行中\]|\[执行中\])\s*/u },
@@ -7,42 +7,52 @@ const ALL_PREFIX_PATTERNS = [
   { status: 'error', rx: /^(?:❌|🛑|⛔|❗|\[异常\]|\[失败\]|\[中断\])\s*/u },
 ];
 
-export function parseTitlePrefix(rawTitle) {
+const BASE_STATUS = { permission: 'waiting', review: 'waiting', interrupted: 'error' };
+const DEFAULT_MARKERS = Object.values(PREFIX_PRESETS).flatMap(preset => Object.entries(preset)).filter(([, marker]) => marker);
+
+export function parseTitlePrefix(rawTitle, config) {
   let title = String(rawTitle || '').trim();
   let detectedStatus = '';
-  // Strip repeated prefixes if any
-  for (let i = 0; i < 3; i++) {
-    let matched = false;
-    for (const p of ALL_PREFIX_PATTERNS) {
-      if (p.rx.test(title)) {
-        if (!detectedStatus) detectedStatus = p.status;
-        title = title.replace(p.rx, '').trim();
-        matched = true;
-        break;
-      }
+  const entries = config?.prefixes || PREFIX_PRESETS[config?.prefixStyle];
+  const markers = entries ? Object.entries(entries).filter(([, marker]) => marker).sort((left, right) => right[1].length - left[1].length) : DEFAULT_MARKERS;
+  for (let pass = 0; pass < 3; pass++) {
+    const suffix = config?.prefixPosition === 'suffix';
+    const match = markers.find(([, marker]) => suffix ? title.endsWith(` ${marker}`) : title.startsWith(`${marker} `));
+    if (match) {
+      const [status, marker] = match;
+      detectedStatus ||= BASE_STATUS[status] || status;
+      title = (suffix ? title.slice(0, -marker.length) : title.slice(marker.length)).trim();
+      if (config?.prefixStyle === 'custom' || suffix) break;
+      continue;
     }
-    if (!matched) break;
+    const legacy = ALL_PREFIX_PATTERNS.find(entry => entry.rx.test(title));
+    if (!legacy) break;
+    detectedStatus ||= legacy.status;
+    title = title.replace(legacy.rx, '').trim();
   }
   return { status: detectedStatus, coreTitle: title };
 }
 
 export function getPrefixForStatus(status, config) {
-  if (!status || status === 'none') return '';
+  if (!status || status === 'none' || config?.prefixStyle === 'off') return '';
   const presets = PREFIX_PRESETS[config?.prefixStyle] || PREFIX_PRESETS.emoji;
   const map = config?.prefixes || presets;
-  return map[status] || presets[status] || '';
+  const base = BASE_STATUS[status] || status;
+  return map[status] ?? map[base] ?? presets[status] ?? presets[base] ?? '';
 }
 
 export function resolveTitleProtection(record, { rawTitle, titleSource } = {}, { fresh = false } = {}) {
   const live = String(rawTitle ?? '');
   const previous = record?.lastWrittenCore || '';
-  const ownTitle = live && live === record?.lastWrittenTitle;
-  const previousPrefix = previous && record?.lastWrittenTitle?.endsWith(previous)
-    ? record.lastWrittenTitle.slice(0, -previous.length) : '';
+  const written = record?.lastWrittenTitle || '';
+  const ownTitle = live === written || Object.values(record?.desktopTitles || {}).includes(live);
   let core = live;
   if (previous && (ownTitle || record?.desktopPrefixes?.some(prefix => live === `${prefix} ${previous}`))) core = previous;
-  else if (previousPrefix && live.startsWith(previousPrefix)) core = live.slice(previousPrefix.length) || live;
-  else if (titleSource === 'automatic') core = parseTitlePrefix(live).coreTitle || live;
+  else if (previous && written !== previous && written.endsWith(previous) && live.startsWith(written.slice(0, -previous.length))) {
+    core = live.slice(written.length - previous.length) || live;
+  } else if (previous && written !== previous && written.startsWith(previous) && live.endsWith(written.slice(previous.length))) {
+    core = live.slice(0, previous.length - written.length) || live;
+  } else if (titleSource === 'automatic') core = parseTitlePrefix(live).coreTitle || live;
   const automatic = titleSource === 'automatic' || (fresh && titleSource === 'prompt');
   const changed = core && core !== (record?.unlockedCore ?? previous);
   const locked = Boolean(record?.locked || (changed && !automatic));
@@ -54,14 +64,110 @@ export function resolveTitleProtection(record, { rawTitle, titleSource } = {}, {
 }
 
 export function composeTitle(status, coreTitle, config, usePrefix = true, preserve = false) {
-  const cleanedCore = preserve ? String(coreTitle || '') : sanitizeCoreTitle(coreTitle, config?.llm?.maxTitleChars || 22);
+  const cleanedCore = preserve ? String(coreTitle || '') : parseTitlePrefix(coreTitle, config).coreTitle;
   if (!cleanedCore) return '';
   if (!usePrefix || !status || status === 'none') return cleanedCore;
   const prefix = getPrefixForStatus(status, config);
-  return prefix ? `${prefix} ${cleanedCore}` : cleanedCore;
+  if (!prefix) return cleanedCore;
+  return config?.prefixPosition === 'suffix' ? `${cleanedCore} ${prefix}` : `${prefix} ${cleanedCore}`;
 }
 
-export function sanitizeCoreTitle(text, maxChars = 22) {
+export function titleWidths(config) {
+  const maximum = Math.max(1, Math.min(MAX_TITLE_CHARS, Number(config?.llm?.maxTitleChars) || DEFAULT_TITLE_CHARS));
+  return { short: maximum, standard: maximum, detailed: maximum };
+}
+
+export function isKeywordTitle(title) {
+  if (typeof title !== 'string' || /[•|｜、\r\n]/u.test(title)) return false;
+  const parts = title.split(' · ');
+  return parts.length === 2 && !/[,，;；]/u.test(parts[0]) && parts[0].toLowerCase() !== parts[1].toLowerCase() &&
+    parts.every(part => !part.includes('·') && part.trim() === part && /[\p{L}\p{N}]/u.test(part));
+}
+
+function keywordSummary(label, text) {
+  let summary = text.trim().replace(/[。！？!?;；,，、:：]+$/u, '').replace(/\s+/g, ' ');
+  if (summary.startsWith(label + ' ')) summary = summary.slice(label.length + 1);
+  summary = summary.replace(/(\p{Script=Han})([A-Za-z])/gu, '$1 $2').replace(/([A-Za-z0-9])(\p{Script=Han})/gu, '$1 $2');
+  const [verb, subject, ...rest] = summary.split(' ');
+  if (/^(明确|确认|澄清|排查|修复|配置|调整|优化|更新|检查)$/u.test(verb) && subject?.toLowerCase() === label.toLowerCase() && rest.length) {
+    summary = `${verb} ${rest.join(' ').replace(/^的/u, '')}`;
+  }
+  return summary.replace(/(\p{Script=Han}) +(?=\p{Script=Han})/gu, '$1').trim();
+}
+
+export function formatKeywordTitles(keyword, summaries, widths) {
+  if ((keyword != null && typeof keyword !== 'string') || !summaries) return null;
+  const candidates = {};
+  const labels = new Set();
+  for (const length of Object.keys(widths)) {
+    const raw = summaries[length];
+    if (typeof raw !== 'string' || /[\r\n]/.test(raw)) continue;
+    const parts = raw.split('·').map(part => part.trim());
+    const text = parts.pop();
+    const label = keyword?.trim() || parts[0];
+    if (!label || parts.some(part => part.toLowerCase() !== label.toLowerCase())) continue;
+    const summary = keywordSummary(label, text);
+    if (!isKeywordTitle(`${label} · ${summary}`)) continue;
+    if ([label, summary].some(part => parseTitlePrefix(part).status || /(?:…|\.{3}|[-:：])$/u.test(part))) continue;
+    if (/^["'“”‘’`#*>-]/u.test(label) || /["'“”‘’`]$/u.test(summary)) continue;
+    labels.add(label.toLowerCase());
+    const compact = summary.replace(/([A-Za-z][\w.-]*[\d.-][\w.-]*) (?:模型|版本|软件|工具)$/u, '$1');
+    candidates[length] = [`${label} · ${summary}`];
+    if (compact !== summary && isKeywordTitle(`${label} · ${compact}`)) candidates[length].push(`${label} · ${compact}`);
+  }
+  if (labels.size !== 1) return null;
+  const titles = {};
+  const order = Object.keys(widths);
+  for (const [index, length] of order.entries()) {
+    const priority = [...order.slice(0, index + 1).reverse(), ...order.slice(index + 1)];
+    titles[length] = priority.flatMap(key => candidates[key] || [])
+      .find(candidate => sanitizeCoreTitle(candidate, widths[length]) === candidate) || '';
+  }
+  return titles;
+}
+
+const graphemes = new Intl.Segmenter('en', { granularity: 'grapheme' });
+
+export function countGraphemes(text) {
+  let count = 0;
+  for (const segment of graphemes.segment(String(text ?? ''))) count++;
+  return count;
+}
+
+export function titleBudget(config, agent, status, byteLimit = agent === 'dsh' ? DSH_TITLE_BYTES : Infinity) {
+  const marker = config?.agents?.[agent]?.statusPrefix === false ? '' : getPrefixForStatus(status, config);
+  const reserved = marker ? `${marker} ` : '';
+  return {
+    chars: Math.max(0, titleWidths(config).standard - countGraphemes(reserved)),
+    bytes: Math.max(0, byteLimit - Buffer.byteLength(reserved)),
+  };
+}
+
+const titlePreference = {
+  short: ['short', 'standard', 'detailed'],
+  standard: ['standard', 'short', 'detailed'],
+  detailed: ['detailed', 'standard', 'short'],
+};
+
+export function selectDisplayTitle(titles, config, status, usePrefix = true, byteLimit = Infinity) {
+  const order = titlePreference[config?.titleLength] || titlePreference.standard;
+  const limit = titleWidths(config).standard;
+  for (const key of order) {
+    const value = titles?.[key];
+    if (typeof value !== 'string' || !value.trim() || /[\r\n]/u.test(value)) continue;
+    if (config?.titleStyle === 'keywords' && !isKeywordTitle(value)) continue;
+    const displayed = composeTitle(status, value, config, usePrefix, true);
+    if (countGraphemes(displayed) <= limit && Buffer.byteLength(displayed) <= byteLimit) return value;
+  }
+  return '';
+}
+
+export function selectTitle(titles, config, fallback = '') {
+  return selectDisplayTitle(titles, config, '', false) || sanitizeCoreTitle(fallback, titleWidths(config).standard);
+}
+
+export function sanitizeCoreTitle(text, maxChars = DEFAULT_TITLE_CHARS, maxBytes = Infinity) {
+  if (maxChars <= 0 || maxBytes <= 0) return '';
   let s = String(text || '');
   // Remove control chars, ANSI escape sequences, quotes, markdown
   s = s
@@ -81,34 +187,30 @@ export function sanitizeCoreTitle(text, maxChars = 22) {
   if (s.startsWith('》')) s = s.slice(1).trim();
   if (s.startsWith('】')) s = s.slice(1).trim();
   s = parseTitlePrefix(s).coreTitle;
-  const limit = Math.max(10, Math.min(40, Number(maxChars) || 22));
-  // Weight ASCII chars at 0.55 so mixed CJK + tech terms (Next.js/NVMe/DiskGenius) aren't chopped mid-word
-  let acc = 0;
-  const chars = Array.from(s);
+  const limit = Math.max(1, Math.floor(Number(maxChars) || DEFAULT_TITLE_CHARS));
   const kept = [];
+  let bytes = 0;
   let truncated = false;
   let nextDroppedChar = '';
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i];
-    const w = ch.charCodeAt(0) <= 0x7f ? 0.55 : 1;
-    if (acc + w > limit) {
+  for (const { segment } of graphemes.segment(s)) {
+    if (Number.isFinite(maxBytes)) bytes += Buffer.byteLength(segment);
+    if (kept.length >= limit || bytes > maxBytes) {
       truncated = true;
-      nextDroppedChar = ch;
+      nextDroppedChar = segment;
       break;
     }
-    acc += w;
-    kept.push(ch);
+    kept.push(segment);
   }
   s = kept.join('');
   // Avoid leaving an unclosed 《 or a genuinely split mid-word ASCII fragment after truncation
   if (truncated) {
     if (/[A-Za-z0-9._-]/.test(nextDroppedChar)) {
-      s = s.replace(/[A-Za-z0-9._-]+$/, (m) => (m.length <= 3 ? '' : m));
+      s = s.replace(/[A-Za-z0-9._-]+$/, '').trim() || s;
     }
     const openBook = s.lastIndexOf('《');
     const closeBook = s.lastIndexOf('》');
     if (openBook > closeBook) {
-      s = s.slice(0, openBook);
+      s = openBook ? s.slice(0, openBook) : s.slice(1);
     }
   }
   s = s.replace(/[\s,，、\-:：]+$/, '');
@@ -126,20 +228,30 @@ export function countAsciiWords(text) {
 }
 
 export function needsChineseRetitle(rawTitle) {
+  return needsRetitle(rawTitle, 'zh-CN');
+}
+
+export function isGreeting(text) {
+  const phrase = String(text || '').trim().replace(/[\s\p{P}\p{S}\uFE0F]/gu, '');
+  return /^(?:(?:你们?|您|大家)好(?:啊|呀|哦|噢|哇|吗)?|早上好|下午好|晚上好|嗨|哈[喽啰囉]|在吗|测试(?:一下|下|消息|123)?|hello(?:there|world)?|hi|hey|test(?:ing|123)?|ping|こんにちは|こんばんは|안녕(?:하세요)?)$/iu.test(phrase);
+}
+
+export function needsRetitle(rawTitle, language = 'zh-CN', maxChars = DEFAULT_TITLE_CHARS) {
   const { coreTitle } = parseTitlePrefix(rawTitle);
-  if (!coreTitle) return true;
-  if (coreTitle.length <= 2) return true;
+  if (!coreTitle || isGreeting(coreTitle) || countGraphemes(rawTitle) > maxChars) return true;
   // Detect generic / system / raw path / raw prompt titles
   if (/^(new chat|untitled|session-|# files mentioned|\[orca:|https?:\/\/|[a-z]:\\|\/)/i.test(coreTitle)) {
     return true;
   }
+  if (language === 'en') return !/[a-z]{2}/i.test(coreTitle) || /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(coreTitle);
+  if (language === 'ko') return !/\p{Script=Hangul}/u.test(coreTitle);
+  if (language === 'ja') return !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(coreTitle);
+  if (coreTitle.length <= 2 || /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(coreTitle)) return true;
   const cjk = countCjk(coreTitle);
   const enWords = countAsciiWords(coreTitle);
   // Pure English or mostly English multi-word title (e.g. "Optimizing AI Agent Conversation Titles")
-  if (cjk === 0 && enWords >= 1) return true;
-  if (enWords >= 3 && cjk < 4) return true;
-  // Very long raw user prompt pasted as title
-  if (Array.from(coreTitle).length > 26) return true;
+  if (cjk === 0) return true;
+  if (enWords >= 3 && cjk < 4 && !isKeywordTitle(coreTitle)) return true;
   return false;
 }
 
@@ -147,57 +259,63 @@ export function needsChineseRetitle(rawTitle) {
  * Deterministic zero-latency fallback title extracted from user prompt text
  * when no Chinese title exists yet (before async LLM finishes).
  */
-export function extractFallbackCoreTitle(userText, maxChars = 16) {
+export function extractFallbackCoreTitle(userText, maxChars = DEFAULT_TITLE_CHARS, maxBytes = Infinity) {
   let s = String(userText || '').trim();
-  if (!s) return '新对话任务';
+  const generic = () => sanitizeCoreTitle('新对话任务', maxChars, maxBytes);
+  if (!s) return generic();
   // Strip XML/system wrappers & markdown blocks
   s = s
     .replace(/<system[-_]?(?:reminder|instruction|message)[^>]*>[\s\S]*?<\/system[-_]?(?:reminder|instruction|message)>/gi, ' ')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/https?:\/\/\S+/g, ' ')
     .replace(/[A-Za-z]:\\[^\s"'<>]+/g, ' ')
+    .replace(/^(?:\/[^\s/]+){2,}\s*/gm, '')
     .replace(/^#+\s*Files mentioned by the user:[\s\S]*?(?:\n\n|$)/i, ' ')
+    .replace(/^#+\s*My request:\s*/gim, '')
     .replace(/^\[Orca:[^\]]+\]\s*/i, ' ')
     .replace(/[\r\n]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
   // Strip polite openings
-  const request = s.replace(/^(你好|您好|请问|麻烦|帮我|帮忙|请你|请帮我|我想|我要|能不能|可以帮我|看一下|看看|试一下)[，,、\s]*/u, '');
-  if (request.length > 1) s = request;
+  if (!isGreeting(s)) {
+    const request = s.replace(/^(?:(?:你好[呀哦啊]?|您好|请问|麻烦|帮我|帮忙|请你|请帮我|我想|我要|能不能|可以帮我|看一下|看看|试一下|hello\b|hi\b)[，,、。！!?？：:\s]*)+/iu, '');
+    if (request) s = request;
+  }
   // Take first clause if long
   const firstClause = s.split(/[。！？!?\n]/)[0] || s;
-  const cleaned = sanitizeCoreTitle(firstClause, maxChars);
-  return cleaned || '新对话任务';
+  const cleaned = sanitizeCoreTitle(firstClause, maxChars, maxBytes);
+  return cleaned || generic();
 }
 
-/**
- * Fast heuristic to determine whether the assistant's latest reply is waiting
- * for user decision/input vs completed. Used as fallback when LLM is disabled/offline.
- */
-export function heuristicInferFinalState(assistantText, eventName = 'stop') {
-  if (eventName === 'error' || eventName === 'cancel' || eventName === 'interrupt') {
-    return 'error';
+const INTERRUPTION = /interrupted by user|request cancel(?:l)?ed|user cancel(?:l)?ed|aborted by user|用户(?:已|主动)?(?:中断|取消|终止)|已被用户中断/i;
+const APPROVAL = /(?:请|需要|等待|待)(?:你|用户)?(?:先)?(?:批准|授权|审批)|permission required|awaiting approval|please (?:approve|authorize)/i;
+const REVIEW = /(?:请|需要|等待|待)(?:你|用户)?(?:先)?(?:验收|审阅|复核)|ready for review|please review/i;
+
+export function statusDetail(status, text = '') {
+  if (status === 'error' && INTERRUPTION.test(text)) return 'interrupted';
+  if (status === 'waiting' && APPROVAL.test(text)) return 'permission';
+  if (status === 'waiting' && REVIEW.test(text)) return 'review';
+  return status;
+}
+
+export function heuristicInferFinalState(assistantText, eventName = 'stop', defaultState = 'done') {
+  if (['error', 'cancel', 'interrupt', 'interrupted', 'stopfailure'].includes(eventName)) return 'error';
+  if (['wait', 'permission', 'review'].includes(eventName)) return 'waiting';
+  const tail = String(assistantText || '').trim().slice(-520);
+  if (!tail) return 'done';
+  const clauses = tail.split(/[。！!；;\n，,]+/u).reverse();
+  let polite = false;
+  for (const clause of clauses) {
+    if (/(?:还需要|还要我|是否需要我|有需要|如有需要|如果你愿意|如需|anything else|let me know if)/i.test(clause)) {
+      polite = true;
+      continue;
+    }
+    if (APPROVAL.test(clause) || REVIEW.test(clause) || /(?:请|需要|等待)(?:你|用户)?(?:先|手动)?(?:选择|确认|提供|告诉我|补充|回复|决定|测试)|(?:确认|选择)后(?:我)?才能|please (?:choose|confirm|provide|select)|which (?:one|option)/i.test(clause)) return 'waiting';
+    if (/(?:未能|无法)(?:执行|连接|部署|完成|通过|恢复)|(?:依然|依旧|仍然?|最终)(?:失败|报错)|still failing|failed with exit code/i.test(clause)) return 'error';
+    if (/(?:已(?:经)?(?:完成|修复|解决|通过|部署|恢复|更新|创建)|全部通过|测试通过|不再(?:报错|出现|复现)|\b(?:fixed|resolved|passed|succeeded|completed)\b)/i.test(clause)) return 'done';
+    if (INTERRUPTION.test(clause) || /失败|报错阻塞|连接被中断|请求超时|HTTP\s*[45]\d\d|socket hang up|\b(?:failed|timed out|fatal error)\b/i.test(clause)) return 'error';
+    if (/[？?]\s*$|你希望|你想|要不要|是否需要|可以吗|先确认|需要我.*吗/.test(clause)) return 'waiting';
   }
-  if (eventName === 'wait' || eventName === 'permission') {
-    return 'waiting';
-  }
-  const text = String(assistantText || '').trim();
-  if (!text) return 'done';
-  if (/^(?:interrupted by user|request cancelled|user canceled|aborted by user)/i.test(text) || /502\s*网络连接被中断|socket hang up/i.test(text)) {
-    return 'error';
-  }
-  const tail = text.slice(-260);
-  // Check if clearly asking the user to decide/confirm/provide info
-  const waitingHints = [
-    /[？?]\s*$/,
-    /(你希望|你想|请确认|请告诉我|请选择|要不要|是否需要|可以吗|需要我.*吗|先确认|下一步.*吗)/,
-  ];
-  const doneHints = [
-    /(已完成|已经完成|全部完成|已修复|已更新|已部署|已创建|已验证通过|已经搞定|已解决|总结如下)/,
-  ];
-  const looksWaiting = waitingHints.some((rx) => rx.test(tail));
-  const looksDone = doneHints.some((rx) => rx.test(tail));
-  if (looksWaiting && !looksDone) return 'waiting';
-  return 'done';
+  return polite ? 'done' : defaultState;
 }

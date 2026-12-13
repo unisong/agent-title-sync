@@ -1,0 +1,267 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { defaultConfig, forAgent } from '../src/config.mjs';
+import { summarizeTitleAndState, testLlmConnection } from '../src/llm.mjs';
+import {
+  composeTitle, extractFallbackCoreTitle, heuristicInferFinalState, isGreeting, needsRetitle,
+  countGraphemes, parseTitlePrefix, resolveTitleProtection, sanitizeCoreTitle, selectDisplayTitle, selectTitle, statusDetail, titleBudget,
+} from '../src/title-utils.mjs';
+
+const titles = { short: '连接池排查', standard: '排查数据库连接池超时', detailed: '修复数据库连接池超时并优化自动重连策略' };
+const keywordReply = {
+  keyword: '数据库', keepTitle: false, state: 'done',
+  summaries: { short: '查超时', standard: '修复连接池超时', detailed: '排查连接池超时并优化断线重连' },
+};
+const keywordTitles = { short: '数据库 · 查超时', standard: '数据库 · 修复连接池超时', detailed: '数据库 · 排查连接池超时并优化断线重连' };
+const conversation = { userMessages: ['排查数据库连接池超时'], assistantMessage: '已完成。', eventHint: 'stop' };
+const gateway = { enabled: true, baseUrl: 'https://mock.invalid', model: 'mock' };
+const completion = result => Response.json({ choices: [{ message: { content: JSON.stringify(result) } }] });
+
+test('one model call produces three selectable titles and uses the configured writing style', async context => {
+  const calls = [];
+  context.mock.method(globalThis, 'fetch', async (url, request) => {
+    calls.push(JSON.parse(request.body).messages[0].content);
+    return completion(calls.at(-1).includes('"summaries"') ? keywordReply : { titles, state: 'done', keepTitle: false });
+  });
+  const styles = ['topic', 'action', 'question', 'result', 'natural', 'keywords', 'project'];
+  for (const titleStyle of styles) {
+    const config = { llm: gateway, titleLength: 'short', titleStyle };
+    const result = await summarizeTitleAndState(conversation, config);
+    const candidates = titleStyle === 'keywords' ? keywordTitles : titles;
+    assert.equal(result.title, candidates.short);
+    assert.deepEqual(result.titles, candidates);
+    for (const [titleLength, expected] of Object.entries(candidates)) {
+      assert.equal(selectTitle(result.titles, { ...config, titleLength }), expected);
+    }
+  }
+  assert.equal(calls.length, styles.length);
+  assert.equal(new Set(calls).size, styles.length);
+});
+
+test('keywords keep the full product name and select another whole summary only when the global limit is exceeded', async context => {
+  const summaries = { ...keywordReply.summaries, standard: '修复 PostgreSQL-Cluster 超时' };
+  context.mock.method(globalThis, 'fetch', async () => completion({ ...keywordReply, summaries, keepTitle: true }));
+  const result = await summarizeTitleAndState({ ...conversation, currentTitle: titles.standard }, { llm: gateway, titleStyle: 'keywords' });
+  assert.equal(result.keepTitle, false);
+  assert.equal(result.title, '数据库 · 修复 PostgreSQL-Cluster 超时');
+  const limited = { llm: { ...gateway, maxTitleChars: 22 }, titleStyle: 'keywords' };
+  assert.equal(selectTitle(result.titles, limited), keywordTitles.short);
+  assert.equal((await summarizeTitleAndState(conversation, limited)).title, keywordTitles.short);
+});
+
+test('even concise keywords keep long project names when they fit the global limit', async context => {
+  const reply = { ...keywordReply, keyword: 'Antigravity',
+    summaries: { short: '查故障', standard: '修复标题同步', detailed: '修复中断后的标题同步' } };
+  context.mock.method(globalThis, 'fetch', async () => completion(reply));
+  const config = { llm: gateway, titleStyle: 'keywords', titleLength: 'standard' };
+  const result = await summarizeTitleAndState(conversation, config);
+  assert.equal(result.title, 'Antigravity · 修复标题同步');
+  assert.equal(selectTitle(result.titles, { ...config, titleLength: 'short' }, '当前标题'), 'Antigravity · 查故障');
+  assert.equal((await summarizeTitleAndState(conversation, { ...config, titleLength: 'short' })).schemaOk, true);
+  reply.keyword = 'PostgreSQL-Cluster';
+  assert.equal((await summarizeTitleAndState(conversation, config)).title, 'PostgreSQL-Cluster · 修复标题同步');
+});
+
+test('a bare project name does not turn incidental assistant observations into a task', async context => {
+  const reply = { ...keywordReply, keyword: 'lab',
+    summaries: { short: '查目录', standard: '确认空目录任务目标', detailed: '检查项目目录结构' } };
+  context.mock.method(globalThis, 'fetch', async () => completion(reply));
+  const config = { llm: gateway, titleStyle: 'keywords' };
+  const input = { userMessages: ['lab'], assistantMessage: '当前目录是空的。' };
+  assert.equal((await summarizeTitleAndState(input, config)).title, 'lab · 明确需求');
+  input.userMessages.push('请确认空目录任务目标');
+  assert.equal((await summarizeTitleAndState(input, config)).title, 'lab · 确认空目录任务目标');
+});
+
+test('keywords reuse whole candidates independently of the supplied length and ignore broken siblings', async context => {
+  const replies = [
+    { ...keywordReply, summaries: { short: '数据库', standard: '修复连接池超时', detailed: null } },
+    { ...keywordReply, summaries: { short: '修复连接池超时', standard: '连接池 · 超时' } },
+    { ...keywordReply, summaries: { detailed: '数据库·数据库 · 修复连接池超时。' } },
+    { keepTitle: false, state: 'done', titles: { standard: '数据库 ·修复连接池超时' } },
+    { keepTitle: false, state: 'done', title: '数据库· 修复连接池超时' },
+  ];
+  context.mock.method(globalThis, 'fetch', async () => completion(replies.shift()));
+  while (replies.length) {
+    const result = await summarizeTitleAndState(conversation, { llm: gateway, titleStyle: 'keywords' });
+    assert.equal(result.title, keywordTitles.standard);
+    assert.equal(result.titles.short, keywordTitles.standard);
+    assert.equal(result.titles.detailed, keywordTitles.standard);
+  }
+});
+
+test('keywords reject plain, repeated, ambiguous and multipart candidates without inventing a replacement', async context => {
+  const replies = [
+    { titles, keepTitle: false, state: 'done' },
+    { ...keywordReply, summaries: { short: '数据库' } },
+    { ...keywordReply, summaries: { standard: '连接池 · 超时' } },
+    { ...keywordReply, summaries: { standard: '数据库 · 连接池 · 超时' } },
+    { keepTitle: false, state: 'done', titles: { short: '数据库·查超时', standard: '缓存·查延迟' } },
+    { ...keywordReply, keyword: 'PostgreSQL-Cluster-13.15'.repeat(3) },
+  ];
+  context.mock.method(globalThis, 'fetch', async () => completion(replies.shift()));
+  while (replies.length) {
+    const result = await summarizeTitleAndState({ ...conversation, currentTitle: titles.standard }, { llm: gateway, titleStyle: 'keywords' });
+    assert.equal(result.source, 'fallback-invalid');
+    assert.equal(result.schemaOk, false);
+    assert.equal(result.title, '');
+  }
+});
+
+test('keyword diagnostics distinguish truncation, malformed JSON, missing fields, formatting and total length', async context => {
+  const cases = [
+    [Response.json({ choices: [{ finish_reason: 'length', message: { content: '{' } }] }), /截断/],
+    [Response.json({ choices: [{ message: { content: '{' } }] }), /JSON/],
+    [completion({ ...keywordReply, keepTitle: null }), /keepTitle/],
+    [completion({ ...keywordReply, state: 'unknown' }), /状态/],
+    [completion({ ...keywordReply, summaries: {} }), /summaries/],
+    [completion({ ...keywordReply, keyword: undefined }), /keyword/],
+    [completion({ ...keywordReply, summaries: { short: '数据库 · 连接池 · 重连' } }), /格式/],
+    [completion({ ...keywordReply, summaries: { short: '修复连接…' } }), /格式/],
+    [completion({ ...keywordReply, summaries: { standard: '⏳ 修复连接池' } }), /格式/],
+    [completion({ ...keywordReply, summaries: { short: '配置 PostgreSQL-Cluster-12.34'.repeat(3) } }), /长度上限 60/],
+  ];
+  let response;
+  context.mock.method(globalThis, 'fetch', async () => response);
+  for (const [sample, reason] of cases) {
+    response = sample;
+    const result = await summarizeTitleAndState(conversation, { llm: gateway, titleStyle: 'keywords' });
+    assert.equal(result.source, 'fallback-invalid');
+    assert.match(result.error, reason);
+    assert.equal(result.title, '');
+  }
+});
+
+test('diagnostics distinguish HTTP errors, invalid schema, side topics and legacy responses', async context => {
+  const legacy = { title: titles.standard, keepTitle: false, state: 'done' };
+  const responses = [
+    new Response('', { status: 503 }), completion('not-json'), completion({ ...legacy, keepTitle: 'false' }),
+    completion({ ...legacy, titles: { short: '排查' } }), completion({ ...legacy, state: 'unknown' }),
+    completion({ ...legacy, title: '评估 Node 升级' }), completion({ ...legacy, keepTitle: true, title: '评估 Node 升级' }), completion(legacy),
+  ];
+  context.mock.method(globalThis, 'fetch', async () => responses.shift());
+  const check = () => testLlmConnection({ llm: gateway });
+  assert.equal((await check()).transportOk, false);
+  for (let index = 0; index < 4; index++) {
+    const result = await check();
+    assert.deepEqual([result.transportOk, result.schemaOk, result.ok], [true, false, false]);
+  }
+  const drift = await check();
+  assert.deepEqual([drift.schemaOk, drift.topicOk, drift.ok], [true, false, false]);
+  assert.equal((await check()).topicOk, false);
+  const valid = await check();
+  assert.equal(valid.ok, true);
+  assert.equal(valid.sampleTitle, titles.standard);
+});
+
+test('all three preferences use a single visible character limit and never split a generated candidate', () => {
+  const long = '中'.repeat(58);
+  for (const titleLength of ['short', 'standard', 'detailed']) {
+    const config = { ...defaultConfig(), titleLength };
+    const candidates = { [titleLength]: long };
+    assert.equal(selectTitle(candidates, config), long);
+    assert.equal(selectDisplayTitle(candidates, config, 'waiting'), long);
+    assert.equal(selectDisplayTitle({ [titleLength]: long + '文' }, config, 'waiting'), '');
+    assert.equal(selectDisplayTitle({ [titleLength]: long + '文' }, config, 'waiting', false), long + '文');
+    assert.equal(selectTitle(candidates, { ...config, llm: { maxTitleChars: 22 } }), '');
+  }
+  assert.equal(needsRetitle(long), false);
+  assert.equal(countGraphemes('⏸️ 👩‍💻e\u0301'), 4);
+  assert.equal(composeTitle('done', long, defaultConfig()), `✅ ${long}`);
+  assert.equal(sanitizeCoreTitle('检查 Kubernetes 兼容性', 6), '检查');
+  assert.equal(sanitizeCoreTitle('检查👩‍💻开发环境', 3), '检查👩‍💻');
+});
+
+test('progress reserves character and byte budgets and a fallback never cuts a DSH title', () => {
+  const config = defaultConfig();
+  const budget = titleBudget(config, 'dsh', 'waiting');
+  assert.deepEqual(budget, { chars: 58, bytes: 73 });
+  const candidates = { standard: '中'.repeat(25), short: '中'.repeat(24) };
+  assert.equal(selectDisplayTitle(candidates, config, 'waiting', true, 80), candidates.short);
+  assert.equal(selectDisplayTitle(candidates, config, 'waiting', false, 80), candidates.standard);
+  assert.equal(extractFallbackCoreTitle(candidates.standard, budget.chars, budget.bytes), candidates.short);
+});
+
+test('forced history previews reuse one complete candidate from compatible model reply forms', async context => {
+  const title = keywordTitles.standard;
+  const json = JSON.stringify({ keyword: '数据库', summaries: { standard: '修复连接池超时' } });
+  const replies = [
+    { parsed: { title } }, { content: '```json\n' + json + '\n```' },
+    { content: [{ type: 'text', text: json }] }, { content: title },
+  ];
+  const config = { llm: gateway, titleStyle: 'keywords' };
+  context.mock.method(globalThis, 'fetch', async (url, request) => {
+    const prompt = JSON.parse(request.body).messages[1].content;
+    assert.match(prompt, /58 个可见字符/);
+    assert.match(prompt, /73 字节/);
+    return Response.json({ choices: [{ message: replies.shift() }] });
+  });
+  for (let index = 0; index < 4; index++) {
+    const result = await summarizeTitleAndState({ ...conversation, forceRetitle: true, titleBudget: { chars: 58, bytes: 73 } }, config);
+    assert.equal(result.title, title);
+    assert.equal(result.state, 'done');
+  }
+  assert.equal(globalThis.fetch.mock.callCount(), 4);
+});
+
+test('an impossible marker and keyword combination is reported before requesting any model output', async context => {
+  const mock = context.mock.method(globalThis, 'fetch', async () => completion(keywordReply));
+  const config = { ...defaultConfig(), titleStyle: 'keywords', llm: { ...gateway, maxTitleChars: 8 }, prefixStyle: 'bracket' };
+  const scoped = forAgent(config, 'codex');
+  const result = await summarizeTitleAndState({ ...conversation, forceRetitle: true, titleBudget: titleBudget(scoped, 'codex', 'done') }, scoped);
+  assert.equal(result.source, 'fallback-limit');
+  assert.match(result.error, /进度标记/);
+  assert.equal(mock.mock.callCount(), 0);
+});
+
+test('custom suffixes, silent and disabled states respect manual punctuation and desktop echoes', () => {
+  const config = defaultConfig();
+  const custom = { ...config, prefixPosition: 'suffix', prefixStyle: 'custom', prefixes: { waiting: '[?]', done: '', running: '...' } };
+  const manual = '⚠️ 项目  #2!';
+  const printed = composeTitle('waiting', manual, custom, true, true);
+  assert.equal(printed, `${manual} [?]`);
+  assert.equal(parseTitlePrefix(printed, custom).coreTitle, manual);
+  assert.equal(composeTitle('done', manual, custom, true, true), manual);
+  const record = { lastWrittenCore: manual, lastWrittenTitle: printed, desktopTitles: { running: `${manual} ...` } };
+  assert.deepEqual(resolveTitleProtection(record, { rawTitle: `${manual} ...` }), { locked: false, coreTitle: manual });
+  assert.deepEqual(resolveTitleProtection(record, { rawTitle: '⚠️ Atlas! [?]' }), { locked: true, coreTitle: '⚠️ Atlas!' });
+  for (const prefixStyle of ['focus', 'off']) {
+    const options = forAgent({ ...config, prefixStyle }, 'codex');
+    assert.equal(composeTitle('done', '部署', options), '部署');
+    assert.equal(composeTitle('running', '部署', options), prefixStyle === 'focus' ? '⏳ 部署' : '部署');
+  }
+});
+
+test('greetings, localized titles and the first real task survive offline fallback', async () => {
+  assert.equal(extractFallbackCoreTitle('你好哦！'), '你好哦');
+  assert.equal(extractFallbackCoreTitle('你好！请帮我排查磁盘告警'), '排查磁盘告警');
+  assert.ok(isGreeting('Hello! 👋'));
+  assert.ok(isGreeting('测试一下。'));
+  assert.ok(!isGreeting('测试部署方案'));
+  for (const [language, currentTitle] of [['ja', 'API のみなおし'], ['ko', 'API 연동 지연 문제'], ['en', 'Connection Pool Timeout']]) {
+    const result = await summarizeTitleAndState({ ...conversation, currentTitle }, { llm: { language, enabled: false } });
+    assert.equal(result.title, currentTitle);
+    assert.ok(result.keepTitle);
+  }
+  assert.ok(needsRetitle('会话工具部署', 'en'));
+  const result = await summarizeTitleAndState({ userMessages: ['你好哦！', '帮我排查磁盘告警'] }, { llm: { enabled: false } });
+  assert.equal(result.title, '排查磁盘告警');
+});
+
+test('current blockers outrank completed substeps, while historical errors and polite follow-ups do not block', () => {
+  for (const [text, status, detail = status] of [
+    ['部署失败，HTTP 502，重试三次仍失败。', 'error'],
+    ['已修复 socket hang up，回归测试全部通过。', 'done'],
+    ['已修复，socket hang up 已不再出现。', 'done'],
+    ['已完成预检，但部署失败。', 'error'],
+    ['已完成预检。请选择生产环境或测试环境，收到确认后我才能继续。', 'waiting'],
+    ['请提供部署所需的项目编号，缺少该信息无法继续。', 'waiting'],
+    ['完成啦，还需要调整吗？', 'done'],
+    ['已提交修复，请验收。', 'waiting', 'review'],
+    ['请授权后再继续。', 'waiting', 'permission'],
+    ['Interrupted by user', 'error', 'interrupted'],
+  ]) {
+    assert.equal(heuristicInferFinalState(text), status, text);
+    assert.equal(statusDetail(status, text), detail, text);
+  }
+});

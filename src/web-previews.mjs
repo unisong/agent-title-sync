@@ -1,0 +1,92 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { RUNTIME_DIR, atomicWriteJson, forAgent, loadConfig } from './config.mjs';
+import { generatedDisplay } from './engine.mjs';
+import { compatiblePreviewRule } from './llm.mjs';
+
+const file = path.join(RUNTIME_DIR, 'title-previews.json');
+const fields = ['agent', 'sessionId', 'variant', 'oldTitle', 'expectedTitle', 'eventId', 'status', 'statusDetail',
+  'titleRule', 'titleLimit', 'titleLanguage', 'titleStyle', 'titleSource', 'titles', 'coreTitle', 'newTitle', 'source', 'ok', 'skipped', 'error', 'lastError'];
+
+export function previewKey(item) {
+  return JSON.stringify([item.agent, item.sessionId, item.variant]);
+}
+
+export function savedCandidate(item) {
+  const saved = Object.fromEntries(fields.filter(field => item[field] !== undefined).map(field => [field, item[field]]));
+  return { ...saved, candidateId: randomUUID(), dryRun: true, outdatedOnly: true };
+}
+
+export function writable(item) {
+  return Boolean(item?.ok && !item.skipped && !item.pending && !item.stale && !item.applied && item.newTitle);
+}
+
+function readStore() {
+  if (!fs.existsSync(file)) return { version: 1, items: [], history: [] };
+  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (data?.version !== 1 || !Array.isArray(data.items) || !Array.isArray(data.history)) {
+    throw new Error('无法识别本地标题预览，已保留原文件');
+  }
+  return data;
+}
+
+function reconcileCandidate(row, entry, config) {
+  if (!entry) return { ...row, pending: true };
+  const scoped = forAgent(config, row.agent);
+  const { priorSuccess, ...latest } = entry;
+  const saved = priorSuccess && compatiblePreviewRule(priorSuccess, scoped)
+    ? { ...priorSuccess, candidateId: entry.candidateId } : latest;
+  const same = row.oldTitle === saved.oldTitle && row.eventId === saved.eventId && compatiblePreviewRule(saved, scoped);
+  if (!same) {
+    return { ...row, candidateId: saved.candidateId, newTitle: saved.newTitle, skipped: true, stale: true, error: '名称、状态或规则已变，需重新生成' };
+  }
+  const item = { ...saved, titleRule: row.titleRule, titleLimit: row.titleLimit, transcriptPath: row.transcriptPath };
+  if (!writable(saved)) return item;
+  const display = generatedDisplay(saved.titles, scoped, saved.agent, saved.statusDetail || saved.status);
+  if (display.error) return { ...item, ok: false, error: display.error };
+  return { ...item, ...display };
+}
+
+export function openTitlePreviews() {
+  const data = readStore();
+  const current = new Map(data.items.map(item => [previewKey(item), item]));
+  let dirty = false;
+  function flush() {
+    if (!dirty) return;
+    atomicWriteJson(file, { version: 1, items: [...current.values()], history: data.history });
+    dirty = false;
+  }
+  function view(rows, version = 'current') {
+    const archive = data.history.find(entry => entry.id === version);
+    if (version !== 'current' && !archive) throw new Error('找不到所选预览');
+    const lookup = archive ? new Map(archive.items.map(item => [previewKey(item), item])) : current;
+    const config = loadConfig();
+    const items = rows.map(row => reconcileCandidate(row, lookup.get(previewKey(row)), config));
+    return { items, version, history: data.history.map(({ id, label }) => ({ id, label })) };
+  }
+  function save(row, item) {
+    const key = previewKey(row);
+    const previous = current.get(key);
+    if (item.skipped) return { ...item, candidateId: previous?.candidateId, titleRule: row.titleRule };
+    const success = writable(previous) ? previous : previous?.priorSuccess;
+    let result = savedCandidate({ titleRule: row.titleRule, titleLimit: row.titleLimit, ...item });
+    let retained;
+    if (!item.ok && success && success.oldTitle === row.oldTitle && success.eventId === row.eventId) {
+      const candidate = reconcileCandidate(row, success, loadConfig());
+      if (candidate.stale) result.priorSuccess = success;
+      else {
+        result = { ...success, lastError: item.error || '重新生成失败' };
+        retained = { ...candidate, lastError: result.lastError };
+      }
+    }
+    current.set(key, result);
+    dirty = true;
+    const { priorSuccess, ...visible } = retained || result;
+    return { ...visible, transcriptPath: item.transcriptPath ?? row.transcriptPath };
+  }
+  function unchanged(items) {
+    return items.every(item => current.get(previewKey(item))?.candidateId === item.candidateId);
+  }
+  return { view, save, flush, unchanged };
+}

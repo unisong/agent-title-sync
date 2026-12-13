@@ -1,7 +1,10 @@
 import {
   SUPPORTED_AGENTS,
+  MIN_TITLE_CHARS,
+  MAX_TITLE_CHARS,
   AGENT_LABELS,
   loadConfig,
+  publicConfig,
   updateConfig,
   readEventLogs,
   appendEventLog,
@@ -14,6 +17,10 @@ import {
   renameSession,
   lockSession,
   backfillSessions,
+  scanOutdatedTitles,
+  getSyncHealth,
+  reconcileCodex,
+  restyleSessions,
   restoreSnapshot,
   ensureRunnerShim,
 } from './engine.mjs';
@@ -110,7 +117,7 @@ async function runInit(flags) {
   if (Object.keys(llmPatch).length) patch.llm = llmPatch;
   if (flags.style) patch.prefixStyle = flags.style;
 
-  const cfg = Object.keys(patch).length ? updateConfig(patch) : loadConfig();
+  const cfg = publicConfig(Object.keys(patch).length ? updateConfig(patch) : loadConfig());
   let installResult = null;
   if (flags['install-hooks']) {
     installResult = installHooks(typeof flags['install-hooks'] === 'string' ? flags['install-hooks'] : 'all');
@@ -215,8 +222,8 @@ async function main() {
 
   if (cmd === 'status') {
     const cfg = loadConfig();
-    const [hooks, agy] = await Promise.all([getVerifiedHooksStatus('all'), pingAgy()]);
-    const out = { config: cfg, hooks, antigravityRpc: agy };
+    const [hooks, agy, syncHealth] = await Promise.all([getVerifiedHooksStatus('all'), pingAgy(), getSyncHealth()]);
+    const out = { config: publicConfig(cfg), hooks, antigravityRpc: agy, syncHealth };
     if (flags['test-llm']) out.llmTest = await testLlmConnection(cfg);
     console.log(JSON.stringify(out, null, 2));
     return;
@@ -243,6 +250,8 @@ async function main() {
       status: flags.status || 'all',
       query: flags.query || '',
       limit: Number(flags.limit || 20),
+      offset: Number(flags.offset || 0),
+      includeInternal: flags['include-internal'] === true || flags['include-internal'] === 'true',
     });
     console.log(JSON.stringify(list, null, 2));
     return;
@@ -262,19 +271,38 @@ async function main() {
 
   if (cmd === 'lock') {
     const [agent, sessionId, val = 'true'] = pos;
-    console.log(JSON.stringify(await lockSession(agent, sessionId, val !== 'false'), null, 2));
+    if (!['true', 'false', 'full'].includes(val)) throw new Error('锁定模式必须为 true、false 或 full');
+    console.log(JSON.stringify(await lockSession(agent, sessionId, val !== 'false', val === 'full'), null, 2));
     return;
   }
 
-  if (cmd === 'backfill') {
-    const res = await backfillSessions({
-      agent: flags.agent || pos[0] || 'all',
-      limit: flags.limit !== undefined ? Number(flags.limit) : flags.all ? 0 : 10,
-      dryRun: !flags.apply,
-      onlyNeedsFix: flags.all ? false : true,
-      concurrency: Number(flags.concurrency || 6),
-      onProgress: (p) => process.stderr.write(`[${p.stage}] ${p.done}/${p.total}\n`),
-    });
+  if (['backfill', 'reconcile', 'restyle'].includes(cmd)) {
+    const agent = flags.agent || pos[0] || 'all';
+    if (!['all', ...SUPPORTED_AGENTS].includes(agent)) throw new Error('无效的 Agent');
+    if (cmd === 'reconcile' && !['all', 'codex'].includes(agent)) throw new Error('reconcile 仅支持 Codex');
+    const limit = flags.limit !== undefined ? Number(flags.limit) : flags.all ? 0 : 10;
+    if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('limit 必须为非负整数');
+    const apply = flags.apply === true || flags.apply === 'true';
+    const outdatedOnly = flags['outdated-only'] === true || flags['outdated-only'] === 'true';
+    const scanOnly = flags['scan-only'] === true || flags['scan-only'] === 'true';
+    if (cmd !== 'backfill' && (outdatedOnly || scanOnly)) throw new Error('--outdated-only 和 --scan-only 仅适用于 backfill');
+    if (scanOnly && !outdatedOnly) throw new Error('--scan-only 需要同时指定 --outdated-only');
+    if (scanOnly && apply) throw new Error('--scan-only 不能与 --apply 同时使用');
+    const sessionIds = typeof flags.ids === 'string' ? flags.ids.split(',').map(id => id.trim()).filter(Boolean) : undefined;
+    if (flags.ids !== undefined && !sessionIds?.length) throw new Error('--ids 需要一个或多个会话 ID');
+    let res;
+    if (cmd === 'reconcile') res = await reconcileCodex({ apply, limit, sessionIds });
+    else if (cmd === 'restyle') res = await restyleSessions({ agent, apply, limit, sessionIds });
+    else if (scanOnly) res = await scanOutdatedTitles({ agent, limit, sessionIds });
+    else {
+      res = await backfillSessions({
+        agent, limit, sessionIds, outdatedOnly,
+        dryRun: !apply,
+        onlyNeedsFix: !flags.all && !outdatedOnly,
+        concurrency: Number(flags.concurrency || 6),
+        onProgress: progress => process.stderr.write(`[${progress.stage}] ${progress.done}/${progress.total}\n`),
+      });
+    }
     console.log(JSON.stringify(res, null, 2));
     return;
   }
@@ -287,19 +315,24 @@ async function main() {
   }
 
   if (cmd === 'config') {
-    if (flags.model || flags['base-url'] || flags.lang || flags.style || flags.enabled !== undefined) {
-      const patch = {};
-      const llmPatch = {};
-      if (flags.model) llmPatch.model = flags.model;
-      if (flags['base-url']) llmPatch.baseUrl = flags['base-url'];
-      if (flags.lang) llmPatch.language = flags.lang;
-      if (Object.keys(llmPatch).length) patch.llm = llmPatch;
-      if (flags.style) patch.prefixStyle = flags.style;
-      if (flags.enabled !== undefined) patch.enabled = flags.enabled !== 'false';
-      console.log(JSON.stringify(updateConfig(patch), null, 2));
-    } else {
-      console.log(JSON.stringify(loadConfig(), null, 2));
+    if (flags.agent && !SUPPORTED_AGENTS.includes(flags.agent)) throw new Error('无效的 Agent');
+    const patch = {};
+    const llmPatch = {};
+    if (flags.model) llmPatch.model = flags.model;
+    if (flags['base-url']) llmPatch.baseUrl = flags['base-url'];
+    if (flags.lang) llmPatch.language = flags.lang;
+    if (flags['max-title-chars'] !== undefined) llmPatch.maxTitleChars = Number(flags['max-title-chars']);
+    if (Object.keys(llmPatch).length) patch.llm = llmPatch;
+    const options = {};
+    const fields = { length: 'titleLength', 'title-style': 'titleStyle', style: 'prefixStyle', position: 'prefixPosition', protection: 'protectionMode' };
+    for (const [flag, field] of Object.entries(fields)) {
+      if (flags[flag] !== undefined) options[field] = flags.agent && flags[flag] === 'inherit' ? null : flags[flag];
     }
+    if (flags.enabled !== undefined) options.enabled = flags.enabled !== 'false';
+    if (flags.agent && Object.keys(options).length) patch.agents = { [flags.agent]: options };
+    else Object.assign(patch, options);
+    const cfg = Object.keys(patch).length ? updateConfig(patch) : loadConfig();
+    console.log(JSON.stringify(publicConfig(cfg), null, 2));
     return;
   }
 
@@ -317,13 +350,18 @@ async function main() {
   status [--test-llm]                       查看全局状态、各 Agent 钩子健康度与连通性
   test-llm                                  测试摘要模型连通性与防跑偏效果
   hooks <status|install|uninstall> [agent]  安全查看/挂载/卸载钩子（不触碰其他已有钩子）
-  list [--agent <ag>] [--status <st>] [--limit N]
+  list [--agent <ag>] [--status <st>] [--limit N] [--offset N] [--include-internal]
   rename <agent> <id> <title> [--status running|waiting|done|error|none]
-  lock <agent> <id> <true|false>            锁定/解锁核心标题文字（状态 Emoji 仍自动切换）
-  backfill [--agent <ag>] [--limit N] [--all] [--apply]
-                                            预览或批量清洗历史标题（写回前自动生成回滚快照）
+  lock <agent> <id> <true|false|full>       仅锁文字、解锁或完全锁定（含状态）
+  reconcile [--limit N] [--ids id1,id2] [--apply]   核对 Codex 会话状态，默认预览
+  restyle [--agent <ag>] [--limit N] [--ids id1,id2] [--apply]  重排已有标题，默认预览
+  backfill [--agent <ag>] [--limit N] [--all] [--ids id1,id2] [--outdated-only] [--apply]
+                                            默认预览，--outdated-only 仅更新旧版标题，--apply 写回前保存快照
+  backfill --outdated-only --scan-only      只读扫描，不调用模型。--limit 0 扫描全部
   restore <snapshot.json>                   从快照一键还原历史旧标题
-  config [--base-url URL] [--model ID] [--lang zh-CN] [--style emoji|bracket]
+  config [--base-url URL] [--model ID] [--lang zh-CN] [--max-title-chars ${MIN_TITLE_CHARS}..${MAX_TITLE_CHARS}]
+  config [--agent <ag>] [--length short|standard|detailed] [--title-style topic|action|question|result|natural|keywords|project]
+         [--style emoji|plain|bracket|focus|off|custom] [--position prefix|suffix] [--protection strict|smart|status-only|manual]
   ui [--port 38425] [--no-open]             按需打开本地 Web 管理面板
   mcp                                       启动标准 MCP stdio 服务
   logs [--limit 30]                         查看最近改名与状态同步日志`);

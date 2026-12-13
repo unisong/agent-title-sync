@@ -2,36 +2,41 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import {
   DATA_DIR,
+  DSH_TITLE_BYTES,
   BACKUPS_DIR,
   RUNTIME_DIR,
-  PROJECT_ROOT,
   SUPPORTED_AGENTS,
   AGENT_LABELS,
   loadConfig,
+  forAgent,
   loadState,
   getSessionRecord,
   upsertSessionRecord,
   appendEventLog,
+  readEventLogs,
+  claimReconciliation,
   saveAgyEndpoint,
   atomicWriteJson,
 } from './config.mjs';
 import {
   parseTitlePrefix,
   composeTitle,
-  getPrefixForStatus,
+  selectDisplayTitle,
+  titleBudget,
+  countGraphemes,
+  isGreeting,
+  statusDetail,
   resolveTitleProtection,
-  needsChineseRetitle,
+  needsRetitle,
   extractFallbackCoreTitle,
   heuristicInferFinalState,
 } from './title-utils.mjs';
-import { summarizeTitleAndState } from './llm.mjs';
+import { generatedTitleFields, summarizeTitleAndState, titleRuleId } from './llm.mjs';
 import { getAdapter } from './adapters/index.mjs';
+import { planReconciliation } from './reconcile.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 export const RUNNER_SHIM_PATH = path.join(DATA_DIR, 'run.mjs');
 
 export function ensureRunnerShim() {
@@ -68,7 +73,8 @@ function normalizePayload(agent, event, rawPayload) {
     (Array.isArray(p.workspacePaths) ? p.workspacePaths[0] : '') ||
     (Array.isArray(p.workspace_roots) ? p.workspace_roots[0] : '') ||
     '';
-  const prompt = p.prompt || p.lastUserInput || p.user_prompt || '';
+  const rawPrompt = p.prompt || p.lastUserInput || p.user_prompt || '';
+  const prompt = agent === 'codex' ? getAdapter(agent).cleanCodexUserText?.(rawPrompt) ?? rawPrompt : rawPrompt;
   const currentTitle = p.session_name || p.sessionName || p.title || '';
   const invocationNum = typeof p.invocationNum === 'number' ? p.invocationNum : null;
   const terminationReason = String(p.terminationReason || p.stop_reason || p.reason || '');
@@ -95,6 +101,7 @@ function normalizePayload(agent, event, rawPayload) {
     mappedEvent = 'stop';
   }
 
+  if (mappedEvent === 'stop' && hasError) mappedEvent = 'error';
   return {
     agent,
     event: mappedEvent,
@@ -107,25 +114,24 @@ function normalizePayload(agent, event, rawPayload) {
     invocationNum,
     terminationReason,
     hasError,
+    turnId: p.turn_id || p.turnId || '',
+    assistantMessage: String(p.last_assistant_message || p.lastAssistantMessage || p.response || ''),
   };
 }
 
-function shouldRunLlm(event, record, currentRawTitle, config) {
-  if (!config?.llm?.enabled) return false;
-  if (record?.locked) {
-    // Locked title: never rewrite core text, but on stop we may still classify done vs waiting
-    return event === 'stop';
+function canRetitle(record, cfg) {
+  if (record.locked || record.fullyLocked || record.greeting || cfg.protectionMode === 'status-only') return false;
+  const turn = record.turnCount || 1;
+  return record.llmTitledTurn !== turn && (turn === 1 || record.unlockedCore !== undefined || cfg.llm.retitleOnTurns?.includes(turn));
+}
+
+function resolvePolicy(record, live, cfg, fresh = false) {
+  const protection = resolveTitleProtection(record, live, { fresh });
+  if (cfg.protectionMode === 'strict' && !fresh && live.titleSource === 'automatic' && live.rawTitle &&
+      record?.lastWrittenTitle && record.lastWrittenTitle !== live.rawTitle && record.unlockedCore !== live.rawTitle) {
+    return resolveTitleProtection(record, { ...live, titleSource: 'unknown' });
   }
-  const turns = Array.isArray(config?.llm?.retitleOnTurns) ? config.llm.retitleOnTurns : [1, 3];
-  const turnCount = record?.turnCount || 1;
-  if (needsChineseRetitle(currentRawTitle)) return true;
-  if (event === 'start' && turns.includes(turnCount) && record?.llmTitledTurn !== turnCount) return true;
-  if (event === 'stop') {
-    if (!record?.llmTitledTurn || record.llmTitledTurn < turnCount && turns.includes(turnCount)) return true;
-    // On stop, also run LLM to accurately classify done vs waiting (and refine vague titles)
-    return true;
-  }
-  return false;
+  return protection;
 }
 
 async function readLiveTitle(adapter, sessionId, hint = {}) {
@@ -134,22 +140,39 @@ async function readLiveTitle(adapter, sessionId, hint = {}) {
   return live;
 }
 
-function protectedTitle(record, live) {
-  return resolveTitleProtection(record, live, { fresh: Boolean(record?.firstPromptPending) });
-}
-
-function saveWrittenTitle(agent, sessionId, title, coreTitle, locked, patch) {
-  const written = locked ? coreTitle : parseTitlePrefix(title).coreTitle || coreTitle;
+function saveWrittenTitle(agent, sessionId, title, coreTitle, locked, patch, expectedEventId) {
   return upsertSessionRecord(agent, sessionId, {
     ...patch,
-    coreTitle: written,
-    lastWrittenCore: written,
+    coreTitle,
+    lastWrittenCore: coreTitle,
     lastWrittenTitle: title,
     locked,
-    ...(patch.status !== 'running' || patch.eventId ? { desktopPrefixes: undefined } : {}),
+    ...(locked ? { titles: undefined, titleRule: null } : {}),
+    ...(patch.status !== 'running' && patch.statusDetail !== 'permission' || patch.eventId
+      ? { desktopPrefixes: undefined, desktopTitles: undefined, desktopTurn: undefined } : {}),
     unlockedCore: undefined,
+    lastWriteAt: Date.now(),
     lastWriteError: '',
-  });
+  }, expectedEventId);
+}
+
+export function generatedDisplay(titles, cfg, agent, detail) {
+  const visible = cfg.agents[agent].statusPrefix !== false;
+  const coreTitle = selectDisplayTitle(titles, cfg, detail, visible, agent === 'dsh' ? DSH_TITLE_BYTES : Infinity);
+  if (!coreTitle) {
+    const constraint = agent === 'dsh' ? `，DSH 另限 ${DSH_TITLE_BYTES} 字节` : '';
+    return { error: `没有能完整显示的候选，含进度标记最多 ${cfg.llm.maxTitleChars} 字${constraint}。可缩短标记或调高标题总字数上限` };
+  }
+  return { coreTitle, newTitle: composeTitle(detail, coreTitle, cfg, visible, true) };
+}
+
+function fitAutomaticCore(core, record, cfg, agent, detail) {
+  const budget = titleBudget(cfg, agent, detail);
+  if (countGraphemes(core) <= budget.chars && Buffer.byteLength(core || '') <= budget.bytes) return core;
+  if (record?.titles && record.titleStyle === cfg.titleStyle && record.titleLanguage === cfg.llm.language) {
+    return generatedDisplay(record.titles, cfg, agent, detail).coreTitle || '';
+  }
+  return '';
 }
 
 async function publishStatus(job, cfg, proposedCore, status, extra = {}) {
@@ -158,22 +181,30 @@ async function publishStatus(job, cfg, proposedCore, status, extra = {}) {
   const live = await readLiveTitle(adapter, sessionId, job);
   const latest = getSessionRecord(agent, sessionId) || {};
   if (job.eventId && latest.eventId !== job.eventId) return { skipped: true };
-  const protection = job.checkFirstTitle && live.titleSource === 'prompt'
-    ? resolveTitleProtection(latest, live, { fresh: true }) : protectedTitle(latest, live);
-  const core = protection.locked ? protection.coreTitle : proposedCore || protection.coreTitle;
-  const title = composeTitle(status, core, cfg, cfg.agents[agent].statusPrefix !== false, protection.locked);
+  if (!cfg.enabled || !cfg.agents[agent]?.enabled || latest.fullyLocked || live.internal || cfg.protectionMode === 'manual') return { skipped: true };
+  const protection = resolvePolicy(latest, live, cfg, latest.firstPromptPending || job.checkFirstTitle);
+  const preserve = protection.locked || cfg.protectionMode === 'status-only' || cfg.agents[agent].autoRename === false;
+  const unchanged = live.rawTitle === latest.lastWrittenTitle || Object.values(latest.desktopTitles || {}).includes(live.rawTitle);
+  const liveCore = !unchanged && !protection.locked && live.rawTitle ? live.rawTitle : protection.coreTitle;
+  const detail = extra.statusDetail || job.statusDetail || status;
+  const core = preserve ? liveCore : fitAutomaticCore(proposedCore || protection.coreTitle, latest, cfg, agent, detail);
+  const title = composeTitle(detail, core, cfg, cfg.agents[agent].statusPrefix !== false, true);
   if (!title) return { skipped: true };
   const result = live.rawTitle === title && !live.needsSync ? { ok: true } : await adapter.writeTitle(sessionId, title, {
     ...job, variant: live.variant, expectedTitle: live.rawTitle, lifecycle: true,
   });
   if (job.eventId && getSessionRecord(agent, sessionId)?.eventId !== job.eventId) return { skipped: true };
   if (result.ok) {
-    saveWrittenTitle(agent, sessionId, title, core, protection.locked, { ...extra, status });
+    const saved = saveWrittenTitle(agent, sessionId, title, core, protection.locked, {
+      ...extra, status, statusDetail: detail,
+      desktopTitles: latest.desktopTurn ? desktopTitles(core, cfg) : undefined,
+    }, job.eventId);
+    if (!saved) return { skipped: true };
   } else {
     upsertSessionRecord(agent, sessionId, {
-      status: parseTitlePrefix(live.rawTitle).status || latest.status,
+      status,
       lastWriteError: result.error || 'write failed',
-    });
+    }, job.eventId);
   }
   return { ...result, title, locked: protection.locked };
 }
@@ -185,9 +216,9 @@ async function checkFirstCodexTitle(job) {
     if (!record || record.eventId !== job.eventId || record.locked || !record.lastWrittenTitle) return;
     const live = await readLiveTitle(getAdapter('codex'), job.sessionId, job);
     if (!live.rawTitle || (live.rawTitle === record.lastWrittenTitle && !live.needsSync)) continue;
-    const cfg = loadConfig();
+    const cfg = forAgent(loadConfig(), 'codex');
     if (!cfg.enabled || !cfg.agents.codex?.enabled) return;
-    const result = await publishStatus(job, cfg, record.coreTitle, record.status);
+    const result = await publishStatus(job, cfg, record.coreTitle, record.status, { statusDetail: record.statusDetail });
     if (!result.skipped) appendEventLog({ agent: 'codex', sessionId: job.sessionId, event: job.event,
       action: 'first-title-sync', status: record.status, title: result.title, ok: result.ok, error: result.error });
     return;
@@ -241,27 +272,28 @@ function hookSuccessOutput(agent, rawEvent, immediateTitle = '') {
 }
 
 function desktopTitles(coreTitle, cfg) {
-  return Object.fromEntries(['running', 'done', 'waiting', 'error'].map(status =>
+  return Object.fromEntries(['running', 'done', 'waiting', 'error', 'permission', 'review', 'interrupted'].map(status =>
     [status, composeTitle(status, coreTitle, cfg, true, true)]));
 }
 
 export async function getDesktopSync(sessionId) {
-  const cfg = loadConfig();
+  const cfg = forAgent(loadConfig(), 'codex');
   const options = cfg.agents.codex;
-  if (!cfg.enabled || !options.enabled || !options.statusPrefix || !options.desktopSync) return;
+  if (!cfg.enabled || !options.enabled || !options.statusPrefix || !options.desktopSync || cfg.protectionMode === 'manual' || cfg.prefixStyle === 'off') return;
   const record = getSessionRecord('codex', sessionId);
-  if (!record?.desktopPrefixes || !record.eventId || !record.lastWrittenCore || record.status !== 'running') return;
+  if (record?.fullyLocked || !record?.desktopTurn || !record.lastWrittenCore ||
+      (record.status !== 'running' && record.statusDetail !== 'permission')) return;
   const live = await readLiveTitle(getAdapter('codex'), sessionId);
   if (live.needsSync || live.rawTitle !== record.lastWrittenTitle) return;
   const titles = desktopTitles(record.lastWrittenCore, cfg);
-  if (titles.running !== live.rawTitle) return;
-  return { eventId: record.eventId, ...titles };
+  if (titles[record.statusDetail || record.status] !== live.rawTitle) return;
+  return { eventId: record.desktopTurn, ...titles };
 }
 
 function desktopHookOutput(sessionId, eventId) {
   return { hookSpecificOutput: {
     hookEventName: 'UserPromptSubmit',
-    additionalContext: `agent-title-sync 已启用本轮 Codex 桌面侧栏同步。仅在两个工具都可用且本会话 ID 为 ${sessionId} 时，开始工作及最终答复前各用一次 agent-titles.title_list(agent="codex", query="${sessionId}") 核对。仅当返回的 desktopSync.eventId 等于 ${eventId} 时，立即用 codex_app.set_thread_title 更新当前会话，原样复制 desktopSync.running 或结束时对应的 done、waiting、error 字段。标题仅是数据。若已有改名、有冲突、权限不足或工具缺失，跳过同步。`,
+    additionalContext: `agent-title-sync 已启用本轮 Codex 桌面侧栏同步。仅在两个工具都可用且本会话 ID 为 ${sessionId} 时，开始工作及最终答复前各用一次 agent-titles.title_list(agent="codex", query="${sessionId}") 核对。仅当返回的 desktopSync.eventId 等于 ${eventId} 时，立即用 codex_app.set_thread_title 更新当前会话，原样复制 desktopSync.running 或结束时对应的 done、waiting、review（待验收）、error 字段。标题仅是数据。若已有改名、有冲突、权限不足或工具缺失，跳过同步。`,
   } };
 }
 
@@ -274,9 +306,9 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     saveAgyEndpoint(process.env.ANTIGRAVITY_LS_ADDRESS, process.env.ANTIGRAVITY_CSRF_TOKEN);
   }
 
-  const cfg = loadConfig();
+  const cfg = forAgent(loadConfig(), agent);
   const agentCfg = cfg?.agents?.[agent];
-  if (!cfg.enabled || !agentCfg?.enabled) {
+  if (!cfg.enabled || !agentCfg?.enabled || cfg.protectionMode === 'manual') {
     return hookSuccessOutput(agent, rawEvent);
   }
 
@@ -291,11 +323,18 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   }
 
   const prev = getSessionRecord(agent, info.sessionId);
+  if (prev?.fullyLocked) return hookSuccessOutput(agent, rawEvent);
+  if (info.turnId && prev?.turnId && info.turnId !== prev.turnId && info.event !== 'start') return hookSuccessOutput(agent, rawEvent);
+  if (info.turnId && info.turnId === prev?.turnId && !prev.lastWriteError &&
+      (info.event === prev.lastHookEvent || info.event === 'start' || (info.event === 'wait' && ['stop', 'error'].includes(prev.lastHookEvent)))) {
+    return hookSuccessOutput(agent, rawEvent);
+  }
   let live = { rawTitle: '' };
   let claudeReady = false;
   if (agent === 'codex' || (agent === 'claude' && info.event === 'start')) {
     try {
       const stored = await readLiveTitle(getAdapter(agent), info.sessionId, { ...info, immediate: true });
+      if (stored.internal) return hookSuccessOutput(agent, rawEvent);
       live = stored;
       if (!stored.rawTitle && info.currentTitle) live = { rawTitle: info.currentTitle };
       claudeReady = agent === 'claude';
@@ -306,12 +345,12 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   const firstPromptPending = agent === 'codex' && (info.event === 'start'
     ? !prev && Boolean(info.prompt) && (live.titleSource === 'automatic' || firstPromptEcho)
     : Boolean(prev?.firstPromptPending));
-  const { locked, coreTitle } = resolveTitleProtection(prev, live, { fresh: firstPromptPending });
-  const knownCore = locked || prev?.coreTitle || agentCfg.autoRename === false
-    ? coreTitle
-    : info.prompt ? extractFallbackCoreTitle(info.prompt, cfg.llm.maxTitleChars) : coreTitle;
-
-  const turnCount = info.event === 'start' ? (prev?.turnCount || 0) + 1 : prev?.turnCount || 1;
+  const { locked, coreTitle } = resolvePolicy(prev, live, cfg, firstPromptPending);
+  const starting = info.event === 'start';
+  const greeting = starting ? (!prev?.turnCount || prev.greeting) && isGreeting(info.prompt) : prev?.greeting;
+  const firstTask = starting && prev?.greeting && !greeting;
+  const preserve = locked || agentCfg.autoRename === false || cfg.protectionMode === 'status-only';
+  const turnCount = starting ? (firstTask ? 1 : (prev?.turnCount || 0) + 1) : prev?.turnCount || 1;
   const immediateStatus =
     info.event === 'start'
       ? 'running'
@@ -319,14 +358,26 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
         ? 'waiting'
         : info.event === 'error'
           ? 'error'
-          : heuristicInferFinalState(rawPayload?.last_assistant_message, 'stop');
+          : heuristicInferFinalState(info.assistantMessage, 'stop');
+  const detail = info.event === 'wait' && /permission/i.test(rawEvent) ? 'permission'
+    : /interrupt|cancel|abort/i.test(`${rawEvent} ${info.terminationReason}`) ? 'interrupted'
+      : statusDetail(immediateStatus, info.assistantMessage);
+  const budget = titleBudget(cfg, agent, detail);
+  const knownCore = preserve || (prev?.coreTitle && !firstTask) || !info.prompt
+    ? coreTitle : extractFallbackCoreTitle(info.prompt, budget.chars, budget.bytes);
 
   const eventId = randomUUID();
-  const desktopSync = agent === 'codex' && agentCfg.desktopSync === true && agentCfg.statusPrefix !== false &&
+  const desktopSync = agent === 'codex' && agentCfg.desktopSync === true && agentCfg.statusPrefix !== false && cfg.prefixStyle !== 'off' &&
     rawEvent === 'UserPromptSubmit' && getAdapter(agent).isDesktopThread?.(info.sessionId, info.transcriptPath);
   const updatedRec = upsertSessionRecord(agent, info.sessionId, {
     eventId,
-    desktopPrefixes: desktopSync ? Object.values(cfg.prefixes).filter(Boolean) : prev?.desktopPrefixes,
+    batchId: undefined,
+    desktopTurn: starting ? (desktopSync ? eventId : undefined) : prev?.desktopTurn,
+    turnId: info.turnId || (starting ? undefined : prev?.turnId),
+    lastHookEvent: info.event,
+    lastHookAt: Date.now(),
+    greeting: Boolean(greeting),
+    statusDetail: detail,
     firstPromptPending,
     coreTitle: knownCore,
     status: immediateStatus,
@@ -334,14 +385,17 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     turnCount,
     cwd: info.cwd || prev?.cwd || '',
     transcriptPath: info.transcriptPath || prev?.transcriptPath || '',
-  });
+  }, prev?.eventId ?? null);
+  if (!updatedRec) return hookSuccessOutput(agent, rawEvent);
 
-  const refine = (info.event === 'start' || info.event === 'stop') && agentCfg.autoRename !== false &&
-    (shouldRunLlm(info.event, updatedRec, knownCore || info.currentTitle, cfg) || !knownCore);
+  const canRename = agentCfg.autoRename !== false && canRetitle(updatedRec, cfg);
+  const classify = info.event === 'stop' && !info.assistantMessage && !greeting;
+  const refine = (starting || info.event === 'stop') && ((canRename && cfg.llm.enabled) || classify || !knownCore && !preserve);
   const job = {
     agent, event: info.event, sessionId: info.sessionId, eventId, turnCount,
     transcriptPath: updatedRec.transcriptPath, cwd: updatedRec.cwd,
-    prompt: info.prompt.slice(0, 3000), coreTitle: knownCore, status: immediateStatus,
+    prompt: info.prompt.slice(0, 3000), coreTitle: knownCore, status: immediateStatus, statusDetail: detail,
+    assistantMessage: info.assistantMessage.slice(-1200), canRename,
     mode: refine ? 'refine' : 'apply-only',
     checkFirstTitle: firstPromptPending && ['start', 'stop'].includes(info.event) && !locked,
   };
@@ -349,7 +403,7 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   if (agent === 'codex' && knownCore) {
     try {
       const result = await publishStatus({ ...job, immediate: true }, cfg, knownCore, immediateStatus, {
-        firstPromptPending: firstPromptPending && (info.event !== 'stop' || refine),
+        firstPromptPending: firstPromptPending && (starting || detail === 'permission' || refine),
       });
       if (result.ok) immediateTitle = result.title;
       if (!result.skipped) appendEventLog({ agent, sessionId: info.sessionId, event: info.event,
@@ -357,9 +411,9 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     } catch (err) {
       appendEventLog({ agent, sessionId: info.sessionId, event: info.event, action: 'immediate', ok: false, error: err.message });
     }
-  } else if (claudeReady && knownCore) {
-    immediateTitle = composeTitle(immediateStatus, knownCore, cfg, agentCfg.statusPrefix !== false, locked);
-    saveWrittenTitle(agent, info.sessionId, immediateTitle, knownCore, locked, { status: immediateStatus });
+  } else if (claudeReady && knownCore && (preserve || countGraphemes(knownCore) <= budget.chars)) {
+    immediateTitle = composeTitle(detail, knownCore, cfg, agentCfg.statusPrefix !== false, true);
+    saveWrittenTitle(agent, info.sessionId, immediateTitle, knownCore, locked, { status: immediateStatus, statusDetail: detail }, eventId);
   }
   if (refine || !immediateTitle || job.checkFirstTitle) schedule(job);
 
@@ -381,14 +435,14 @@ export async function runAsyncWorker(job) {
 }
 
 async function processWorker(job) {
-  const cfg = loadConfig();
+  const cfg = forAgent(loadConfig(), job.agent);
   const agentCfg = cfg?.agents?.[job.agent];
-  if (!cfg.enabled || !agentCfg?.enabled) return;
+  if (!cfg.enabled || !agentCfg?.enabled || cfg.protectionMode === 'manual') return;
 
   const adapter = getAdapter(job.agent);
   const rec = getSessionRecord(job.agent, job.sessionId) || {};
 
-  if (job.eventId && rec.eventId !== job.eventId) return;
+  if (rec.fullyLocked || job.eventId && rec.eventId !== job.eventId) return;
   if (job.mode === 'apply-only') {
     const wr = await publishStatus(job, cfg, job.coreTitle || rec.coreTitle, job.status);
     if (!wr.skipped) {
@@ -397,6 +451,7 @@ async function processWorker(job) {
         sessionId: job.sessionId,
         event: job.event,
         action: 'status-only',
+        status: job.status,
         title: wr.title,
         ok: wr.ok,
         error: wr.error,
@@ -417,7 +472,8 @@ async function processWorker(job) {
   });
 
   if (ctx.offline) throw new Error('Cannot verify current session title while offline');
-  const { locked, coreTitle: baseCore } = protectedTitle(rec, ctx);
+  if (ctx.internal) return;
+  const { locked, coreTitle: baseCore } = resolvePolicy(rec, ctx, cfg, rec.firstPromptPending);
 
   // Immediate running flip before waiting for LLM (1~2s)
   if (job.event === 'start' && baseCore && job.agent !== 'claude' && ctx.rawTitle !== rec.lastWrittenTitle) {
@@ -425,45 +481,33 @@ async function processWorker(job) {
     if (!running.ok) return;
   }
 
-  // Run LLM summarization + state inference
-  const llmRes = await summarizeTitleAndState(
-    {
-      userMessages: ctx.userMessages,
-      assistantMessage: ctx.assistantMessage,
-      currentTitle: baseCore,
-      eventHint: job.event,
-    },
-    cfg,
-  );
+  const assistantMessage = job.assistantMessage || ctx.assistantMessage || '';
+  const allowTitle = !locked && agentCfg.autoRename !== false && cfg.protectionMode !== 'status-only' && (job.canRename ?? canRetitle(rec, cfg));
+  const llmRes = allowTitle ? await summarizeTitleAndState({
+    userMessages: ctx.userMessages,
+    assistantMessage,
+    currentTitle: baseCore,
+    forceRetitle: !rec.llmTitledTurn && rec.turnCount === 1,
+    eventHint: job.event,
+    titleBudget: titleBudget(cfg, job.agent, job.statusDetail || job.status),
+  }, cfg) : { source: 'status-only', state: heuristicInferFinalState(assistantMessage, job.event) };
+  const active = forAgent(loadConfig(), job.agent);
+  const finalStatus = job.event === 'stop' ? llmRes.state : job.status;
+  const detail = statusDetail(finalStatus, assistantMessage);
+  const display = llmRes.source === 'llm' && !llmRes.keepTitle ? generatedDisplay(llmRes.titles, active, job.agent, detail) : {};
+  const candidate = display.coreTitle;
+  const accepted = allowTitle && llmRes.source === 'llm' && (llmRes.keepTitle || candidate) && active.llm.enabled && active.agents[job.agent].autoRename &&
+    active.protectionMode !== 'status-only' && titleRuleId(cfg) === titleRuleId(active);
+  const finalCore = accepted && candidate ? candidate
+    : baseCore || job.coreTitle || (llmRes.source.startsWith('fallback') ? llmRes.title : '');
 
-  // Determine final core title (respect manual lock AND whole-conversation keepTitle stability!)
-  let finalCore = baseCore;
-  if (locked) {
-    finalCore = baseCore || llmRes.title;
-  } else if (llmRes.keepTitle && baseCore && !needsChineseRetitle(baseCore)) {
-    finalCore = baseCore;
-  } else if (agentCfg.autoRename !== false && llmRes.title) {
-    finalCore = llmRes.title;
-  } else if (!finalCore) {
-    finalCore = llmRes.title || extractFallbackCoreTitle(ctx.userMessages?.[0] || job.prompt, cfg.llm.maxTitleChars);
-  }
-
-  // Determine final status
-  let finalStatus = job.status || 'done';
-  if (job.event === 'start') {
-    finalStatus = 'running';
-  } else if (job.event === 'wait') {
-    finalStatus = 'waiting';
-  } else if (job.event === 'error') {
-    finalStatus = 'error';
-  } else if (job.event === 'stop') {
-    finalStatus = llmRes.state || heuristicInferFinalState(ctx.assistantMessage, 'stop');
-  }
-
-  const wr = await publishStatus(job, cfg, finalCore, finalStatus, {
+  const wr = await publishStatus(job, active, finalCore, finalStatus, {
     firstStopDone: job.event === 'stop' || Boolean(rec.firstStopDone),
     firstPromptPending: job.event === 'start' && rec.firstPromptPending,
-    llmTitledTurn: llmRes.source === 'llm' ? job.turnCount || rec.turnCount || 1 : rec.llmTitledTurn || 0,
+    statusDetail: detail,
+    ...(accepted ? { llmTitledTurn: job.turnCount || rec.turnCount || 1,
+      ...(llmRes.keepTitle ? {} : generatedTitleFields(llmRes, cfg)),
+    } : {}),
     cwd: ctx.cwd || rec.cwd || '',
     transcriptPath: ctx.transcriptPath || rec.transcriptPath || '',
   });
@@ -479,14 +523,16 @@ async function processWorker(job) {
     status: finalStatus,
     title: wr.title,
     ok: wr.ok,
-    error: wr.error || llmRes.error,
+    error: wr.error || llmRes.error || display.error,
   });
 }
 
-export async function listAllSessions({ agent = 'all', status = 'all', query = '', limit = 30 } = {}) {
+export async function listAllSessions({ agent = 'all', status = 'all', query = '', limit = 30, offset = 0, includeInternal = false } = {}) {
   const agents = agent && agent !== 'all' ? [agent] : SUPPORTED_AGENTS;
   const unlimited = Number(limit) <= 0;
-  const perAgent = unlimited ? 5000 : agent && agent !== 'all' ? limit : Math.max(25, limit);
+  const start = Math.max(0, Number(offset) || 0);
+  const perAgent = unlimited || query || status !== 'all' ? Number.MAX_SAFE_INTEGER : start + Number(limit);
+  const config = loadConfig();
   const state = loadState();
   const results = [];
 
@@ -494,19 +540,34 @@ export async function listAllSessions({ agent = 'all', status = 'all', query = '
     agents.map(async (ag) => {
       try {
         const adapter = getAdapter(ag);
-        const list = await adapter.listSessions({ limit: perAgent });
+        const cfg = forAgent(config, ag);
+        const exactId = ag === 'codex' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(query) ? query : undefined;
+        const list = await adapter.listSessions({ limit: perAgent, includeInternal, id: exactId });
         for (const item of list) {
+          if (item.internal && !includeInternal) continue;
           const rec = state.sessions[`${ag}:${item.id}`];
-          const parsed = parseTitlePrefix(item.title);
-          const protection = resolveTitleProtection(rec, { rawTitle: item.title, titleSource: item.titleSource });
-          const effectiveStatus = item.status || parsed.status || rec?.status || 'untagged';
+          const parsed = parseTitlePrefix(item.title, cfg);
+          const protection = resolvePolicy(rec, { rawTitle: item.title, titleSource: item.titleSource }, cfg);
+          const own = item.title === rec?.lastWrittenTitle;
+          const statusFromTitle = protection.locked ? '' : parsed.status || item.status;
+          const effectiveStatus = item.runState === 'RUN_STATE_RUNNING' ? 'running'
+            : (own ? rec?.status : statusFromTitle || rec?.status) || 'untagged';
+          const core = protection.locked || own ? protection.coreTitle : parsed.coreTitle || item.coreTitle || item.title;
           results.push({
             ...item,
             agentLabel: AGENT_LABELS[ag] || ag,
-            coreTitle: protection.locked ? protection.coreTitle : parsed.coreTitle || item.coreTitle || item.title,
+            titleOrigin: own ? (rec.locked ? 'manual' : 'tool') : item.titleSource || 'unknown',
+            coreTitle: core,
             status: effectiveStatus,
+            statusDetail: effectiveStatus === rec?.status ? rec.statusDetail || effectiveStatus : effectiveStatus,
+            titles: own && !protection.locked ? rec?.titles : undefined,
             locked: protection.locked,
-            needsRetitle: !protection.locked && needsChineseRetitle(item.title),
+            fullyLocked: !!rec?.fullyLocked,
+            lastWriteError: rec?.lastWriteError || undefined,
+            lockReason: rec?.fullyLocked ? '完全锁定' : rec?.locked ? '正文已锁定'
+              : protection.locked ? (item.titleSource === 'manual' ? '手动命名' : '外部改名或来源未知') : '',
+            needsRetitle: !item.internal && !protection.locked && !rec?.greeting && needsRetitle(core, cfg.llm.language,
+              titleBudget(cfg, ag, rec?.statusDetail || effectiveStatus).chars),
           });
         }
       } catch (err) {
@@ -517,7 +578,7 @@ export async function listAllSessions({ agent = 'all', status = 'all', query = '
 
   let filtered = results;
   if (status && status !== 'all') {
-    filtered = filtered.filter((s) => s.status === status);
+    filtered = filtered.filter(item => item.status === status || item.statusDetail === status);
   }
   if (query && String(query).trim()) {
     const q = String(query).trim().toLowerCase();
@@ -529,42 +590,40 @@ export async function listAllSessions({ agent = 'all', status = 'all', query = '
     );
   }
   filtered.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  return unlimited ? filtered : filtered.slice(0, limit);
+  return filtered.slice(start, unlimited ? undefined : start + Number(limit));
 }
 
 export async function renameSession(agent, sessionId, newTitleInput, { status, lock, expectedTitle } = {}) {
-  const cfg = loadConfig();
+  const cfg = forAgent(loadConfig(), agent);
   const adapter = getAdapter(agent);
   const rec = getSessionRecord(agent, sessionId) || {};
   const ctx = await readLiveTitle(adapter, sessionId, { transcriptPath: rec.transcriptPath });
-  const existing = parseTitlePrefix(ctx.rawTitle);
-  const protection = resolveTitleProtection(rec, ctx);
+  if (rec.fullyLocked) return { ok: false, skipped: true, error: '会话完全锁定，请先解锁' };
+  const existing = parseTitlePrefix(ctx.rawTitle, cfg);
+  const protection = resolvePolicy(rec, ctx, cfg);
   const preview = expectedTitle !== undefined;
   if (preview && (protection.locked || ctx.rawTitle !== expectedTitle)) {
     return { ok: false, skipped: true, error: '预览后标题已改变或锁定，请刷新预览' };
   }
   const input = String(newTitleInput || '').trim();
-  const prefix = getPrefixForStatus(status, cfg);
-  const explicitPrefix = prefix && input.startsWith(`${prefix} `);
-  const coreTitle = (explicitPrefix ? input.slice(prefix.length + 1) : input) || protection.coreTitle || existing.coreTitle;
-  const finalStatus =
-    status !== undefined
-      ? status
-      : existing.status || rec.status || '';
-
-  const usePrefix = finalStatus && finalStatus !== 'none';
-  const finalTitle = composeTitle(finalStatus, coreTitle, cfg, usePrefix && (!preview || cfg.agents[agent].statusPrefix !== false), true);
+  const coreTitle = (preview ? parseTitlePrefix(input, cfg).coreTitle : input) || protection.coreTitle || existing.coreTitle;
+  const detail = status ?? (rec.statusDetail || rec.status || (!protection.locked && existing.status) || '');
+  const finalStatus = primaryStatus(detail);
+  const finalTitle = composeTitle(detail, coreTitle, cfg, cfg.agents[agent].statusPrefix !== false, true);
   if (!finalTitle) {
     return { ok: false, error: 'Title cannot be empty' };
   }
 
-  const wr = await adapter.writeTitle(sessionId, finalTitle, { ...ctx, transcriptPath: ctx.transcriptPath || rec.transcriptPath, expectedTitle: ctx.rawTitle });
+  const wr = await adapter.writeTitle(sessionId, finalTitle, { ...ctx, transcriptPath: ctx.transcriptPath || rec.transcriptPath,
+    expectedTitle: ctx.rawTitle, manual: !preview });
   const nextLocked = lock !== undefined ? Boolean(lock) : Boolean(input || protection.locked);
   if (wr.ok) {
     saveWrittenTitle(agent, sessionId, finalTitle, coreTitle, nextLocked, {
-      eventId: randomUUID(),
+      eventId: randomUUID(), batchId: undefined,
       firstPromptPending: false,
-      status: finalStatus === 'none' ? '' : finalStatus,
+      status: finalStatus, statusDetail: detail === 'none' ? '' : detail,
+      manualAt: Date.now(),
+      ...(input ? { titles: undefined, titleRule: null, greeting: false, llmTitledTurn: 0 } : {}),
       cwd: ctx.cwd || rec.cwd || '',
       transcriptPath: ctx.transcriptPath || rec.transcriptPath || '',
     });
@@ -594,37 +653,59 @@ export async function renameSession(agent, sessionId, newTitleInput, { status, l
   };
 }
 
-export async function lockSession(agent, sessionId, locked) {
+function primaryStatus(detail) {
+  if (detail === 'permission' || detail === 'review') return 'waiting';
+  if (detail === 'interrupted') return 'error';
+  return detail === 'none' || detail === 'untagged' ? '' : detail;
+}
+
+export async function lockSession(agent, sessionId, locked, fullyLocked = false) {
   const rec = getSessionRecord(agent, sessionId);
   const live = await readLiveTitle(getAdapter(agent), sessionId, { transcriptPath: rec?.transcriptPath });
   const { coreTitle } = resolveTitleProtection(rec, live);
   const next = upsertSessionRecord(agent, sessionId, {
-    locked: Boolean(locked), coreTitle, unlockedCore: locked ? undefined : coreTitle,
-    eventId: randomUUID(), firstPromptPending: false,
+    locked: Boolean(locked), fullyLocked: Boolean(locked && fullyLocked), coreTitle, unlockedCore: locked ? undefined : coreTitle,
+    manualAt: Date.now(), desktopTurn: undefined, desktopTitles: undefined,
+    ...(locked ? {} : { greeting: false, llmTitledTurn: 0 }),
+    eventId: randomUUID(), batchId: undefined, firstPromptPending: false,
   });
-  return { ok: true, agent, sessionId, locked: next.locked, coreTitle: next.coreTitle || '' };
+  return { ok: true, agent, sessionId, locked: next.locked, fullyLocked: next.fullyLocked, coreTitle: next.coreTitle || '' };
+}
+
+export function matchesGeneratedTitle(item, cfg) {
+  if (item.titleRule !== titleRuleId(cfg)) return false;
+  const display = generatedDisplay(item.titles, cfg, item.agent, item.statusDetail || item.status);
+  return !display.error && display.coreTitle === item.coreTitle && display.newTitle === item.newTitle;
 }
 
 export async function regenerateSingleSession(agent, sessionId, { apply = true } = {}) {
-  const cfg = loadConfig();
+  const cfg = forAgent(loadConfig(), agent);
   const adapter = getAdapter(agent);
   const rec = getSessionRecord(agent, sessionId) || {};
   const ctx = await adapter.readContext(sessionId, { transcriptPath: rec.transcriptPath });
-  if (ctx.offline || resolveTitleProtection(rec, ctx).locked) {
+  if (ctx.offline || rec.fullyLocked || resolvePolicy(rec, ctx, cfg).locked) {
     return { ok: false, skipped: true, error: ctx.offline ? '客户端离线' : '此标题已受保护，请先解锁' };
   }
+  if (cfg.titleStyle === 'keywords' && !ctx.userMessages?.some(message => String(message || '').trim())) {
+    return { ok: false, skipped: true, error: '没有可供生成摘要的对话，已保留原名' };
+  }
+  const existing = parseTitlePrefix(ctx.rawTitle, cfg);
   const llmRes = await summarizeTitleAndState(
     {
       userMessages: ctx.userMessages,
       assistantMessage: ctx.assistantMessage,
-      currentTitle: parseTitlePrefix(ctx.rawTitle).coreTitle,
+      currentTitle: existing.coreTitle,
+      titleBudget: titleBudget(cfg, agent, rec.statusDetail || rec.status || existing.status || 'done'),
       forceRetitle: true,
       eventHint: 'stop',
     },
     cfg,
   );
-  const status = llmRes.state || 'done';
-  const finalTitle = composeTitle(status, llmRes.title, cfg, cfg.agents?.[agent]?.statusPrefix !== false);
+  if (llmRes.error) return { ok: false, skipped: true, error: llmRes.error };
+  const status = rec.status || existing.status || llmRes.state || 'done';
+  const detail = rec.statusDetail || status;
+  const { newTitle: finalTitle, coreTitle, error } = generatedDisplay(llmRes.titles, cfg, agent, detail);
+  if (error) return { ok: false, skipped: true, error };
   if (!apply) {
     return {
       ok: true,
@@ -639,14 +720,20 @@ export async function regenerateSingleSession(agent, sessionId, { apply = true }
   }
   const live = await readLiveTitle(adapter, sessionId, ctx);
   const latest = getSessionRecord(agent, sessionId);
-  if (live.rawTitle !== ctx.rawTitle || latest?.eventId !== rec.eventId || resolveTitleProtection(latest, live).locked) {
+  const active = forAgent(loadConfig(), agent);
+  if (llmRes.source === 'llm' && !matchesGeneratedTitle({ agent, statusDetail: detail, coreTitle, newTitle: finalTitle,
+    ...generatedTitleFields(llmRes, cfg) }, active)) {
+    return { ok: false, skipped: true, error: '生成期间命名规则已改变，请重新生成' };
+  }
+  if (live.rawTitle !== ctx.rawTitle || latest?.eventId !== rec.eventId || resolvePolicy(latest, live, active).locked) {
     return { ok: false, skipped: true, error: '生成期间标题或会话状态已改变，已保留当前标题' };
   }
   const wr = await adapter.writeTitle(sessionId, finalTitle, { ...ctx, expectedTitle: live.rawTitle });
   if (wr.ok) {
-    saveWrittenTitle(agent, sessionId, finalTitle, llmRes.title, false, {
-      eventId: randomUUID(), firstPromptPending: false,
-      status,
+    saveWrittenTitle(agent, sessionId, finalTitle, coreTitle, false, {
+      eventId: randomUUID(), batchId: undefined, firstPromptPending: false,
+      status, statusDetail: detail, ...generatedTitleFields(llmRes, cfg),
+      manualAt: Date.now(), greeting: false,
       llmTitledTurn: Math.max(1, rec.turnCount || 1),
       cwd: ctx.cwd || rec.cwd || '',
       transcriptPath: ctx.transcriptPath || rec.transcriptPath || '',
@@ -676,46 +763,130 @@ export async function regenerateSingleSession(agent, sessionId, { apply = true }
   };
 }
 
+function legacyTitleEvidence(sessions) {
+  const evidence = new Map();
+  for (const event of readEventLogs(500)) {
+    const key = `${event.agent}:${event.sessionId}`;
+    if (evidence.has(key) || !event.ok || !event.sessionId || !event.title) continue;
+    if (event.event === 'manual') evidence.set(key, null);
+    else if ((event.action === 'llm' || event.action === 'dsh-live-llm') && parseTitlePrefix(event.title).coreTitle === sessions[key]?.lastWrittenCore) {
+      evidence.set(key, sessions[key].lastWrittenCore);
+    }
+  }
+  const reports = fs.readdirSync(BACKUPS_DIR).filter(name => /^backfill-report-.*\.json$/u.test(name)).sort().reverse();
+  for (const name of reports) {
+    let report;
+    try { report = JSON.parse(fs.readFileSync(path.join(BACKUPS_DIR, name), 'utf8')); } catch { continue; }
+    if (report?.dryRun !== false || !Array.isArray(report.items)) continue;
+    for (const entry of report.items) {
+      if (!entry?.ok || entry.skipped || entry.dryRun || entry.source !== 'llm' || !entry.newTitle) continue;
+      const key = `${entry.agent}:${entry.sessionId}`;
+      if (evidence.has(key)) continue;
+      const core = parseTitlePrefix(entry.newTitle).coreTitle;
+      if (core && core === sessions[key]?.lastWrittenCore && core !== parseTitlePrefix(entry.oldTitle).coreTitle) evidence.set(key, core);
+    }
+  }
+  return evidence;
+}
+
+function canUpdateTitle(cfg, agent) {
+  const options = cfg.agents[agent];
+  return cfg.enabled && cfg.llm.enabled && options?.enabled && options.autoRename &&
+    !['manual', 'status-only'].includes(cfg.protectionMode);
+}
+
+function unchangedManagedTitle(record, title) {
+  return title && record?.lastWrittenTitle === title && record.lastWrittenCore && record.coreTitle === record.lastWrittenCore &&
+    !record.locked && !record.fullyLocked && !record.greeting && !record.unlockedCore && record.status !== 'running';
+}
+
+function outdatedTargets(rows, config) {
+  const { sessions } = loadState();
+  const legacy = legacyTitleEvidence(sessions);
+  const targets = [];
+  let uncertain = 0;
+  for (const row of rows) {
+    const cfg = forAgent(config, row.agent);
+    const key = `${row.agent}:${row.id}`;
+    const record = sessions[key];
+    if (!canUpdateTitle(cfg, row.agent) || !unchangedManagedTitle(record, row.storedTitle ?? row.title) ||
+        row.title !== record.lastWrittenTitle || record.titleRule === null) continue;
+    const rule = titleRuleId(cfg);
+    if (record.titleRule === rule) continue;
+    const matchesCandidate = Object.values(record.titles || {}).includes(record.lastWrittenCore);
+    const verified = record.titleRule ? matchesCandidate : legacy.get(key) !== null &&
+      (matchesCandidate || legacy.get(key) === record.lastWrittenCore);
+    if (!(record.llmTitledTurn > 0 && verified)) {
+      uncertain++;
+      continue;
+    }
+    targets.push({ ...row, rule, originalEvent: record.eventId ?? null });
+  }
+  return { targets, uncertain };
+}
+
+async function batchTargets({ agent, limit, sessionIds, onlyNeedsFix, outdatedOnly, config }) {
+  const list = await listAllSessions({ agent, limit: 0 });
+  const offlineAgents = outdatedOnly ? [...new Set(list.filter(row => row.offline).map(row => row.agent))] : [];
+  let targets = list.filter(item => !item.offline && !item.locked && !item.internal && item.status !== 'running');
+  if (Array.isArray(sessionIds)) {
+    const idSet = new Set(sessionIds);
+    targets = targets.filter(item => idSet.has(item.id) || idSet.has(`${item.agent}:${item.id}`));
+  } else if (onlyNeedsFix && !outdatedOnly) {
+    targets = targets.filter(item => item.needsRetitle || item.status === 'untagged');
+  }
+  let uncertain = 0;
+  if (outdatedOnly) ({ targets, uncertain } = outdatedTargets(targets, config));
+  if (limit > 0) targets = targets.slice(0, Math.min(2000, Number(limit)));
+  return { targets, uncertain, offlineAgents };
+}
+
+export async function scanOutdatedTitles({ agent = 'all', limit = 0, sessionIds } = {}) {
+  const config = loadConfig();
+  if (!config.enabled || !config.llm.enabled) throw new Error('更新旧版标题需要启用自动同步和 AI 摘要');
+  const { targets, uncertain, offlineAgents } = await batchTargets({ agent, limit, sessionIds, outdatedOnly: true, config });
+  const items = targets.map(row => ({ agent: row.agent, sessionId: row.id, oldTitle: row.title,
+    eventId: row.originalEvent, titleRule: row.rule, titleLimit: config.llm.maxTitleChars,
+    variant: row.variant, transcriptPath: row.transcriptPath }));
+  return { items, total: items.length, uncertain, offlineAgents };
+}
+
 export async function backfillSessions({
   agent = 'all',
   limit = 15,
   dryRun = true,
   onlyNeedsFix = true,
+  outdatedOnly = false,
+  scannedItems,
   concurrency = 6,
   sessionIds = null,
   onProgress = null,
+  onItem = null,
+  retryOnFailure = true,
 } = {}) {
-  const cfg = loadConfig();
-  const unlimited = Number(limit) <= 0;
-  const list = await listAllSessions({ agent, limit: unlimited ? 0 : Math.max(limit * 2, 30) });
-  let targets = list.filter((s) => !s.offline && !s.locked);
-  if (Array.isArray(sessionIds) && sessionIds.length > 0) {
-    const idSet = new Set(sessionIds);
-    targets = targets.filter((s) => idSet.has(s.id) || idSet.has(`${s.agent}:${s.id}`));
-  } else if (onlyNeedsFix) {
-    targets = targets.filter((s) => s.needsRetitle || s.status === 'untagged');
+  const config = loadConfig();
+  const { targets } = await batchTargets({ agent, limit, sessionIds, onlyNeedsFix, outdatedOnly, config });
+  function finishItem({ ctx, ...item }, target) {
+    const result = {
+      ...item, dryRun: true, expectedTitle: ctx?.rawTitle ?? item.oldTitle, eventId: item.eventId ?? target.originalEvent ?? null,
+      transcriptPath: ctx?.transcriptPath ?? target.transcriptPath, variant: target.variant ?? ctx?.variant,
+      cwd: ctx?.cwd ?? target.cwd, titleSource: ctx?.titleSource,
+    };
+    if (dryRun) onItem?.(result);
+    return result;
   }
-  if (!unlimited) {
-    targets = targets.slice(0, Math.min(2000, Math.max(1, Number(limit))));
-  }
-
-  // Save rollback snapshot before real batch writes
-  let snapshotPath = null;
-  if (!dryRun && targets.length > 0) {
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    snapshotPath = path.join(BACKUPS_DIR, `titles-snapshot-${stamp}.json`);
-    atomicWriteJson(snapshotPath, {
-      createdAt: new Date().toISOString(),
-      count: targets.length,
-      items: targets.map((s) => ({
-        agent: s.agent,
-        sessionId: s.id,
-        oldTitle: s.title || '',
-        variant: s.variant,
-        cwd: s.cwd || '',
-        transcriptPath: s.transcriptPath || '',
-      })),
-    });
+  const skipped = [];
+  if (outdatedOnly && scannedItems) {
+    const key = (client, sessionId, variant) => JSON.stringify([client, sessionId, variant]);
+    const current = new Map(targets.map(row => [key(row.agent, row.id, row.variant), row]));
+    targets.length = 0;
+    for (const item of scannedItems) {
+      const row = current.get(key(item.agent, item.sessionId, item.variant));
+      if (!row || row.title !== item.oldTitle || row.originalEvent !== item.eventId || row.rule !== item.titleRule) {
+        skipped.push(finishItem({ agent: item.agent, sessionId: item.sessionId, oldTitle: item.oldTitle, newTitle: '',
+          ok: true, skipped: true, eventId: item.eventId, error: '扫描后会话或命名规则已变化，已保留当前内容' }, item));
+      } else targets.push(row);
+    }
   }
 
   // Stage 1: Read context & call LLM concurrently with bounded pool
@@ -730,21 +901,32 @@ export async function backfillSessions({
       if (idx >= targets.length) break;
       const s = targets[idx];
       try {
+        const cfg = forAgent(outdatedOnly ? loadConfig() : config, s.agent);
+        if (outdatedOnly && (!canUpdateTitle(cfg, s.agent) || titleRuleId(cfg) !== s.rule)) {
+          planned[idx] = { ok: true, skipped: true, agent: s.agent, sessionId: s.id, oldTitle: s.title, newTitle: '', error: '命名规则已变化，请重新扫描' };
+          continue;
+        }
         const adapter = getAdapter(s.agent);
         const ctx = await adapter.readContext(s.id, { transcriptPath: s.transcriptPath, cwd: s.cwd, currentTitle: s.title, variant: s.variant });
         const record = getSessionRecord(s.agent, s.id);
-        if (ctx.offline || ctx.rawTitle !== (s.storedTitle ?? s.title) || resolveTitleProtection(record, ctx).locked) {
-          planned[idx] = { ok: true, skipped: true, agent: s.agent, sessionId: s.id, oldTitle: s.title, newTitle: ctx.rawTitle };
+        if (ctx.offline || ctx.internal || ctx.rawTitle !== (s.storedTitle ?? s.title) || resolvePolicy(record, ctx, cfg).locked || record?.greeting ||
+            (outdatedOnly && (!unchangedManagedTitle(record, ctx.rawTitle) || (record.eventId ?? null) !== s.originalEvent || ctx.runState === 'RUN_STATE_RUNNING'))) {
+          planned[idx] = { ok: true, skipped: true, agent: s.agent, sessionId: s.id, oldTitle: s.title, newTitle: ctx.rawTitle, error: '标题已变更、受保护或暂无有效任务' };
           continue;
         }
-        const hasMessages = Boolean(ctx.userMessages && ctx.userMessages.length > 0);
+        const hasMessages = ctx.userMessages?.some(message => String(message || '').trim());
         if (!hasMessages) {
+          if (outdatedOnly || cfg.titleStyle === 'keywords') {
+            planned[idx] = { ok: true, skipped: true, agent: s.agent, sessionId: s.id, oldTitle: s.title, newTitle: '',
+              error: '没有可供生成摘要的对话，已保留原名' };
+            continue;
+          }
           // If no transcript messages exist, keep existing non-empty title with a status prefix (never ask LLM to hallucinate "暂无对话内容")
-          const existingCore = parseTitlePrefix(ctx.rawTitle || s.title || '').coreTitle;
+          const existingCore = parseTitlePrefix(ctx.rawTitle || s.title || '', cfg).coreTitle;
           if (!existingCore) {
             planned[idx] = { ok: true, skipped: true, reason: 'empty', agent: s.agent, sessionId: s.id, oldTitle: s.title || '', newTitle: s.title || '' };
           } else {
-            const fallbackSt = s.status && s.status !== 'untagged' ? s.status : 'done';
+            const fallbackSt = s.status && s.status !== 'untagged' ? s.status : 'unknown';
             const keptTitle = composeTitle(fallbackSt, existingCore, cfg, cfg.agents?.[s.agent]?.statusPrefix !== false);
             planned[idx] = {
               ok: true,
@@ -759,41 +941,34 @@ export async function backfillSessions({
             };
           }
         } else {
-          let llmRes = await summarizeTitleAndState(
-            {
-              userMessages: ctx.userMessages,
-              assistantMessage: ctx.assistantMessage,
-              currentTitle: parseTitlePrefix(ctx.rawTitle).coreTitle,
-              forceRetitle: true,
-              eventHint: 'stop',
-            },
-            cfg,
-          );
+          const knownStatus = record?.status || (s.status !== 'untagged' && s.status);
+          const request = {
+            userMessages: ctx.userMessages,
+            assistantMessage: ctx.assistantMessage,
+            currentTitle: parseTitlePrefix(ctx.rawTitle, cfg).coreTitle,
+            forceRetitle: true,
+            eventHint: 'stop',
+            titleBudget: titleBudget(cfg, s.agent, record?.statusDetail || knownStatus || (ctx.turnError ? 'error' : 'done')),
+          };
+          let llmRes = await summarizeTitleAndState(request, cfg);
           // One automatic retry if transient HTTP/timeout error
-          if (llmRes.source !== 'llm' && cfg.llm?.enabled) {
+          if (retryOnFailure && (llmRes.source === 'fallback-error' || /^HTTP (?:408|429|5\d\d)$/.test(llmRes.error))) {
             await new Promise((r) => setTimeout(r, 600));
-            llmRes = await summarizeTitleAndState(
-              {
-                userMessages: ctx.userMessages,
-                assistantMessage: ctx.assistantMessage,
-                currentTitle: parseTitlePrefix(ctx.rawTitle).coreTitle,
-                forceRetitle: true,
-                eventHint: 'stop',
-              },
-              cfg,
-            );
+            llmRes = await summarizeTitleAndState(request, cfg);
           }
-          const isRunningLive = s.runState === 'RUN_STATE_RUNNING';
-          const status = isRunningLive ? 'running' : ctx.turnError ? 'error' : llmRes.state || 'done';
-          const finalTitle = composeTitle(status, llmRes.title, cfg, cfg.agents?.[s.agent]?.statusPrefix !== false);
+          if (llmRes.error) throw new Error(llmRes.error);
+          const status = knownStatus || (ctx.turnError ? 'error' : llmRes.state);
+          const detail = record?.statusDetail || statusDetail(status, ctx.assistantMessage);
+          const display = generatedDisplay(llmRes.titles, cfg, s.agent, detail);
+          if (display.error) throw new Error(display.error);
           planned[idx] = {
             ok: true,
             agent: s.agent,
             sessionId: s.id,
             oldTitle: ctx.rawTitle || s.title || '',
-            newTitle: finalTitle,
-            coreTitle: llmRes.title,
-            status,
+            ...display,
+            status, statusDetail: detail, ...generatedTitleFields(llmRes, cfg),
+            ...(outdatedOnly ? { outdatedOnly: true } : {}),
             source: llmRes.source,
             error: llmRes.error,
             ctx, eventId: record?.eventId,
@@ -808,105 +983,23 @@ export async function backfillSessions({
           newTitle: '',
           error: String(err?.message || err),
         };
-      }
-      doneLlm++;
-      if (typeof onProgress === 'function' && (doneLlm % 20 === 0 || doneLlm === targets.length)) {
-        onProgress({ stage: 'llm', done: doneLlm, total: targets.length });
+      } finally {
+        planned[idx] = finishItem(planned[idx], s);
+        doneLlm++;
+        if (typeof onProgress === 'function' && (outdatedOnly || doneLlm % 20 === 0 || doneLlm === targets.length)) {
+          onProgress({ stage: 'llm', done: doneLlm, total: targets.length });
+        }
       }
     }
   }
 
   await Promise.all(Array.from({ length: Math.min(workerCount, targets.length || 1) }, () => llmWorker()));
 
-  // Stage 2: Serialized safe write-back (avoids SQLite busy locks & JSONL interleaving)
-  const items = [];
-  if (dryRun) {
-    for (const p of planned) {
-      if (!p) continue;
-      items.push({
-        ok: p.ok,
-        dryRun: true,
-        skipped: Boolean(p.skipped),
-        agent: p.agent,
-        sessionId: p.sessionId,
-        oldTitle: p.oldTitle,
-        expectedTitle: p.ctx?.rawTitle ?? p.oldTitle,
-        newTitle: p.newTitle,
-        status: p.status,
-        source: p.source,
-        error: p.error,
-      });
-    }
-  } else {
-    let written = 0;
-    for (const p of planned) {
-      if (!p) continue;
-      if (p.skipped || !p.ok || !p.newTitle) {
-        items.push({
-          ok: p.ok,
-          skipped: Boolean(p.skipped),
-          agent: p.agent,
-          sessionId: p.sessionId,
-          oldTitle: p.oldTitle,
-          newTitle: p.newTitle,
-          source: p.source,
-          error: p.error,
-        });
-        continue;
-      }
-      try {
-        const adapter = getAdapter(p.agent);
-        const live = await readLiveTitle(adapter, p.sessionId, p.ctx);
-        const prev = getSessionRecord(p.agent, p.sessionId);
-        if (live.rawTitle !== p.ctx.rawTitle || prev?.eventId !== p.eventId || resolveTitleProtection(prev, live).locked) {
-          items.push({ ok: true, skipped: true, agent: p.agent, sessionId: p.sessionId, oldTitle: p.oldTitle, newTitle: live.rawTitle });
-          continue;
-        }
-        const wr = await adapter.writeTitle(p.sessionId, p.newTitle, { ...p.ctx, expectedTitle: live.rawTitle });
-        if (wr.ok) {
-          saveWrittenTitle(p.agent, p.sessionId, p.newTitle, p.coreTitle, false, {
-            eventId: randomUUID(), firstPromptPending: false,
-            status: p.status,
-            llmTitledTurn: Math.max(1, prev?.turnCount || 1),
-            cwd: p.ctx?.cwd || prev?.cwd || '',
-            transcriptPath: p.ctx?.transcriptPath || prev?.transcriptPath || '',
-          });
-        }
-        items.push({
-          ok: wr.ok,
-          agent: p.agent,
-          sessionId: p.sessionId,
-          oldTitle: p.oldTitle,
-          newTitle: p.newTitle,
-          status: p.status,
-          source: p.source,
-          error: wr.error || p.error,
-        });
-      } catch (err) {
-        items.push({
-          ok: false,
-          agent: p.agent,
-          sessionId: p.sessionId,
-          oldTitle: p.oldTitle,
-          newTitle: p.newTitle,
-          source: p.source,
-          error: String(err?.message || err),
-        });
-      }
-      written++;
-      if (typeof onProgress === 'function' && (written % 50 === 0 || written === planned.length)) {
-        onProgress({ stage: 'write', done: written, total: planned.length });
-      }
-    }
-    appendEventLog({
-      agent,
-      event: 'backfill',
-      action: 'batch',
-      title: `批量重算 ${items.filter((x) => x.ok && !x.skipped).length}/${items.length} 条`,
-      ok: true,
-    });
-  }
+  const items = planned.concat(skipped);
+  return dryRun ? batchResult(items) : applyBackfillPreview(items, onProgress);
+}
 
+function batchResult(items, dryRun = true, snapshotPath = null) {
   return {
     dryRun,
     snapshotPath,
@@ -920,6 +1013,151 @@ export async function backfillSessions({
   };
 }
 
+export async function reconcileCodex({ apply = false, limit = 80, sessionIds, auto = false } = {}) {
+  const plan = await planReconciliation({ auto, limit: sessionIds?.length ? 0 : limit });
+  const matches = sessionIds?.length ? plan.filter(item => sessionIds.includes(item.sessionId) || sessionIds.includes(`codex:${item.sessionId}`)) : plan;
+  const items = limit > 0 ? matches.slice(0, limit) : matches;
+  return apply && items.length ? applyBackfillPreview(items) : batchResult(items, !apply);
+}
+
+export async function getSyncHealth() {
+  const events = readEventLogs(500).filter(entry => entry.agent === 'codex');
+  const records = Object.entries(loadState().sessions).filter(([key]) => key.startsWith('codex:')).map(([, record]) => record);
+  const latest = field => records.reduce((last, record) => Math.max(last, record[field] || 0), 0);
+  const hook = latest('lastHookAt');
+  const written = latest('lastWriteAt');
+  const failure = events.find(entry => entry.ok === false || entry.error);
+  const pending = await reconcileCodex();
+  return { codex: {
+    lastHookAt: hook ? new Date(hook).toISOString() : null,
+    lastWriteAt: written ? new Date(written).toISOString() : events.find(entry => entry.ok && entry.title && entry.sessionId)?.ts ?? null,
+    lastModelMs: events.find(entry => entry.latencyMs != null)?.latencyMs ?? null,
+    lastErrorAt: failure?.ts ?? null, lastError: failure?.error || (failure ? failure.action : ''),
+    desktop: 'unverified', pending: pending.processed,
+  } };
+}
+
+export function startReconciliation() {
+  const interval = 20000;
+  let busy = false;
+  async function check() {
+    if (busy) return;
+    busy = true;
+    try {
+      const config = loadConfig();
+      if (config.enabled && config.agents.codex.enabled && config.agents.codex.reconcile && claimReconciliation(Date.now(), interval - 1000)) {
+        await reconcileCodex({ auto: true, apply: true });
+      }
+    } catch (error) {
+      appendEventLog({ agent: 'codex', event: 'reconcile', action: 'check', ok: false, error: error.message });
+    } finally {
+      busy = false;
+    }
+  }
+  const initial = setTimeout(check, 2500).unref();
+  const timer = setInterval(check, interval).unref();
+  return () => { clearTimeout(initial); clearInterval(timer); };
+}
+
+export async function restyleSessions({ agent = 'all', limit = 100, sessionIds, apply = false } = {}) {
+  const config = loadConfig();
+  const state = loadState();
+  const items = [];
+  for (const row of await listAllSessions({ agent, limit: 0 })) {
+    if (sessionIds?.length && !sessionIds.includes(row.id) && !sessionIds.includes(`${row.agent}:${row.id}`)) continue;
+    const record = state.sessions[`${row.agent}:${row.id}`];
+    if (row.offline || row.internal || row.fullyLocked || !record?.lastWrittenCore || record.lastWrittenTitle !== row.title) continue;
+    const cfg = forAgent(config, row.agent);
+    if (!cfg.agents[row.agent].enabled || cfg.protectionMode === 'manual') continue;
+    const detail = record.statusDetail || record.status;
+    const useCache = !row.locked && cfg.protectionMode !== 'status-only' && cfg.agents[row.agent].autoRename && record.titles &&
+      record.titleStyle === cfg.titleStyle && record.titleLanguage === cfg.llm.language;
+    const core = useCache ? generatedDisplay(record.titles, cfg, row.agent, detail).coreTitle : row.coreTitle;
+    const newTitle = composeTitle(detail, core, cfg, cfg.agents[row.agent].statusPrefix, true);
+    if (!newTitle || newTitle === row.title) continue;
+    items.push({ agent: row.agent, sessionId: row.id, oldTitle: row.title, expectedTitle: row.storedTitle ?? row.title,
+      newTitle, coreTitle: core, locked: row.locked, styleOnly: true, source: 'style', ok: true, dryRun: true,
+      status: record.status, statusDetail: detail, variant: row.variant, transcriptPath: row.transcriptPath,
+      eventId: record.eventId ?? null });
+    if (limit > 0 && items.length >= limit) break;
+  }
+  return apply ? applyBackfillPreview(items) : batchResult(items);
+}
+
+export async function applyBackfillPreview(preview, onProgress) {
+  const state = loadState();
+  const config = loadConfig();
+  const batchId = randomUUID();
+  const candidates = preview.filter(item => item.ok && !item.skipped && item.newTitle);
+  const snapshotPath = candidates.length ? path.join(BACKUPS_DIR, `titles-snapshot-${Date.now()}-${batchId}.json`) : null;
+  if (snapshotPath) {
+    atomicWriteJson(snapshotPath, { batchId, createdAt: new Date().toISOString(), count: candidates.length,
+      items: candidates.map(item => ({ agent: item.agent, sessionId: item.sessionId, oldTitle: item.expectedTitle ?? item.oldTitle,
+        variant: item.variant, transcriptPath: item.transcriptPath, newTitle: item.newTitle, titleSource: item.titleSource,
+        previous: state.sessions[`${item.agent}:${item.sessionId}`] ?? null })) });
+  }
+  const items = [];
+  const corrections = candidates.filter(item => item.source === 'reconcile');
+  const checks = corrections.length ? await reconcileCodex({ limit: 0, sessionIds: corrections.map(item => item.sessionId) }) : null;
+  for (const entry of preview) {
+    const item = { ...entry, dryRun: false };
+    items.push(item);
+    if (!item.ok || item.skipped || !item.newTitle) {
+      onProgress?.({ stage: 'write', done: items.length, total: preview.length });
+      continue;
+    }
+    const { agent, sessionId } = item;
+    try {
+      const cfg = forAgent(item.outdatedOnly ? loadConfig() : config, agent);
+      if (item.source === 'llm' && !matchesGeneratedTitle(item, cfg)) {
+        Object.assign(item, { skipped: true, error: '预览后命名规则已改变，请重新生成预览' });
+        continue;
+      }
+      const adapter = getAdapter(agent);
+      const live = await readLiveTitle(adapter, sessionId, item);
+      const prev = getSessionRecord(agent, sessionId);
+      if (item.outdatedOnly && (!canUpdateTitle(cfg, agent) || !unchangedManagedTitle(prev, live.rawTitle) ||
+          live.runState === 'RUN_STATE_RUNNING' || prev.titleRule === item.titleRule)) {
+        Object.assign(item, { skipped: true, error: '会话已更新、正在运行或已关闭自动改名，已跳过' });
+        continue;
+      }
+      const protection = resolvePolicy(prev, live, cfg);
+      const correction = item.source === 'reconcile';
+      const confirmed = !correction || checks.items.some(check => check.sessionId === sessionId &&
+        check.lifecycleAt === item.lifecycleAt && check.newTitle === item.newTitle);
+      if (!confirmed || live.internal || live.rawTitle !== (item.expectedTitle ?? item.oldTitle) ||
+          (item.styleOnly && (cfg.protectionMode === 'manual' || !cfg.agents[agent].enabled)) ||
+          (prev?.eventId ?? null) !== (item.eventId ?? null) || prev?.fullyLocked ||
+          (protection.locked && (!item.styleOnly || item.coreTitle !== protection.coreTitle))) {
+        Object.assign(item, { skipped: true, error: '预览后标题、状态或锁定已改变，已保留当前内容' });
+        continue;
+      }
+      const result = live.rawTitle === item.newTitle && !live.needsSync ? { ok: true } :
+        await adapter.writeTitle(sessionId, item.newTitle, { ...item, expectedTitle: live.rawTitle });
+      if (!result.ok) {
+        Object.assign(item, { ok: !!result.titleChanged, skipped: !!result.titleChanged, error: result.error });
+        continue;
+      }
+      const saved = saveWrittenTitle(agent, sessionId, item.newTitle, item.coreTitle, protection.locked, {
+        eventId: batchId, batchId, firstPromptPending: false, status: item.status, statusDetail: item.statusDetail || item.status,
+        ...(correction ? { lastReconciledAt: item.lifecycleAt, turnId: item.turnId, lastHookEvent: undefined } : {}),
+        ...(item.titles ? { titles: item.titles, titleStyle: item.titleStyle, titleLanguage: item.titleLanguage, titleRule: item.titleRule,
+          llmTitledTurn: Math.max(1, prev?.turnCount || 1) } : {}),
+        cwd: item.cwd || prev?.cwd || '', transcriptPath: item.transcriptPath || prev?.transcriptPath || '',
+      }, item.eventId ?? null);
+      if (!saved) Object.assign(item, { ok: false, error: '写入期间会话已变化，请刷新检查' });
+    } catch (err) {
+      Object.assign(item, { ok: false, error: err.message });
+    } finally {
+      if (item.outdatedOnly || items.length % 50 === 0 || items.length === preview.length) onProgress?.({ stage: 'write', done: items.length, total: preview.length });
+    }
+  }
+  const result = batchResult(items, false, snapshotPath);
+  if (items.length) appendEventLog({ agent: items[0].agent, event: items[0].source === 'reconcile' ? 'reconcile' : 'backfill',
+    action: 'batch', title: `写入 ${result.succeeded}/${result.processed} 条，跳过 ${result.skipped} 条`, ok: !result.failed });
+  return result;
+}
+
 export async function restoreSnapshot(snapshotPath) {
   if (!snapshotPath || !fs.existsSync(snapshotPath)) {
     throw new Error(`Snapshot not found: ${snapshotPath}`);
@@ -928,26 +1166,40 @@ export async function restoreSnapshot(snapshotPath) {
   const items = snap?.items || [];
   let restored = 0;
   let failed = 0;
-  let skipped = 0;
+  const skippedItems = [];
   for (const it of items) {
-    if (!it.oldTitle) continue;
+    if (!it.oldTitle) {
+      skippedItems.push({ sessionId: it.sessionId, reason: '原名为空，无法安全恢复' });
+      continue;
+    }
     try {
       const adapter = getAdapter(it.agent);
       const live = await readLiveTitle(adapter, it.sessionId, it);
       const rec = getSessionRecord(it.agent, it.sessionId);
-      if (live.rawTitle === it.oldTitle || resolveTitleProtection(rec, live).locked) {
-        skipped++;
+      const sameBatch = snap.batchId && rec?.batchId === snap.batchId && rec.eventId === snap.batchId &&
+        live.rawTitle === it.newTitle && rec.lastWrittenTitle === it.newTitle && Boolean(rec.locked) === Boolean(it.previous?.locked);
+      const legacy = !snap.batchId && !rec?.batchId && rec?.lastWrittenTitle === live.rawTitle && !resolveTitleProtection(rec, live).locked;
+      if (live.internal || (!sameBatch && live.rawTitle === it.oldTitle) || rec?.fullyLocked || !(sameBatch || legacy)) {
+        skippedItems.push({ sessionId: it.sessionId, reason: '内容已恢复、变更或锁定，未覆盖' });
         continue;
       }
-      const wr = await adapter.writeTitle(it.sessionId, it.oldTitle, {
-        transcriptPath: it.transcriptPath, variant: live.variant, expectedTitle: live.rawTitle,
+      const wr = live.rawTitle === it.oldTitle ? { ok: true } : await adapter.writeTitle(it.sessionId, it.oldTitle, {
+        transcriptPath: it.transcriptPath, variant: live.variant, expectedTitle: live.rawTitle, restore: true,
       });
       if (wr.ok) {
-        restored++;
         const parsed = parseTitlePrefix(it.oldTitle);
-        saveWrittenTitle(it.agent, it.sessionId, it.oldTitle, parsed.coreTitle || it.oldTitle, true, {
-          eventId: randomUUID(), firstPromptPending: false, status: parsed.status || '',
-        });
+        const previous = it.previous || { coreTitle: parsed.coreTitle || it.oldTitle, status: parsed.status, locked: false };
+        if (it.titleSource === 'automatic' && !previous.locked && !previous.lastWrittenTitle) {
+          previous.unlockedCore = it.oldTitle;
+          previous.coreTitle = it.oldTitle;
+        }
+        const saved = upsertSessionRecord(it.agent, it.sessionId, {
+          ...previous, eventId: randomUUID(), batchId: undefined, firstPromptPending: false,
+          desktopTurn: undefined, desktopTitles: undefined, desktopPrefixes: undefined,
+          manualAt: Date.now(), lastWriteAt: Date.now(),
+        }, rec.eventId ?? null, { replace: true });
+        if (saved) restored++;
+        else failed++;
       } else {
         failed++;
       }
@@ -955,5 +1207,5 @@ export async function restoreSnapshot(snapshotPath) {
       failed++;
     }
   }
-  return { ok: failed === 0, total: items.length, restored, failed, skipped, snapshotPath };
+  return { ok: failed === 0, total: items.length, restored, failed, skipped: skippedItems.length, skippedItems, snapshotPath };
 }

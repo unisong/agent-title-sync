@@ -1,0 +1,431 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import { createHash } from 'node:crypto';
+
+const temporary = fs.realpathSync(os.tmpdir());
+const home = fs.mkdtempSync(path.join(temporary, 'ats-web-'));
+const previous = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+Object.assign(process.env, { HOME: home, USERPROFILE: home });
+const config = await import('../src/config.mjs');
+assert.equal(path.dirname(config.DATA_DIR), home);
+config.saveConfig({ agents: { codex: { reconcile: false } } });
+const { ADAPTERS } = await import('../src/adapters/index.mjs');
+const { startWebUi } = await import('../src/web-ui.mjs');
+const { previewStyle } = await import('../src/web-settings.mjs');
+const { url, server } = await startWebUi({ port: '0', openBrowser: false });
+
+test.after(async () => {
+  await new Promise(resolve => server.close(resolve));
+  for (const [key, value] of Object.entries(previous)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  assert.equal(path.dirname(fs.realpathSync(home)), temporary);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+async function api(route, body, expected = 200) {
+  const options = body ? { method: 'POST', body: JSON.stringify(body) } : {};
+  const response = await fetch(url + '/api/' + route, { ...options, signal: AbortSignal.timeout(5000) });
+  const result = await response.json();
+  assert.equal(response.status, expected, result.error);
+  return result;
+}
+
+test('version endpoint reports the running build and the current local sources', async () => {
+  const { running, disk } = await api('version');
+  const manifest = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(running.version, manifest.version);
+  assert.match(running.fingerprint, /^[a-f0-9]{10}$/);
+  assert.deepEqual(disk, running);
+});
+
+test('only legacy default title limits migrate to 60 and explicit settings survive a reload', async context => {
+  const original = config.loadConfig();
+  context.after(() => config.saveConfig(original));
+  assert.equal(config.defaultConfig().llm.maxTitleChars, 60);
+  for (const limit of [8, 18, 22, 28, 80]) {
+    config.atomicWriteJson(config.CONFIG_PATH, { ...original, version: 1, llm: { ...original.llm, maxTitleChars: limit } });
+    const migrated = (await api('config')).config;
+    assert.equal(migrated.version, 2);
+    assert.equal(migrated.llm.maxTitleChars, [22, 28].includes(limit) ? 60 : limit);
+  }
+  for (const maxTitleChars of [22, 28]) {
+    await api('config', { llm: { maxTitleChars } });
+    const saved = (await api('config')).config;
+    assert.equal(saved.version, 2);
+    assert.equal(saved.llm.maxTitleChars, maxTitleChars);
+  }
+});
+
+test('web settings preview uses client overrides without persisting them or exposing the model key', async () => {
+  const html = await (await fetch(url, { signal: AbortSignal.timeout(5000) })).text();
+  assert.doesNotThrow(() => new vm.Script(html.match(/<script>([\s\S]+?)<\/script>/)[1]));
+  assert.match(html, /id="cfgMaxChars"[^>]*min="8"[^>]*max="80"[^>]*value="60"/);
+  config.saveConfig({ llm: { apiKey: 'test-key' } });
+  const data = await api('config');
+  assert.equal(Object.hasOwn(data.config.llm, 'apiKey'), false);
+  const settings = data.config;
+  settings.prefixStyle = 'custom';
+  settings.prefixes = { running: '忙', review: '验', done: '' };
+  settings.agents.codex.prefixPosition = 'suffix';
+  settings.agents.codex.titleLength = 'short';
+  const { rows } = await api('style-preview', { config: settings, agent: 'codex' });
+  assert.match(rows[0].title, / 忙$/);
+  assert.match(rows.find(row => row.status === 'review').title, / 验$/);
+  assert.equal(rows.find(row => row.status === 'done').title, rows[0].title.slice(0, -2));
+  assert.ok(rows.find(row => row.status === 'locked').title.includes('【Atlas】  v2.3  联调记录'));
+  const globalPreview = previewStyle(settings, 'all');
+  assert.match(globalPreview.rows[0].title, /^忙 /);
+  assert.notEqual(config.loadConfig().prefixStyle, 'custom');
+  const saved = await api('config', { llm: { maxTitleChars: 18 }, agents: { codex: { reconcile: false } } });
+  assert.equal(saved.config.agents.codex.reconcile, false);
+  assert.equal(Object.hasOwn(saved.config.llm, 'apiKey'), false);
+  assert.equal(config.loadConfig().llm.apiKey, 'test-key');
+});
+
+test('unavailable hook targets are not reported as successfully installed', async () => {
+  const result = await api('hooks', { agent: 'cursor', action: 'install' });
+  assert.equal(result.ok, false);
+  assert.ok(result.result.cursor.skipped);
+});
+
+test('keyword previews inherit the saved style and include progress and spaces in the title limit', async () => {
+  const settings = config.defaultConfig();
+  settings.titleStyle = 'keywords';
+  settings.prefixStyle = 'focus';
+  for (const [length, summary] of Object.entries({ short: '排查超时', standard: '修复连接池超时', detailed: '排查连接池超时并优化断线重连' })) {
+    settings.agents.codex.titleLength = length;
+    const { rows } = await api('style-preview', { config: settings, agent: 'codex' });
+    const title = '数据库 · ' + summary;
+    assert.equal(rows.find(row => row.status === 'running').title, '⏳ ' + title);
+    for (const status of ['done', 'interrupted', 'unknown']) assert.equal(rows.find(row => row.status === status).title, title);
+  }
+  settings.llm.maxTitleChars = 8;
+  const graphemes = new Intl.Segmenter('zh', { granularity: 'grapheme' });
+  for (const position of ['prefix', 'suffix']) {
+    settings.agents.codex.prefixPosition = position;
+    const { rows } = previewStyle(settings, 'codex');
+    for (const row of rows.slice(0, 8)) {
+      assert.match(row.title, / · /);
+      assert.ok([...graphemes.segment(row.title)].length <= 8, row.title);
+    }
+    assert.match(rows.find(row => row.status === 'waiting').title, position === 'prefix' ? /^⏸️ / : / ⏸️$/);
+    assert.ok(rows.find(row => row.status === 'locked').title.includes('【Atlas】  v2.3  联调记录'));
+  }
+  settings.agents.codex.titleStyle = 'topic';
+  assert.doesNotMatch(previewStyle(settings, 'codex').rows[0].title, / · /);
+  assert.equal(config.loadConfig().titleStyle, 'topic');
+});
+
+test('session pages, full locks and preview snapshots only affect selected sessions', async context => {
+  const original = ADAPTERS.codex;
+  context.after(() => { ADAPTERS.codex = original; });
+  const entries = ['alpha', 'bravo', 'charlie', 'child'].map((id, index) => ({
+    agent: 'codex', id, title: '✅ ' + id, internal: id === 'child', updatedAt: 100 - index,
+  }));
+  for (const entry of entries) {
+    config.upsertSessionRecord('codex', entry.id, { lastWrittenTitle: entry.title, lastWrittenCore: entry.id,
+      status: 'done', coreTitle: entry.id, locked: false });
+  }
+  ADAPTERS.codex = {
+    listSessions: async ({ limit, includeInternal }) => entries.filter(row => !row.internal || includeInternal).slice(0, limit),
+    readTitle: async id => ({ rawTitle: entries.find(row => row.id === id).title }),
+    writeTitle: async (id, title) => {
+      entries.find(row => row.id === id).title = title;
+      return { ok: true };
+    },
+  };
+  const first = await api('sessions?agent=codex&limit=2');
+  assert.equal(first.sessions.length, 2);
+  assert.equal(first.hasMore, true);
+  const last = await api('sessions?agent=codex&limit=2&offset=2');
+  assert.deepEqual(last.sessions.map(row => row.id), ['charlie']);
+  assert.equal(last.hasMore, false);
+  assert.equal((await api('sessions?agent=codex&includeInternal=true')).sessions.length, 4);
+  await api('sessions/lock', { agent: 'codex', sessionId: 'bravo', locked: true, fullyLocked: true });
+  assert.equal(config.getSessionRecord('codex', 'bravo').fullyLocked, true);
+  await api('config', { prefixPosition: 'suffix' });
+  const preview = await api('restyle', { agent: 'codex', limit: 10 });
+  assert.deepEqual(preview.items.map(row => row.sessionId), ['alpha', 'charlie']);
+  assert.equal(entries[0].title, '✅ alpha');
+  const selection = { previewId: preview.previewId, indices: [0, 0] };
+  await api('apply-preview', { ...selection, indices: [100] }, 400);
+  const applied = await api('apply-preview', selection);
+  assert.equal(applied.succeeded, 1);
+  assert.equal(entries[0].title, 'alpha ✅');
+  assert.equal(entries[2].title, '✅ charlie');
+  await api('apply-preview', selection, 409);
+  await api('restore', { snapshotPath: applied.snapshotPath }, 409);
+  const restored = await api('restore', { snapshotId: applied.snapshotId });
+  assert.equal(restored.restored, 1);
+  assert.equal(entries[0].title, '✅ alpha');
+  await api('restore', { snapshotId: applied.snapshotId }, 409);
+  const stale = await api('restyle', { agent: 'codex', limit: 10 });
+  const index = stale.items.findIndex(item => item.sessionId === 'charlie');
+  assert.ok(index >= 0);
+  entries[2].title = 'FPGA';
+  const conflict = await api('apply-preview', { previewId: stale.previewId, indices: [index] });
+  assert.equal(conflict.succeeded, 0);
+  assert.equal(conflict.skipped, 1);
+  assert.ok(conflict.items[0].error);
+  assert.equal(entries[2].title, 'FPGA');
+});
+
+function mockOutdated(context, entries) {
+  const original = ADAPTERS.codex;
+  const settings = config.loadConfig();
+  context.after(() => { ADAPTERS.codex = original; config.saveConfig(settings); });
+  const names = new Map(entries);
+  const report = [...names].map(([sessionId, newTitle]) => {
+    const coreTitle = newTitle.slice(2);
+    config.upsertSessionRecord('codex', sessionId, { lastWrittenTitle: newTitle, lastWrittenCore: coreTitle, coreTitle,
+      status: 'done', turnCount: 1, llmTitledTurn: 1 });
+    return { agent: 'codex', sessionId, ok: true, oldTitle: 'Original title', newTitle, source: 'llm' };
+  });
+  config.updateConfig({ titleStyle: 'keywords', prefixPosition: 'prefix', llm: { enabled: true, apiKey: '', baseUrl: 'https://mock.invalid' } });
+  config.atomicWriteJson(path.join(config.BACKUPS_DIR, 'backfill-report-test.json'), { dryRun: false, items: report });
+  const model = { calls: 0, fail: false };
+  const originalFetch = globalThis.fetch;
+  context.mock.method(globalThis, 'fetch', async (request, options) => {
+    if (!String(request).startsWith('https://mock.invalid/')) return originalFetch(request, options);
+    model.calls++;
+    if (model.fail) return new Response(null, { status: 503 });
+    const content = JSON.stringify({ keepTitle: false, state: 'done', keyword: '数据库',
+      summaries: { short: '查超时', standard: '修复连接池超时', detailed: '排查超时并优化断线重连' } });
+    return Response.json({ choices: [{ message: { content } }] });
+  });
+  ADAPTERS.codex = {
+    listSessions: async () => [...names].map(([id, title]) => ({ agent: 'codex', id, title })),
+    readContext: async id => ({ rawTitle: names.get(id), userMessages: ['修复数据库连接池超时'] }),
+    writeTitle: async (id, title) => { names.set(id, title); return { ok: true }; },
+  };
+  const scan = () => api('outdated', { agent: 'codex' });
+  return { names, model, scan };
+}
+
+test('outdated scan pins proven legacy titles, reuses remaining previews and rolls back same-name updates', async context => {
+  const { names, model, scan } = mockOutdated(context, [
+    ['legacy', '✅ 旧版会话标题'], ['edited', '✅ 手写标题'], ['same', '✅ 数据库 · 修复连接池超时'],
+  ]);
+  config.appendEventLog({ agent: 'codex', sessionId: 'edited', event: 'manual', action: 'rename', ok: true, title: names.get('edited') });
+  const initial = await scan();
+  assert.deepEqual(initial.items.map(row => row.sessionId), ['legacy', 'same']);
+  const duplicate = await scan();
+  assert.equal(model.calls, 0);
+  const preview = await api('outdated', { scanId: initial.scanId, action: 'preview' });
+  assert.equal(model.calls, 2);
+  assert.equal(names.get('legacy'), '✅ 旧版会话标题');
+  await api('outdated', { scanId: initial.scanId, action: 'apply' }, 409);
+  await api('outdated', { scanId: duplicate.scanId, action: 'preview' }, 409);
+  await api('outdated', { scanId: duplicate.scanId, action: 'apply' }, 409);
+  const result = await api('apply-preview', { previewId: preview.previewId, indices: [0] });
+  assert.equal(result.succeeded, 1);
+  assert.equal(model.calls, 2);
+  assert.equal(names.get('legacy'), '✅ 数据库 · 修复连接池超时');
+  const remaining = await scan();
+  assert.equal(remaining.total, 1);
+  assert.equal(remaining.items[0].newTitle, preview.items[1].newTitle);
+  await api('outdated', { scanId: remaining.scanId, action: 'apply' }, 409);
+  const update = await api('apply-preview', { previewId: remaining.previewId, indices: [0] });
+  assert.equal(update.succeeded, 1);
+  assert.equal(model.calls, 2);
+  assert.equal((await scan()).total, 0);
+  assert.equal((await api('restore', { snapshotId: update.snapshotId })).restored, 1);
+  assert.equal((await scan()).total, 1);
+  assert.equal((await api('restore', { snapshotId: result.snapshotId })).restored, 1);
+  names.set('legacy', '✅ 我重新命名了');
+  const changed = await scan();
+  assert.equal(changed.total, 1);
+  names.set('same', '保留手动改名');
+  assert.equal(changed.items[0].stale, true);
+  await api('outdated', { scanId: changed.scanId, action: 'apply' }, 409);
+  assert.equal(model.calls, 2);
+  assert.equal(names.get('same'), '保留手动改名');
+  assert.equal(names.get('edited'), '✅ 手写标题');
+});
+
+test('outdated scans merge pending and failed items, retry only failures and restore selectable previews', async context => {
+  const { names, model, scan } = mockOutdated(context, [['first', '✅ 早期会话'], ['later', '✅ 新增会话']]);
+  const addedTitle = names.get('later');
+  names.delete('later');
+  const initial = await scan();
+  assert.equal(initial.items[0].pending, true);
+  assert.equal(model.calls, 0);
+  model.fail = true;
+  const failed = await api('outdated', { scanId: initial.scanId, action: 'preview' });
+  assert.equal(model.calls, 1);
+  assert.equal(failed.items[0].ok, false);
+  assert.match(failed.items[0].error, /503/);
+
+  names.set('later', addedTitle);
+  model.fail = false;
+  const mixed = await scan();
+  assert.equal(model.calls, 1);
+  assert.equal(mixed.items.find(row => row.sessionId === 'first').ok, false);
+  assert.equal(mixed.items.find(row => row.sessionId === 'later').pending, true);
+  await api('outdated', { scanId: mixed.scanId, action: 'preview' });
+  const retryable = await scan();
+  assert.equal(model.calls, 2);
+  assert.equal(retryable.items.find(row => row.sessionId === 'first').ok, false);
+  const candidate = retryable.items.find(row => row.sessionId === 'later');
+  assert.equal(candidate.ok, true);
+  assert.ok(candidate.newTitle);
+  await api('outdated', { scanId: retryable.scanId, action: 'retry' });
+  const ready = await scan();
+  assert.equal(model.calls, 3);
+  assert.ok(ready.items.every(row => row.ok && row.newTitle && !row.skipped));
+  assert.ok(ready.previewId);
+  const selected = ready.items.findIndex(row => row.sessionId === 'later');
+  const applied = await api('apply-preview', { previewId: ready.previewId, indices: [selected] });
+  assert.equal(applied.succeeded, 1);
+  assert.equal(names.get('later'), candidate.newTitle);
+  assert.equal(names.get('first'), '✅ 早期会话');
+  const remaining = await scan();
+  assert.deepEqual(remaining.items.map(row => row.sessionId), ['first']);
+  assert.ok(remaining.previewId);
+  assert.equal((await api('apply-preview', { previewId: remaining.previewId, indices: [0] })).succeeded, 1);
+  assert.equal((await scan()).total, 0);
+  assert.equal(model.calls, 3);
+});
+
+test('outdated regeneration retains a successful preview on failure only while its rules still match', async context => {
+  const { names, model, scan } = mockOutdated(context, [['rules', '✅ 规则调整前的会话']]);
+  const original = await api('outdated', { scanId: (await scan()).scanId, action: 'preview' });
+  assert.ok(original.items[0].newTitle);
+  assert.equal(model.calls, 1);
+  model.fail = true;
+  await api('outdated', { scanId: (await scan()).scanId, action: 'regenerate' });
+  const retained = await scan();
+  assert.equal(model.calls, 2);
+  assert.equal(retained.items[0].ok, true);
+  assert.equal(retained.items[0].newTitle, original.items[0].newTitle);
+  assert.match(retained.items[0].lastError, /503/);
+  assert.ok(retained.previewId);
+
+  await api('config', { llm: { customInstruction: '保留项目代号' } });
+  await api('apply-preview', { previewId: retained.previewId, indices: [0] }, 409);
+  const stale = await scan();
+  assert.equal(stale.items[0].stale, true);
+  assert.equal(stale.items[0].skipped, true);
+  assert.equal(model.calls, 2);
+  const failed = await api('outdated', { scanId: stale.scanId, action: 'regenerate' });
+  assert.equal(model.calls, 3);
+  assert.equal(failed.items[0].ok, false);
+  assert.match(failed.items[0].error, /503/);
+  assert.ok(!failed.previewId);
+  assert.equal((await scan()).items[0].ok, false);
+  await api('config', { llm: { customInstruction: '' } });
+  const recovered = await scan();
+  assert.equal(recovered.items[0].newTitle, original.items[0].newTitle);
+  assert.ok(recovered.previewId);
+  assert.equal(model.calls, 3);
+  assert.equal(names.get('rules'), '✅ 规则调整前的会话');
+});
+
+test('one skipped session does not block retrying other failures in the same preview', async context => {
+  const { model, scan } = mockOutdated(context, [['missing', '✅ 无正文'], ['retry', '✅ 等待重试']]);
+  const read = ADAPTERS.codex.readContext;
+  ADAPTERS.codex.readContext = async id => id === 'missing' ? { ...await read(id), userMessages: [] } : read(id);
+  model.fail = true;
+  const mixed = await api('outdated', { scanId: (await scan()).scanId, action: 'preview' });
+  assert.equal(mixed.items.filter(item => item.skipped).length, 1);
+  assert.equal(mixed.items.filter(item => !item.ok).length, 1);
+  assert.equal(model.calls, 1);
+  model.fail = false;
+  const retried = await api('outdated', { scanId: mixed.scanId, action: 'retry' });
+  assert.equal(retried.items.find(item => item.sessionId === 'retry').ok, true);
+  assert.ok(retried.previewId);
+  assert.equal(model.calls, 2);
+});
+
+test('saved previews reflow for length and marker changes without extra model calls or loss on a failed retry', async context => {
+  const { names, model, scan } = mockOutdated(context, [['reflow', '✅ 旧标题']]);
+  await api('config', { titleLength: 'standard', prefixStyle: 'emoji', llm: { maxTitleChars: 60 } });
+  const initial = await api('outdated', { scanId: (await scan()).scanId, action: 'preview' });
+  const original = initial.items[0];
+  assert.equal(original.newTitle, '✅ 数据库 · 修复连接池超时');
+  await api('config', { titleLength: 'detailed', prefixPosition: 'suffix' });
+  const detailed = (await scan()).items[0];
+  assert.equal(detailed.newTitle, '数据库 · 排查超时并优化断线重连 ✅');
+  assert.equal(detailed.candidateId, original.candidateId);
+  await api('config', { llm: { maxTitleChars: 11 } });
+  assert.equal((await scan()).items[0].newTitle, '数据库 · 查超时 ✅');
+  await api('config', { llm: { maxTitleChars: 8 } });
+  const tooSmall = await scan();
+  assert.equal(tooSmall.previewId, null);
+  assert.match(tooSmall.items[0].error, /上限/);
+  assert.equal(model.calls, 1);
+  model.fail = true;
+  await api('outdated', { scanId: tooSmall.scanId, action: 'retry' });
+  await api('config', { titleLength: 'standard', prefixPosition: 'prefix', llm: { maxTitleChars: 60 } });
+  const restored = (await scan()).items[0];
+  assert.equal(restored.newTitle, original.newTitle);
+  assert.equal(restored.candidateId, original.candidateId);
+  assert.match(restored.lastError, /503/);
+  assert.equal(model.calls, 2);
+  assert.equal(names.get('reflow'), '✅ 旧标题');
+});
+
+test('v1 cached success and failure survive a default-limit migration only under the same writing preferences', async context => {
+  const { model, scan } = mockOutdated(context, [['v1', '✅ 历史标题']]);
+  const { openTitlePreviews, writable } = await import('../src/web-previews.mjs');
+  const configPatch = { titleLength: 'standard', prefixStyle: 'emoji', llm: { maxTitleChars: 60, model: 'mock-model', language: 'zh-CN', customInstruction: '' } };
+  await api('config', configPatch);
+  const [row] = (await scan()).items;
+  const file = path.join(config.RUNTIME_DIR, 'title-previews.json');
+  const previous = fs.existsSync(file) && fs.readFileSync(file);
+  context.after(() => { if (previous) fs.writeFileSync(file, previous); else fs.unlinkSync(file); });
+  const rule = limit => createHash('sha256').update(JSON.stringify([1, 'keywords', 'zh-CN', 'mock-model', limit, ''])).digest('hex');
+  const common = { agent: 'codex', sessionId: row.sessionId, eventId: row.eventId, oldTitle: row.oldTitle };
+  const success = { ...common, candidateId: 'accepted', ok: true, titleRule: rule(22), source: 'llm', status: 'done',
+    titles: { standard: '数据库 · 修复连接池超时' }, newTitle: '✅ 数据库 · 修复连接池超时', coreTitle: '数据库 · 修复连接池超时' };
+  const failure = { ...common, candidateId: 'failed', ok: false, titleRule: rule(28), error: '旧版错误' };
+  config.atomicWriteJson(file, { version: 1, items: [success], history: [{ id: 'old', items: [failure] }] });
+  const contents = fs.readFileSync(file);
+  const drafts = openTitlePreviews();
+  const current = drafts.view([row]).items[0];
+  assert.ok(writable(current));
+  assert.equal(current.titleRule, row.titleRule);
+  assert.equal(current.newTitle, success.newTitle);
+  assert.equal(drafts.view([row], 'old').items[0].ok, false);
+  assert.equal(drafts.view([{ ...row, eventId: 'changed' }]).items[0].stale, true);
+  await api('config', { llm: { language: 'en' } });
+  assert.equal(drafts.view([row]).items[0].stale, true);
+  assert.deepEqual(fs.readFileSync(file), contents);
+  assert.equal(model.calls, 0);
+});
+
+test('outdated apply still generates and writes a fresh list without a preview', async context => {
+  const { names, model, scan } = mockOutdated(context, [['fresh', '✅ 待更新会话']]);
+  const result = await api('outdated', { scanId: (await scan()).scanId, action: 'apply' });
+  assert.equal(result.succeeded, 1);
+  assert.equal(names.get('fresh'), '✅ 数据库 · 修复连接池超时');
+  assert.equal((await scan()).total, 0);
+  assert.equal(model.calls, 1);
+});
+
+test('outdated apply never generates pending rows beside cached previews and preserves late manual edits', async context => {
+  const { names, model, scan } = mockOutdated(context, [
+    ['cached', '✅ 旧会话'], ['manual', '✅ 自动原标题'], ['pending', '✅ 新会话'],
+  ]);
+  names.delete('pending');
+  await api('outdated', { scanId: (await scan()).scanId, action: 'preview' });
+  assert.equal(model.calls, 2);
+  names.set('pending', '✅ 新会话');
+  const mixed = await scan();
+  assert.equal(mixed.items.find(row => row.sessionId === 'pending').pending, true);
+  names.set('manual', '我刚改的名字');
+  await api('outdated', { scanId: mixed.scanId, action: 'apply' }, 409);
+  const applied = await api('apply-preview', { previewId: mixed.previewId, indices: [0, 1] });
+  assert.equal(applied.succeeded, 1);
+  assert.equal(names.get('cached'), '✅ 数据库 · 修复连接池超时');
+  assert.equal(names.get('manual'), '我刚改的名字');
+  assert.equal(names.get('pending'), '✅ 新会话');
+  assert.deepEqual((await scan()).items.map(row => row.sessionId), ['pending']);
+  assert.equal(model.calls, 2);
+});
