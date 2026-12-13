@@ -375,6 +375,43 @@ export async function summarizeTitleAndState(context, config) {
   }
 }
 
+export async function listProviderModels({ llm }) {
+  const endpoint = new URL(`${llm.baseUrl.trim().replace(/\/+$/, '')}/models`);
+  const headers = { Accept: 'application/json' };
+  if (llm.apiKey) headers.Authorization = `Bearer ${llm.apiKey}`;
+  const signal = AbortSignal.timeout(25000);
+  const models = new Map();
+  const cursors = new Set();
+  while (true) {
+    let response;
+    try {
+      response = await fetch(endpoint, { headers, signal, redirect: 'error' });
+    } catch {
+      throw new Error(signal.aborted ? '读取模型列表超时' : '无法连接已保存的模型接口，请检查地址和服务状态');
+    }
+    if (!response.ok) {
+      const reason = [401, 403].includes(response.status) ? '请检查密钥和模型访问权限' : '请检查供应商是否支持 /models';
+      throw new Error(`HTTP ${response.status}，${reason}`);
+    }
+    const page = await response.json().catch(() => null);
+    const rows = Array.isArray(page) ? page : page?.data ?? page?.models;
+    if (!Array.isArray(rows)) throw new Error('接口返回的模型列表格式无法识别');
+    for (const row of rows) {
+      const value = typeof row === 'string' ? row : row?.id ?? row?.name;
+      if (typeof value !== 'string' || !value.trim()) continue;
+      const id = value.trim();
+      const label = row.magpie_label || row.display_name;
+      models.set(id, typeof label === 'string' && label !== id ? { id, label } : { id });
+    }
+    if (!page.has_more && !page.next_cursor && !page.nextPageToken) break;
+    const cursor = page.nextPageToken || page.next_cursor || page.last_id || rows.at(-1)?.id;
+    if (typeof cursor !== 'string' || cursors.has(cursor)) throw new Error('供应商分页信息异常，无法获取完整模型列表');
+    cursors.add(cursor);
+    endpoint.searchParams.set(page.nextPageToken ? 'pageToken' : page.next_cursor ? 'cursor' : 'after', cursor);
+  }
+  return [...models.values()];
+}
+
 export async function testLlmConnection(config) {
   const res = await summarizeTitleAndState(
     {

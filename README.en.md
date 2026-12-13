@@ -31,26 +31,26 @@ When running multiple local AI coding agents side by side (**Claude Code, OpenAI
 
 **Agent Title Sync** combines lifecycle hooks and native plugins with a conversation summarizer, a standard MCP server (9 tools), and an on-demand Web Console. Each client controls when its sidebar refreshes.
 
-## Title history and naming preferences in 1.4
+## Recommended settings and title management in 1.5
 
-### Restore a title or distinguish duplicate sessions
+### Restore a title or distinguish duplicate sessions in Sessions
 
-- In **Session overview**, select **History** (历史) next to a session. Compare the current name with the text, time, source and lock state of earlier versions. Choose one and select **Confirm restore** (确认恢复). This restores the title text for that session and keeps its current task progress. **Lock text after restore** is checked by default. Offline and fully locked sessions are read-only.
-- The tool records changes to title text and locks in `~/.agent-title-sync/state.sqlite` on this device. A progress change alone creates no version. For titles from before the upgrade, the tool can recover only verified names from the last 500 log entries. Earlier history may be incomplete. To undo a whole batch, use its snapshot in **Batch repair and logs**.
+- Expand **More** (更多) on a session row and select **Title history** (标题历史). Compare prior versions, then select **Confirm restore** (确认恢复). This restores only that session's title text and keeps its current progress. Offline and fully locked sessions are read-only.
+- Title history is stored locally in `~/.agent-title-sync/state.sqlite`. To undo a batch, open **Sessions → Organize existing titles** (会话 → 整理已有标题) and use its write record and snapshot.
 - Select **Duplicates only** (仅看同名) to see matching titles in the same working directory. Matching ignores progress markers, letter case and extra whitespace. The tool first checks the session's cached title candidates, then valid saved previews. Select **Distinguish duplicates** (区分同名) to compare the original and suggested text. You can accept the suggestion, keep the original or rename manually. Accepting a suggestion locks the text and still allows progress updates. With no suitable candidate, the original stays in place. Checking for duplicates never calls the model or renames a session automatically.
 
-### Set project aliases and preferences in Rules and model
+### Choose a recommended effect in Settings
 
-- Under **Project aliases** (项目简称), select **Add alias** (添加简称), enter a project name or absolute directory and its alias, then save the settings. An alias of `Sync` for `agent-title-sync` turns `agent-title-sync · Fix title overwrites` into `Sync · Fix title overwrites`. The original project name remains searchable.
-- All clients share aliases. Directory rules cover subdirectories, and the longest matching path wins. The keyword + project summary style replaces only the left side. Other titles match a project name as a whole word. Manual names stay intact. To update existing generated titles, select **Preview title restyling** (预览标题重排), review the changes and select which ones to apply.
-- **Learn from manual renames on this device** (在本机学习手动改名) is off by default. Once enabled and saved, it counts only manual renames made through this tool. Each session contributes its latest change. A suggestion for title detail or naming style requires at least three sessions with at least two thirds showing the same trend. Select **Adopt** (采用) to fill in the global default. You can edit the choice before saving it. Changes take effect only after saving.
-- Turning learning off keeps the existing statistics. **Forget this preference** (忘记此偏好) clears the data for one suggestion. **Clear learning data** (清空学习数据) removes all local preference statistics. Both actions leave title history, settings and the learning switch unchanged.
+- Choose **Daily** (日常推荐), **Compact sidebar** (窄侧栏) or **Quiet** (少打扰). Presets change only global title and progress styles. Client-specific settings and title protection stay intact. Review the preview and select **Save settings** (保存设置) to use a preset for future titles. Existing titles are never rewritten automatically.
+- Use **Adjust title and progress** (调整标题与进度) to change the naming style, detail level, shared title limit, progress markers and protection. Project aliases and learning from manual renames are under **More settings** (更多设置).
+- AI configuration is in its own **AI summary model** (AI 摘要模型) disclosure. **Load available models** (读取可用模型) asks the saved compatible endpoint for `/models` through the local console and shows the IDs and labels it returns. The list may reflect only the models the endpoint exposes. You can still type an ID manually. **Test with sample** (用示例测试) runs the entered model against the saved endpoint only when you select it, and may incur charges.
+- Learning from manual renames is off by default. Enable it under **More settings** to collect local suggestions. Adopting and saving a suggestion never changes existing titles. Forgetting a suggestion or clearing statistics does not remove title history.
 
 ## Task progress and actions in 1.3
 
-In **Session overview**, select **Needs my attention** (需要我处理) to see all outstanding tasks, or filter by permission requests, pending decisions, reviews, failures or possible stalls. Click the active filter again to clear it. Counts include all pages matching the selected client, search and subtask scope. Each flagged session shows a reason, with the last activity and step when available. The overview refreshes about every 20 seconds while visible and idle.
+In **Session** (会话), select **Needs my attention** (需要我处理) to see all outstanding tasks, or filter by permission requests, pending decisions, reviews, failures or possible stalls. Click the active filter again to clear it. Counts include all pages matching the selected client, search and subtask scope. Each flagged session shows a reason, with the last activity and step when available. The list refreshes about every 20 seconds while visible and idle.
 
-Choose **Progress detail** under **Rules and model → Title and progress**. A stage such as `🧪 测试中` reflects recorded activity. Detailed mode adds the number of completed steps and the total only when a plan provides both, as in `🧪 测试中 2/5`. Missing data falls back to the stage or basic status.
+Choose progress detail under **Settings → Adjust title and progress** (设置 → 调整标题与进度). A stage such as `🧪 测试中` reflects recorded activity. Detailed mode adds the number of completed steps and the total only when a plan provides both, as in `🧪 测试中 2/5`. Missing data falls back to the stage or basic status.
 
 - Codex and Claude Code check sidebar progress roughly every 20 seconds while the updated Web Console or MCP server runs. Codex also requires `agents.codex.reconcile` to be enabled.
 - DeepSeek Harness updates through native plugin events. Other clients retain basic status markers. After upgrading, restart the console, reconnect MCP and reload persistent plugins.
@@ -133,20 +133,22 @@ The following commands use `agent-title-sync` as shorthand for `node --no-warnin
 
 ### Troubleshooting missing Codex titles or progress
 
-1. Check the Web Console's Codex sync diagnostics or `syncHealth.codex` in `agent-title-sync status --test-llm`. Compare the most recent hook and write times, model latency, recent errors and pending corrections. An installed hook may still have missed this turn. Run `agent-title-sync list --agent codex --query <sessionId>` to check the stored title and lock reason.
-2. With `agents.codex.reconcile` enabled (the default), the updated MCP server or Web Console checks up to 80 recent Codex sessions from the past 24 hours roughly every 20 seconds. It checks for an explicit start, request for input, answer, completion or interruption in the current turn. Corrections affect progress only when the title still matches a previous write. They preserve manual text and skip full locks, manual mode and disabled status display. Missing title text still requires a hook or a manual action. Use `agent-title-sync reconcile --limit 80` to preview corrections.
+1. Open **Diagnostics → Codex sync diagnostics** (诊断 → Codex 同步诊断) or check `syncHealth.codex` in `agent-title-sync status --test-llm`. Compare the most recent hook and write times, model latency, recent errors and pending corrections. An installed hook may still have missed this turn. Run `agent-title-sync list --agent codex --query <sessionId>` to check the stored title and lock reason.
+2. With `agents.codex.reconcile` enabled (the default), the updated MCP server or Web Console checks up to 80 recent Codex sessions from the past 24 hours roughly every 20 seconds. It checks for an explicit start, request for input, answer, completion or interruption in the current turn. Corrections affect progress only when the title still matches a previous write. They preserve manual text and skip full locks, manual mode and disabled status display. Missing title text still requires a hook or a manual action. Use **Diagnostics → Check missing status** (诊断 → 检查遗漏状态) to preview corrections.
 3. If the saved title is current, try switching sessions or refreshing the client. `desktop: "unverified"` means the actual sidebar refresh cannot be confirmed. On the first turn, the hook briefly rechecks for a client overwrite that exactly echoes the opening prompt. If you deliberately use that same text as a name, lock it to avoid ambiguity.
 
 Enable `agents.codex.desktopSync` in the Web Console to request a Desktop sidebar refresh (off by default). `UserPromptSubmit` adds an `additionalContext` hint asking the current Desktop session to call `agent-titles.title_list` at the start and before its final reply. After checking the turn ID and live name, it can use `codex_app.set_thread_title` to show the result. This adds up to four tool calls per turn. The hint contains no title or conversation text. A session needs the updated MCP server and Desktop tools. If tools are unavailable, the assistant skips the hint, or the name has changed, the sidebar may lag until it refreshes.
 
 ### Title, progress and protection settings
 
-Choose global or per-agent settings in the Web Console and preview the sample sidebar before saving. Individual overrides can revert to `inherit`. Saving settings affects subsequent syncs. To update existing titles, preview a batch separately.
+Choose a recommended effect in **Settings** (设置), or open **Adjust title and progress** (调整标题与进度). Review the sample sidebar and select **Save settings** (保存设置). This affects future syncs only. To update existing titles, start that action explicitly from **Sessions** (会话).
+
+The presets use these global combinations: Daily uses standard title detail with task stages; Compact sidebar uses concise titles with basic status markers; Quiet keeps stages but hides completed markers. All three use the project-summary-plus-task style. They do not change protection or client-specific settings. A matching preset is shown as selected.
 
 | Option | Values and behavior |
 | :--- | :--- |
 | `titleLength` | `short`, `standard` (default) and `detailed` express how much detail you prefer. Each uses the same overall character limit. |
-| `llm.maxTitleChars` | Set **Total title character limit** under **Rules and model → Title and progress**. All clients share the limit, which defaults to 60 and accepts 8–80. Generated titles count visible characters (grapheme clusters), including the progress marker, separators and spaces. Manual names stay intact. |
+| `llm.maxTitleChars` | Set **Total title character limit** under **Settings → Adjust title and progress**. All clients share the limit, which defaults to 60 and accepts 8–80. Generated titles count visible characters (grapheme clusters), including the progress marker, separators and spaces. Manual names stay intact. |
 | `titleStyle` | Choose a topic, action, question, result, natural phrase, keyword + project summary or project name with `topic`, `action`, `question`, `result`, `natural`, `keywords` or `project`. |
 | `prefixStyle`, `prefixPosition` | Choose `emoji`, `plain`, `bracket` (Chinese), `focus`, `off` or `custom`. Focus mode hides the marker when a task is complete. An empty custom label hides that state. Place markers at the `prefix` or `suffix` position. |
 | `progressMode` | `basic` (default), `stage` or `detailed`, with per-client overrides. Disabling markers or leaving the running marker blank hides stages and counts in the sidebar. |
@@ -159,7 +161,7 @@ When loading a v1 configuration, the tool treats the old defaults of 22 and 28 a
 
 The **keyword + project summary** style puts one recognizable project, product or topic on the left and a short action on the right, as in `Magpie · Configure gemini-4-neon1`. The tool assembles all three title variants locally and skips writing a new title if the model response fails the format check.
 
-Renaming through the tool locks the text by default. Text locks allow progress changes. A full lock freezes both. AI regeneration and batch retitling skip protected names.
+In **Session** (会话), use a row's **More** (更多) menu to lock its text while allowing progress changes, or fully lock both. Renaming through the tool locks the text by default. AI regeneration and batch retitling skip protected names.
 
 ```bash
 agent-title-sync config --max-title-chars 60
@@ -174,17 +176,25 @@ agent-title-sync lock <agent> <sessionId> <true|false|full>
 agent-title-sync list --agent codex --limit 25 --offset 0
 ```
 
-### Batch preview and rollback
+### Organize existing titles and rollback
 
-Open **Rules and model → Update outdated titles** to scan all sessions in the selected scope. Scanning, viewing previews and switching clients do not call the model. The scan checks each client's effective settings, including overrides, against the prompt version, language, title style, model ID, total character limit and custom instructions. If only the level of detail or progress marker changed, use `restyle` to reuse cached titles.
+Save your settings, then open **Sessions → Organize existing titles** (会话 → 整理已有标题). Choose a client and an operation. Select **All agents** (全部 Agent) to include every connected client.
 
-For older titles without version information, the tool cross-checks past batch reports, event logs and saved candidates for evidence that it generated the title. It skips manual names, locked, running or offline sessions, titles with insufficient evidence and clients with syncing or auto-renaming disabled.
+| Operation | When to use it |
+| --- | --- |
+| Regenerate all with current settings (按当前设置全部重新生成) | After changing the summary model or naming rules, regenerate every eligible title, including those already using the current rules. The full scan has no 500-session cap. |
+| Update outdated titles only (仅更新旧版标题) | Update titles the tool generated under older rules. If version information is missing, the tool checks batch reports, event logs and saved candidates to verify the source. |
+| Adjust title style only (仅调整标题样式) | Reformat titles and progress markers using local data without calling the model. |
 
-The batch page shows original names, proposed titles and write results in one table. On the first run, you can confirm a one-step generation and update or generate a preview first. Select existing candidates to apply them without regenerating. Only explicit generation, regeneration and retries of failed items call the model and may incur costs.
+Full regeneration starts with a read-only scan. It skips manually named, locked, running or offline sessions and clients with syncing or auto-renaming disabled. To include offline sessions, start the relevant client and refresh the list.
 
-You can recover the last preview after leaving the page, refreshing or restarting the console. Upgrading or saving settings never regenerates or applies saved candidates automatically. Select valid candidates and confirm to apply them. If a change to a name, status or rule invalidates a candidate, switch to **Current preview**, confirm regeneration, then select and apply the new result. The console stores previews only on this device in `~/.agent-title-sync/runtime/title-previews.json`, without conversation text or API keys.
+1. Check the eligible count and select **Generate all previews** (生成全部预览). Confirm to start model requests, which may incur charges. Generating previews leaves existing titles unchanged.
+2. Follow the progress. Select **Pause** (暂停) to stop after requests already in flight finish. **Resume** (继续生成) processes only the remaining sessions. You can retry failed items separately.
+3. Compare the original and suggested titles side by side. Select individual rows or **Select all applicable previews** (全选可采用项), then choose **Apply selected previews** (采用所选预览) and confirm. The tool saves a snapshot before writing. **Undo this batch** (撤销这次写入) restores the previous titles, skipping sessions that have since changed or been fully locked.
 
-`restyle` uses cached candidates without calling the model. `backfill` can regenerate titles and may incur model costs even for previews. `reconcile` checks Codex progress only. The console reports writes, skips and failures separately.
+Full and outdated-title previews are saved separately on your computer without conversation text or API keys. Reopening the page, switching clients or saving settings never starts generation or applies titles automatically. If a change to the title, status or rules invalidates a preview, you can explicitly regenerate it.
+
+On the command line, `restyle` uses local data, `backfill` can incur model charges and `reconcile` checks Codex progress only. The tool rechecks titles before writing and reports writes, skips and failures separately.
 
 ```bash
 # Scan all outdated titles locally, then preview up to ten using the current model.

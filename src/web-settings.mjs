@@ -50,125 +50,170 @@ export function previewStyle(config, agent) {
   return { rows, unsupported, aliasExamples, aliasError };
 }
 
+export const settingsStyles = `
+  #tab-config #settingsForm .settings-layout { grid-template-columns: minmax(0,1.12fr) minmax(0,.88fr); align-items: start; }
+  #tab-config #settingsForm .preview-pane { position: sticky; top: 88px; }
+  #tab-config #settingsForm .preset-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 14px 0; }
+  #tab-config #settingsForm .preset-card { min-width: 0; text-align: left; white-space: normal; display: grid; align-content: start; gap: 4px; padding: 11px; }
+  #tab-config #settingsForm .preset-card strong { font-size: 13px; }
+  #tab-config #settingsForm .preset-card span { color: var(--muted); font-size: 12px; line-height: 1.5; font-weight: 400; }
+  #tab-config #settingsForm .preset-card[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--surface)); }
+  #tab-config #settingsForm .preset-status { min-height: 20px; }
+  #tab-config #settingsForm .settings-disclosure { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+  #tab-config #settingsForm .settings-disclosure > summary { width: fit-content; color: var(--text); font-weight: 500; cursor: pointer; }
+  #tab-config #settingsForm .settings-disclosure[open] > summary { margin-bottom: 14px; }
+  #tab-config #settingsForm .settings-group { padding: 12px 0; border-top: 1px solid var(--border); }
+  #tab-config #settingsForm .settings-group:first-child { padding-top: 0; border-top: 0; }
+  #tab-config #settingsForm .settings-group h3 { margin: 0 0 10px; font-size: 14px; }
+  #tab-config #settingsForm .settings-group p { margin: 0 0 10px; }
+  #tab-config #settingsForm #testModelResult { white-space: pre-wrap; }
+  #tab-config #settingsForm .preview-pane { min-width: 0; }
+  #tab-config #settingsForm .model-browser { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 8px; }
+  #tab-config #settingsForm .model-browser input { min-width: 0; }
+  #tab-config #settingsForm .model-browser select { grid-column: 1 / -1; width: 100%; min-height: 128px; }
+  @media (max-width: 900px) {
+    #tab-config #settingsForm .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    #tab-config #settingsForm .preview-pane { position: static; }
+  }
+  @media (max-width: 600px) {
+    #tab-config #settingsForm .preset-grid { grid-template-columns: minmax(0, 1fr); }
+    #tab-config #settingsForm .preset-card { min-height: 0; }
+    #tab-config #settingsForm .form-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  }
+`;
+
 export const settingsForm = `
   <form id="settingsForm" hidden>
-    <div class="toolbar between">
-      <label class="check"><input type="checkbox" id="cfgEnabled" /> 启用自动同步</label>
+    <div class="toolbar between settings-heading">
+      <div><h2>标题与进度</h2><p class="note" id="settingsState" role="status">更改仅在保存后用于后续标题，现有标题不变。</p></div>
       <div class="switch-row">
-        <span class="note" id="settingsState" role="status"></span>
-        <button type="button" id="restyleConfig">预览标题重排</button>
-        <button type="button" id="regenerateConfig">去重新生成标题</button>
-        <button type="button" id="outdatedConfig" title="先扫描旧标题，不调用模型">更新旧版标题</button>
-        <button class="primary" type="submit" id="saveConfig">保存配置</button>
+        <label class="check"><input type="checkbox" id="cfgEnabled" /> 启用自动同步</label>
+        <button type="button" onclick="switchTab('hooks')">管理客户端</button>
+        <button class="primary" type="submit" id="saveConfig">保存设置</button>
       </div>
     </div>
     <div class="settings-layout">
       <div>
         <section class="card">
-          <div class="toolbar between">
-            <h2>标题与进度</h2>
-            <select id="styleAgent" aria-label="修改范围"></select>
+          <h2>全局样式</h2>
+          <div class="preset-grid" role="group" aria-label="选择推荐标题效果">
+            <button class="preset-card" type="button" data-title-preset="daily" aria-pressed="false"><strong>日常推荐</strong><span>项目加当前任务，显示执行阶段。</span></button>
+            <button class="preset-card" type="button" data-title-preset="compact" aria-pressed="false"><strong>窄侧栏</strong><span>简洁标题，只显示状态标记。</span></button>
+            <button class="preset-card" type="button" data-title-preset="quiet" aria-pressed="false"><strong>少打扰</strong><span>保留阶段，完成后隐藏标记。</span></button>
           </div>
-          <div id="scopeOptions" hidden>
-            <div class="switch-row">
-              <label class="check"><input id="agentEnabled" type="checkbox">启用</label>
-              <label class="check"><input id="agentAuto" type="checkbox">自动改名</label>
-              <label class="check"><input id="agentStatus" type="checkbox">显示进度</label>
-            </div>
-            <div id="desktopOption" hidden>
-              <label class="check"><input id="desktopSync" type="checkbox">同步到 Codex 桌面侧栏（会额外调用工具）</label>
-              <label class="check"><input id="reconcile" type="checkbox">MCP 或管理台运行时自动补齐已记录的遗漏状态</label>
-            </div>
-          </div>
-          <div class="form-row"><label for="agentProtection">名称保护</label><select id="agentProtection"></select></div>
-          <div class="form-row"><label for="cfgTitleStyle">命名风格</label><select id="cfgTitleStyle"></select></div>
-          <div class="form-row"><label for="cfgTitleLength">表达详略</label><select id="cfgTitleLength" aria-describedby="detailHint"></select></div>
-          <p class="note" id="detailHint">简洁点明主题，标准说明任务，详细补充关键背景。</p>
-          <div class="form-row">
-            <label for="cfgMaxChars">标题总字数上限</label>
-            <div class="switch-row">
-              <input type="number" required id="cfgMaxChars" min="${MIN_TITLE_CHARS}" max="${MAX_TITLE_CHARS}" value="${DEFAULT_TITLE_CHARS}" aria-describedby="limitHint" style="width:88px" />
-              <span class="note">${MIN_TITLE_CHARS}–${MAX_TITLE_CHARS} 字，默认 ${DEFAULT_TITLE_CHARS} 字</span>
-            </div>
-          </div>
-          <p class="note" id="limitHint">所有客户端和三档共用。自动标题按可见字符计数，包含进度标记和空格。手动名称不裁剪。DSH 另限 UTF-8 字节数，默认 ${DSH_TITLE_BYTES} 字节。</p>
-          <div class="form-row"><label for="cfgPrefixStyle">进度样式</label><select id="cfgPrefixStyle"></select></div>
-          <div class="form-row"><label for="cfgProgressMode">进度详略</label><select id="cfgProgressMode" aria-describedby="progressHint"></select></div>
-          <p class="note" id="progressHint"></p>
-          <div class="form-row"><label for="cfgPosition">进度位置</label><select id="cfgPosition"></select></div>
-          <div id="customProgress" hidden>
-            <p class="note">自定义进度标记，留空可隐藏该状态。</p>
-            <div id="customFields"></div>
-          </div>
-          <p class="note">调整详略或进度样式后可预览标题重排。更换命名风格后，点「更新旧版标题」检查哪些会话需要重新生成。</p>
-          <div class="form-row">
-            <label for="cfgStallMinutes">疑似停滞提醒</label>
-            <div class="switch-row">
-              <input type="number" required id="cfgStallMinutes" min="0" max="1440" value="30" aria-describedby="stallHint" style="width:88px" />
-              <span class="note">分钟，全局生效</span>
-            </div>
-          </div>
-          <p class="note" id="stallHint">可设 5–1440 分钟，填 0 关闭。无活动超过此时间后，结合执行记录在总览提醒，不会终止任务。</p>
-        </section>
-        <section class="card">
-          <div class="toolbar between">
-            <h2>项目简称</h2>
-            <button type="button" id="addProjectAlias">添加简称</button>
-          </div>
-          <p class="note">所有客户端共用。填写项目名或绝对目录（含子目录），例如将 agent-title-sync 简写为「标题同步」。手动名称保持原样。</p>
-          <div id="projectAliases"></div>
-          <template id="projectAliasRow">
-            <div class="alias-row">
-              <div class="toolbar" style="margin-bottom:4px">
-                <input type="text" data-key="project" required aria-label="项目名或绝对目录" placeholder="项目名或绝对目录" autocomplete="off" spellcheck="false" style="flex:2 1 170px">
-                <input type="text" data-key="alias" required aria-label="项目简称" placeholder="简称" autocomplete="off" spellcheck="false" style="flex:1 1 90px">
-                <button type="button" class="sm">移除</button>
+          <p id="presetStatus" class="note preset-status" role="status"></p>
+          <p id="protectionSummary" class="note"></p>
+          <details class="settings-disclosure">
+            <summary>调整标题与进度</summary>
+            <div class="form-row"><label for="styleAgent">应用范围</label><select id="styleAgent"></select></div>
+            <div id="scopeOptions" hidden>
+              <div class="switch-row">
+                <label class="check"><input id="agentEnabled" type="checkbox">启用客户端同步</label>
+                <label class="check"><input id="agentAuto" type="checkbox">自动命名</label>
+                <label class="check"><input id="agentStatus" type="checkbox">显示进度</label>
               </div>
-              <div class="note" style="margin-bottom:12px"></div>
+              <div id="desktopOption" hidden>
+                <label class="check"><input id="desktopSync" type="checkbox">同步到 Codex 桌面侧栏（需额外调用工具）</label>
+                <label class="check"><input id="reconcile" type="checkbox">运行时补齐已记录的遗漏状态</label>
+              </div>
             </div>
-          </template>
-          <div id="aliasError" class="issue" role="status"></div>
-          <p class="note" id="aliasHint" hidden>保存后可点「预览标题重排」，确认要更新的旧标题。原项目名仍可搜索。</p>
+            <div class="form-row"><label for="cfgTitleStyle">命名方式</label><select id="cfgTitleStyle"></select></div>
+            <div class="form-row"><label for="cfgTitleLength">标题详略</label><select id="cfgTitleLength" aria-describedby="detailHint"></select></div>
+            <p class="note" id="detailHint">简洁模式尽量精简，标准模式正常概括，详细模式补充关键背景。标题总字数上限统一设置。</p>
+            <div class="form-row">
+              <label for="cfgMaxChars">标题总字数上限</label>
+              <div class="switch-row">
+                <input type="number" required id="cfgMaxChars" min="${MIN_TITLE_CHARS}" max="${MAX_TITLE_CHARS}" value="${DEFAULT_TITLE_CHARS}" aria-describedby="limitHint" style="width:88px" />
+                <span class="note">${MIN_TITLE_CHARS}–${MAX_TITLE_CHARS} 字，默认 ${DEFAULT_TITLE_CHARS} 字</span>
+              </div>
+            </div>
+            <p class="note" id="limitHint">包含进度标记和空格。手动名称不裁剪。DeepSeek Harness 另限 UTF-8 字节数，默认 ${DSH_TITLE_BYTES} 字节。</p>
+            <div class="form-row"><label for="cfgProgressMode">进度详略</label><select id="cfgProgressMode" aria-describedby="progressHint"></select></div>
+            <p class="note" id="progressHint"></p>
+            <div class="form-row"><label for="cfgPrefixStyle">进度标记</label><select id="cfgPrefixStyle"></select></div>
+            <div class="form-row"><label for="cfgPosition">标记位置</label><select id="cfgPosition"></select></div>
+            <div class="form-row"><label for="agentProtection">名称保护</label><select id="agentProtection"></select></div>
+            <div id="customProgress" hidden>
+              <p class="note">自定义进度标记，留空可隐藏该状态。</p>
+              <div id="customFields"></div>
+            </div>
+          </details>
         </section>
-        <section class="card">
-          <div class="toolbar between">
-            <h2>命名偏好</h2>
-            <label class="check"><input type="checkbox" id="cfgLearnPreferences">在本机学习手动改名</label>
-          </div>
-          <p class="note">开启后，每个会话只统计最近一次手动改名的长度变化和写法。关闭后保留统计。采用建议后可以调整，保存配置后生效。</p>
-          <div class="toolbar between">
-            <span id="preferenceStats" class="note" role="status"></span>
-            <button type="button" class="sm danger" id="clearPreferences" disabled>清空学习数据</button>
-          </div>
-          <div id="preferenceSuggestions"></div>
-        </section>
-        <section class="card">
-          <div class="toolbar between">
-            <h2>全局摘要模型</h2>
+
+        <details class="card settings-disclosure" id="llmSettings">
+          <summary>AI 摘要模型</summary>
+          <div class="settings-group">
             <label class="check"><input type="checkbox" id="cfgLlmEnabled" /> 启用 AI 摘要</label>
+            <div class="form-row"><label for="cfgLanguage">目标语言</label><select id="cfgLanguage">
+              <option value="zh-CN">简体中文</option><option value="ja">日本語</option>
+              <option value="ko">한국어</option><option value="en">English</option>
+            </select></div>
+            <div class="form-row"><label for="cfgBaseUrl">接口地址</label><input type="text" id="cfgBaseUrl" placeholder="http://127.0.0.1:11434/v1" /></div>
+            <div class="form-row"><label for="modelSearch">可用模型</label>
+              <div class="model-browser">
+                <input type="search" id="modelSearch" aria-label="搜索可用模型" placeholder="按名称或 ID 搜索" autocomplete="off" />
+                <button type="button" id="refreshModels">读取可用模型</button>
+                <select id="availableModels" size="7" aria-label="可用模型列表"><option disabled>点「读取可用模型」查看已保存接口中的模型</option></select>
+              </div>
+            </div>
+            <div class="form-row"><label for="cfgModel">模型 ID</label>
+              <div class="switch-row"><input type="text" id="cfgModel" placeholder="可直接输入模型 ID" autocomplete="off" /><button type="button" id="testModel">用示例测试</button></div>
+            </div>
+            <p class="note">可直接输入模型 ID。示例测试使用当前填写的模型，可能产生费用。</p>
+            <p id="modelListStatus" class="note" role="status" aria-live="polite"></p>
+            <p id="testModelResult" class="note" role="status" aria-live="polite"></p>
+            <div class="form-row"><label for="cfgRetitleTurns">自动更新轮次</label><input type="text" id="cfgRetitleTurns" placeholder="1, 3" /></div>
+            <div class="form-row"><label for="cfgCustomInstr">额外命名要求</label><textarea id="cfgCustomInstr" rows="2" placeholder="例如，保留核心模块名称"></textarea></div>
           </div>
-          <div class="form-row"><label for="cfgLanguage">目标语言</label><select id="cfgLanguage">
-            <option value="zh-CN">简体中文</option><option value="ja">日本語</option>
-            <option value="ko">한국어</option><option value="en">English</option>
-          </select></div>
-          <div class="form-row"><label for="cfgBaseUrl">OpenAI 兼容接口</label><input type="text" required id="cfgBaseUrl" placeholder="http://127.0.0.1:11434/v1" /></div>
-          <div class="form-row"><label for="cfgModel">模型名称</label><input type="text" required id="cfgModel" placeholder="qwen2.5:3b" /></div>
-          <div class="form-row"><label for="cfgRetitleTurns">自动重算轮次</label><input type="text" id="cfgRetitleTurns" placeholder="1, 3" /></div>
-          <div class="form-row"><label for="cfgCustomInstr">额外命名要求</label><textarea id="cfgCustomInstr" rows="2" placeholder="例如，保留核心模块名称"></textarea></div>
-        </section>
+        </details>
+
+        <details class="card settings-disclosure" id="advancedSettings">
+          <summary>更多设置</summary>
+          <section class="settings-group">
+            <h3>项目简称</h3>
+            <p class="note">所有客户端共用。按项目名或目录设置简称，只影响之后生成的标题。</p>
+            <div class="toolbar"><button type="button" id="addProjectAlias">添加简称</button></div>
+            <div id="projectAliases"></div>
+            <template id="projectAliasRow">
+              <div class="alias-row">
+                <div class="toolbar" style="margin-bottom:4px">
+                  <input type="text" data-key="project" required aria-label="项目名或绝对目录" placeholder="项目名或绝对目录" autocomplete="off" spellcheck="false" style="flex:2 1 170px">
+                  <input type="text" data-key="alias" required aria-label="项目简称" placeholder="简称" autocomplete="off" spellcheck="false" style="flex:1 1 90px">
+                  <button type="button" class="sm">移除</button>
+                </div>
+                <div class="note" style="margin-bottom:12px"></div>
+              </div>
+            </template>
+            <div id="aliasError" class="issue" role="status"></div>
+            <p class="note" id="aliasHint" hidden>保存后只影响未来生成的标题。</p>
+          </section>
+          <section class="settings-group">
+            <h3>其他提醒与偏好</h3>
+            <div class="form-row">
+              <label for="cfgStallMinutes">疑似停滞提醒</label>
+              <div class="switch-row"><input type="number" required id="cfgStallMinutes" min="0" max="1440" value="30" aria-describedby="stallHint" style="width:88px" /><span class="note">分钟，填 0 关闭</span></div>
+            </div>
+            <p class="note" id="stallHint">无活动超过设定时间后提醒检查，不会终止任务。</p>
+            <label class="check"><input type="checkbox" id="cfgLearnPreferences">在本机学习手动改名</label>
+            <p class="note">此项默认关闭，仅根据你的手动改名生成可选建议。</p>
+            <div class="toolbar between"><span id="preferenceStats" class="note" role="status"></span><button type="button" class="sm danger" id="clearPreferences" disabled>清空学习数据</button></div>
+            <div id="preferenceSuggestions"></div>
+          </section>
+        </details>
       </div>
       <aside class="card preview-pane">
-        <div class="toolbar between"><h2>侧栏预览</h2><span id="previewScope" class="note"></span></div>
+        <div class="toolbar"><h2>侧栏预览</h2></div>
+        <div class="form-row"><label for="previewAgent">预览客户端</label><select id="previewAgent" aria-label="预览客户端"></select></div>
         <label class="width-line" for="previewWidth">显示宽度 <input id="previewWidth" type="range" min="150" max="400" step="10" value="260"><output id="widthValue" for="previewWidth">260 px</output></label>
         <div id="previewRows"></div>
         <p class="notice" id="previewClip" role="status" hidden></p>
-        <p id="previewNote" class="note">使用中文示例，不会读取或修改真实会话。</p>
+        <p id="previewNote" class="note">中文示例，只展示进行中、待验收和已完成。不会读取真实会话。</p>
       </aside>
     </div>
   </form>
   <div id="settingsLoad" class="empty" role="status">正在读取配置…</div>`;
 
-export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, onSaved, agents, presets }) {
+export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, presets }) {
   const get = id => document.getElementById(id);
   const form = get('settingsForm');
   const labels = { running: '进行中', waiting: '等回复', done: '已完成', error: '异常', permission: '待授权',
@@ -182,12 +227,25 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     prefixPosition: ['cfgPosition', { prefix: '标题前', suffix: '标题后' }],
   };
   const toggles = { enabled: 'agentEnabled', autoRename: 'agentAuto', statusPrefix: 'agentStatus', desktopSync: 'desktopSync', reconcile: 'reconcile' };
+  const presetFields = ['titleStyle', 'titleLength', 'progressMode', 'prefixStyle', 'prefixPosition'];
+  const recommended = {
+    daily: { titleStyle: 'keywords', titleLength: 'standard', progressMode: 'stage', prefixStyle: 'emoji', prefixPosition: 'prefix' },
+    compact: { titleStyle: 'keywords', titleLength: 'short', progressMode: 'basic', prefixStyle: 'emoji', prefixPosition: 'prefix' },
+    quiet: { titleStyle: 'keywords', titleLength: 'standard', progressMode: 'stage', prefixStyle: 'focus', prefixPosition: 'prefix' },
+  };
+  const presetLabels = { daily: '日常推荐', compact: '窄侧栏', quiet: '少打扰' };
+  const protectionLabels = { strict: '严格保护', smart: '智能识别', 'status-only': '只更新进度', manual: '仅手动修改' };
   const agentSelect = get('styleAgent');
+  const previewAgent = get('previewAgent');
   const maxChars = get('cfgMaxChars');
   const stallMinutes = get('cfgStallMinutes');
   const aliases = get('projectAliases');
   const clearPreferences = get('clearPreferences');
   for (const [key, label] of Object.entries({ all: '全局默认', ...agents })) agentSelect.add(new Option(label, key));
+  for (const [key, label] of Object.entries(agents)) {
+    if (key !== 'all') previewAgent.add(new Option(label, key));
+  }
+  previewAgent.value = Object.hasOwn(agents, 'codex') ? 'codex' : previewAgent.options[0]?.value || 'all';
   const customKeys = Object.keys(labels).slice(0, 8);
   for (const key of customKeys) {
     const label = document.createElement('label');
@@ -209,20 +267,86 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
   let suggestions = [];
   let version = 0;
   let timer;
+  let testingModel = false;
+  let loadingModels = false;
+  let availableModels = null;
+  let savedBaseUrl = '';
   const scope = () => agentSelect.value === 'all' ? draft : draft.agents[agentSelect.value];
+  const selectedPreset = () => Object.keys(recommended).find(name => presetFields.every(field => draft[field] === recommended[name][field])) || '';
+  const scopedConfig = agent => {
+    const options = draft.agents?.[agent] || {};
+    const merged = { ...draft };
+    for (const field of Object.keys(choices)) merged[field] = options[field] ?? draft[field];
+    merged.prefixes = merged.prefixStyle === 'custom'
+      ? { ...draft.prefixes, ...(options.prefixStyle === 'custom' ? options.prefixes : {}) }
+      : { ...(presets[merged.prefixStyle] || draft.prefixes) };
+    return merged;
+  };
+  const previewScoped = () => scopedConfig(previewAgent.value);
+  const hasClientOverride = agent => Object.keys(choices).some(field => draft.agents?.[agent]?.[field] != null && draft.agents[agent][field] !== draft[field]);
+
+  function updatePresetState() {
+    const match = selectedPreset();
+    document.querySelectorAll('[data-title-preset]').forEach(button => {
+      button.setAttribute('aria-pressed', String(button.dataset.titlePreset === match));
+    });
+    get('presetStatus').hidden = Boolean(match);
+    get('presetStatus').textContent = '当前为自定义组合。';
+  }
+
+  function updateProtectionSummary() {
+    if (!draft) return;
+    const protection = protectionLabels[previewScoped().protectionMode] || '自定义保护';
+    get('protectionSummary').textContent = `${agents[previewAgent.value]} 使用「${protection}」。切换样式会保留保护规则和客户端单独设置。`;
+  }
+
+  function renderAvailableModels() {
+    const list = get('availableModels');
+    const selectedModel = get('cfgModel').value.trim();
+    const query = get('modelSearch').value.trim().toLocaleLowerCase();
+    if (!availableModels) return;
+    const matches = availableModels.filter(model => !query || `${model.id} ${model.label}`.toLocaleLowerCase().includes(query));
+    const options = matches.map(model => {
+      const option = document.createElement('option');
+      option.value = model.id;
+      option.textContent = model.label === model.id ? model.id : `${model.label} · ${model.id}`;
+      option.title = option.textContent;
+      return option;
+    });
+    if (!options.length) {
+      const option = document.createElement('option');
+      option.disabled = true;
+      option.textContent = matches.length ? '没有可用模型' : '没有匹配的模型；可清空搜索或手动输入模型 ID。';
+      options.push(option);
+    }
+    list.replaceChildren(...options);
+    list.value = matches.some(model => model.id === selectedModel) ? selectedModel : '';
+    get('modelListStatus').textContent = query
+      ? `显示 ${matches.length} / ${availableModels.length} 个模型。清空搜索可滚动浏览完整列表。`
+      : `已读取 ${availableModels.length} 个模型。选择模型会填入下方字段；也可以手动输入。`;
+  }
+
+  function updateModelControls() {
+    const sameEndpoint = savedBaseUrl && get('cfgBaseUrl').value.trim() === savedBaseUrl;
+    const ready = Boolean(sameEndpoint && get('cfgModel').value.trim());
+    get('testModel').disabled = testingModel || !ready;
+    get('availableModels').disabled = !sameEndpoint || loadingModels;
+    get('refreshModels').disabled = loadingModels || !sameEndpoint;
+    if (!sameEndpoint) get('testModelResult').textContent = '先保存新接口地址，再读取模型或测试。';
+  }
+
   function updateSaveButton() {
-    const valid = maxChars.validity.valid && stallMinutes.validity.valid && !aliasError;
+    const modelReady = !get('cfgLlmEnabled').checked || Boolean(get('cfgBaseUrl').value.trim() && get('cfgModel').value.trim());
+    const valid = maxChars.validity.valid && stallMinutes.validity.valid && !aliasError && modelReady;
     get('saveConfig').disabled = saving || !valid;
     get('settingsState').textContent = !stallMinutes.validity.valid ? '停滞提醒请填 5–1440 分钟或 0'
       : !maxChars.validity.valid ? '请检查标题总字数上限' : aliasError ? '请检查项目简称' : dirty ? '尚未保存' : '';
+    if (!modelReady && !saving) get('settingsState').textContent = '启用 AI 摘要时，请填写接口地址和模型名称。';
+    else if (!dirty && !saving && valid) get('settingsState').textContent = '保存后仅影响后续标题；已有标题不会改变。';
   }
   const setDirty = value => {
     dirty = value;
     updateSaveButton();
-    for (const id of ['restyleConfig', 'regenerateConfig', 'outdatedConfig']) {
-      get(id).disabled = dirty;
-      get(id).title = dirty ? '请先保存当前配置' : id === 'outdatedConfig' ? '先扫描旧标题，不调用模型' : '';
-    }
   };
 
   function showAliasExamples(examples = [], error = '') {
@@ -349,11 +473,12 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
 
   function showClipping() {
     if (!draft) return;
+    const scoped = previewScoped();
+    const clientConfig = draft.agents?.[previewAgent.value] || {};
     const titles = [...get('previewRows').querySelectorAll('div > span:last-child')].slice(0, 8);
     const warning = get('previewClip');
     warning.hidden = !titles.some(title => title.clientWidth && title.scrollWidth > title.clientWidth);
-    const suffix = (scope().prefixPosition ?? draft.prefixPosition) === 'suffix' &&
-      (scope().prefixStyle ?? draft.prefixStyle) !== 'off' && scope().statusPrefix !== false;
+    const suffix = scoped.prefixPosition === 'suffix' && scoped.prefixStyle !== 'off' && clientConfig.statusPrefix !== false;
     warning.textContent = suffix ? '当前宽度可能遮住进度标记。可改放标题前，或选择更短的标题。' : '部分标题显示不全。将鼠标停在标题上可查看全文。';
   }
   new ResizeObserver(showClipping).observe(get('previewRows'));
@@ -361,12 +486,14 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
   function preview() {
     const revision = ++version;
     clearTimeout(timer);
-    const agent = agentSelect.value;
-    get('previewScope').textContent = agents[agent] || '全局默认';
+    const agent = previewAgent.value;
+    const scoped = previewScoped();
+    const clientConfig = draft.agents?.[agent] || {};
+    const editing = agentSelect.value === 'all' ? draft : scopedConfig(agentSelect.value);
     get('customProgress').hidden = scope().prefixStyle !== 'custom';
-    const style = scope().prefixStyle || draft.prefixStyle;
-    const hidden = style === 'off' || scope().statusPrefix === false;
-    const silentRunning = style === 'custom' && !(scope().prefixes?.running ?? draft.prefixes.running);
+    const style = scoped.prefixStyle;
+    const hidden = editing.prefixStyle === 'off' || (agentSelect.value !== 'all' && scope().statusPrefix === false);
+    const silentRunning = editing.prefixStyle === 'custom' && !editing.prefixes.running;
     get('cfgPosition').disabled = hidden;
     get('cfgProgressMode').disabled = hidden || silentRunning;
     get('progressHint').textContent = hidden ? '已隐藏进度，侧栏仅显示标题正文。'
@@ -377,13 +504,16 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
         const result = await api('/api/style-preview', { method: 'POST', body: { config: draft, agent } });
         if (revision !== version || !get('settingsForm')) return;
         showAliasExamples(result.aliasExamples, result.aliasError);
+        updateProtectionSummary();
         if (result.unsupported && !hidden && !silentRunning) {
-          get('cfgProgressMode').disabled = true;
-          get('progressHint').textContent = result.unsupported;
+          if (agentSelect.value !== 'all' && agentSelect.value === agent) {
+            get('cfgProgressMode').disabled = true;
+            get('progressHint').textContent = result.unsupported;
+          }
         }
         const container = get('previewRows');
         container.replaceChildren();
-        for (const row of result.rows) {
+        for (const row of result.rows.filter(row => ['running', 'review', 'done'].includes(row.status))) {
           const line = document.createElement('div');
           const label = document.createElement('span');
           label.textContent = labels[row.status];
@@ -395,14 +525,13 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
         }
         showClipping();
         const notes = [];
-        if ((scope().titleStyle ?? draft.titleStyle) === 'keywords') {
-          notes.push('左侧用一个关键词标明项目或主题，右侧概括具体动作。');
+        if (style === 'focus' && clientConfig.statusPrefix !== false) {
+          notes.push('少打扰模式会隐藏已完成、已中断和未知状态的标记。');
         }
-        if ((scope().prefixStyle ?? draft.prefixStyle) === 'focus' && scope().statusPrefix !== false) {
-          notes.push('专注模式隐藏已完成、已中断和未知状态的标记。');
-        }
+        if (result.unsupported) notes.push(result.unsupported);
         if (result.rows.some(row => !row.title)) notes.push('部分示例放不下，可缩短进度标记或调高标题总字数上限。');
-        get('previewNote').textContent = notes.join('') || '中文示例，不会修改真实会话。';
+        if (hasClientOverride(agent)) notes.push('此客户端有单独的规则，预览显示的是该客户端实际效果。推荐设置只调整全局默认。');
+        get('previewNote').textContent = notes.join(' ') || '中文示例，不会读取或修改真实会话。';
       } catch (error) {
         if (revision === version && get('previewNote')) get('previewNote').textContent = '预览失败，' + error.message;
       }
@@ -431,12 +560,25 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
       select.value = target[key] ?? '';
     }
     fillMarks();
+    updatePresetState();
+    updateProtectionSummary();
     preview();
   }
 
   function populate(config) {
+    const nextBaseUrl = config.llm.baseUrl || '';
+    if (draft && savedBaseUrl !== nextBaseUrl) {
+      availableModels = null;
+      get('availableModels').replaceChildren(Object.assign(document.createElement('option'), {
+        disabled: true,
+        textContent: '接口地址已更改，请重新读取模型列表。',
+      }));
+      get('modelSearch').value = '';
+      get('modelListStatus').textContent = '接口地址已更改，旧模型列表已清空。';
+    }
     draft = config;
     draft.projectAliases ??= [];
+    savedBaseUrl = nextBaseUrl;
     hadAliases = draft.projectAliases.length > 0;
     aliases.replaceChildren();
     draft.projectAliases.forEach(appendAliasRow);
@@ -446,6 +588,8 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     get('cfgLanguage').value = draft.llm.language;
     get('cfgBaseUrl').value = draft.llm.baseUrl;
     get('cfgModel').value = draft.llm.model;
+    get('testModelResult').textContent = '';
+    renderAvailableModels();
     savedMaxChars = draft.llm.maxTitleChars ?? Number(maxChars.defaultValue);
     maxChars.value = savedMaxChars;
     stallMinutes.value = draft.stallMinutes ?? Number(stallMinutes.defaultValue);
@@ -454,6 +598,8 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     get('cfgCustomInstr').value = draft.llm.customInstruction;
     otherChanges = false;
     setDirty(false);
+    updatePresetState();
+    updateModelControls();
     showAliasExamples();
     loadPreferences();
     resizePreview();
@@ -463,10 +609,96 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     updateGlobalBadge(draft);
   }
 
+  document.querySelectorAll('[data-title-preset]').forEach(button => {
+    button.addEventListener('click', () => {
+      Object.assign(draft, recommended[button.dataset.titlePreset]);
+      draft.prefixes = { ...presets[draft.prefixStyle] };
+      showSuggestions();
+      otherChanges = true;
+      agentSelect.value = 'all';
+      setDirty(true);
+      renderScope();
+      toast(`已选择「${presetLabels[button.dataset.titlePreset]}」，保存后生效。`);
+    });
+  });
+
+  previewAgent.addEventListener('change', () => {
+    updateProtectionSummary();
+    preview();
+  });
+
+  get('modelSearch').addEventListener('input', renderAvailableModels);
+  get('modelSearch').addEventListener('keydown', event => {
+    if (event.key === 'Enter') event.preventDefault();
+  });
+  get('availableModels').addEventListener('change', event => {
+    if (!availableModels?.some(model => model.id === event.target.value)) return;
+    get('cfgModel').value = event.target.value;
+    get('cfgModel').dispatchEvent(new Event('input', { bubbles: true }));
+  });
+
+  get('refreshModels').addEventListener('click', async () => {
+    if (loadingModels || !savedBaseUrl) return;
+    loadingModels = true;
+    const endpoint = savedBaseUrl;
+    updateModelControls();
+    const status = get('modelListStatus');
+    status.textContent = '正在读取当前已保存接口的可用模型…';
+    try {
+      const result = await api('/api/models', { signal: AbortSignal.timeout(30000) });
+      if (endpoint !== savedBaseUrl) return;
+      availableModels = result.models.map(({ id, label }) => ({ id, label: label || id }));
+      renderAvailableModels();
+      if (!availableModels.length) status.textContent = '接口未返回模型 ID；仍可手动输入模型名称。';
+    } catch (error) {
+      if (endpoint === savedBaseUrl) status.textContent = `读取模型失败，${error.message}。可手动输入模型 ID。`;
+    } finally {
+      loadingModels = false;
+      updateModelControls();
+    }
+  });
+
+  get('testModel').addEventListener('click', async () => {
+    if (testingModel || get('testModel').disabled) return;
+    testingModel = true;
+    updateModelControls();
+    const resultNode = get('testModelResult');
+    const baseUrl = savedBaseUrl;
+    const model = get('cfgModel').value.trim();
+    const stillSelected = () => baseUrl === savedBaseUrl && baseUrl === get('cfgBaseUrl').value.trim() && model === get('cfgModel').value.trim();
+    resultNode.textContent = '正在用示例文本测试模型…';
+    resultNode.className = 'note';
+    try {
+      const result = await api('/api/test-llm', { method: 'POST', body: { baseUrl, model }, signal: AbortSignal.timeout(65000) });
+      if (!stillSelected()) return;
+      const check = value => value === undefined ? '未检验' : value ? '通过' : '未通过';
+      const samples = result.schemaOk && result.sampleTitles
+        ? ['简洁 · ' + (result.sampleTitles.short || '无可用候选'), '标准 · ' + (result.sampleTitles.standard || '无可用候选'), '详细 · ' + (result.sampleTitles.detailed || '无可用候选')]
+        : [];
+      resultNode.textContent = [
+        `连接${check(result.transportOk)} · 格式${check(result.schemaOk)} · 主题${check(result.topicOk)} · ${result.latencyMs ?? '?'} ms`,
+        result.error,
+        ...samples,
+      ].filter(Boolean).join('\n');
+      resultNode.className = result.ok ? 'success' : 'issue';
+    } catch (error) {
+      if (!stillSelected()) return;
+      resultNode.textContent = `测试失败：${error.message}`;
+      resultNode.className = 'issue';
+    } finally {
+      testingModel = false;
+      updateModelControls();
+    }
+  });
+
   form.addEventListener('input', event => {
     const input = event.target;
     if (aliases.contains(input)) return;
-    if (input === agentSelect) return renderScope();
+    if (input === agentSelect) {
+      if (agentSelect.value !== 'all') previewAgent.value = agentSelect.value;
+      return renderScope();
+    }
+    if (input.id === 'previewAgent' || input.id === 'modelSearch' || input.id === 'availableModels') return;
     if (input.id === 'previewWidth') return resizePreview();
     if (input === maxChars || input === stallMinutes) {
       const minutes = stallMinutes.valueAsNumber;
@@ -500,7 +732,11 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     draft.enabled = get('cfgEnabled').checked;
     draft.llm.enabled = get('cfgLlmEnabled').checked;
     draft.llm.language = get('cfgLanguage').value;
+    if (input.id === 'cfgModel' && availableModels) get('availableModels').value = input.value.trim();
+    if (['cfgBaseUrl', 'cfgModel'].includes(input.id)) get('testModelResult').textContent = '';
     if (input.id === 'cfgTitleStyle' || input.id === 'cfgTitleLength') showSuggestions();
+    updateModelControls();
+    updatePresetState();
     setDirty(true);
     preview();
   });
@@ -510,9 +746,9 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     if (saving || aliasError) return;
     const turns = get('cfgRetitleTurns').value.trim().split(/[,，\s]+/).map(Number);
     if (!turns.every(turn => Number.isInteger(turn) && turn > 0)) return toast('请用逗号分隔正整数轮次，例如 1, 3。');
-    const llm = { ...draft.llm, baseUrl: get('cfgBaseUrl').value.trim(), model: get('cfgModel').value.trim(),
+    const llm = { ...draft.llm, baseUrl: get('cfgBaseUrl').value.trim() || draft.llm.baseUrl, model: get('cfgModel').value.trim() || draft.llm.model,
       retitleOnTurns: turns, customInstruction: get('cfgCustomInstr').value.trim() };
-    if (!llm.baseUrl || !llm.model) return toast('请填写接口地址与模型名称。');
+    if (llm.enabled && (!get('cfgBaseUrl').value.trim() || !get('cfgModel').value.trim())) return toast('启用 AI 摘要时，请填写接口地址与模型名称。');
     const patch = { enabled: draft.enabled, agents: draft.agents, llm, prefixes: draft.prefixes, stallMinutes: stallMinutes.valueAsNumber,
       projectAliases: draft.projectAliases, learnPreferences: draft.learnPreferences === true };
     for (const key of Object.keys(choices)) patch[key] = draft[key];
@@ -526,9 +762,6 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     } catch (error) { toast('保存失败，' + error.message); }
     finally { saving = false; updateSaveButton(); }
   });
-  get('restyleConfig').onclick = () => previewExisting(agentSelect.value, 'restyle');
-  get('regenerateConfig').onclick = () => previewExisting(agentSelect.value, 'backfill');
-  get('outdatedConfig').onclick = () => previewExisting(agentSelect.value, 'outdated');
   async function loadConfigUI() {
     if (dirty) return loadPreferences();
     try {

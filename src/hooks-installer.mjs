@@ -154,54 +154,201 @@ function inspectCodexHooks(home) {
   });
 }
 
-function listCodexHooks(home) {
-  return new Promise(resolve => {
-    const child = spawn(process.platform === 'win32' ? 'codex.exe' : 'codex', ['app-server', '--listen', 'stdio://'], {
-      cwd: home,
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'ignore'],
-      timeout: 5000,
-    });
-    const lines = createInterface({ input: child.stdout });
+const CODEX_HOOKS_TIMEOUT_MS = 5000;
+const CODEX_APP_LOOKUP_TIMEOUT_MS = 2500;
+const CODEX_APP_CACHE_MS = 30000;
+let codexAppCache = { expiresAt: 0, executable: null, error: null, pending: null };
+
+function packagedCodexExecutable(installLocation) {
+  const executable = path.join(installLocation, 'app', 'resources', 'codex.exe');
+  if (!fs.existsSync(executable)) throw new Error(`Codex 应用目录中缺少 ${executable}`);
+  return executable;
+}
+
+function findPackagedCodexExecutable({ env = process.env, spawnProcess = spawn } = {}) {
+  if (codexAppCache.pending) return codexAppCache.pending;
+  if (Date.now() < codexAppCache.expiresAt) {
+    if (codexAppCache.executable) return Promise.resolve(codexAppCache.executable);
+    return Promise.reject(new Error(codexAppCache.error));
+  }
+
+  const systemRoot = env.SystemRoot || env.WINDIR || 'C:\\Windows';
+  const powershell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const script = '$package = Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue | Select-Object -First 1; if ($package) { $package.InstallLocation }';
+  const pending = new Promise((resolve, reject) => {
+    let child;
+    let output = '';
     let settled = false;
-    const finish = result => {
+    let timer;
+    const finish = (error, value) => {
       if (settled) return;
       settled = true;
-      lines.close();
-      child.stdout.destroy();
-      child.stdin.end();
-      resolve(result);
+      clearTimeout(timer);
+      if (error) child?.kill();
+      error ? reject(error) : resolve(value);
     };
-    child.once('error', () => finish(null));
-    child.once('exit', () => finish(null));
-    child.stdin.once('error', () => finish(null));
-    const send = (method, params, id) => child.stdin.write(JSON.stringify({ method, params, id }) + '\n');
-    lines.on('line', line => {
-      let message;
-      try { message = JSON.parse(line); } catch { return; }
-      if (message.id === 1 && message.result) {
-        send('initialized', {});
-        send('hooks/list', { cwds: [home] }, 2);
-      } else if (message.id === 2 || message.error) {
-        finish(message.result?.data?.[0]?.hooks ?? null);
-      }
+
+    timer = setTimeout(() => finish(new Error(`Codex 安装目录查询超过 ${CODEX_APP_LOOKUP_TIMEOUT_MS} 毫秒`)), CODEX_APP_LOOKUP_TIMEOUT_MS);
+    try {
+      child = spawnProcess(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch (error) {
+      finish(new Error(`无法启动 PowerShell 查询 Codex 安装目录：${error.message}`));
+      return;
+    }
+
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      output += chunk;
+      if (output.length > 4096) finish(new Error('Codex 安装目录查询返回了过多数据'));
     });
-    send('initialize', { clientInfo: { name: 'agent_title_sync', version: PACKAGE_VERSION }, capabilities: { experimentalApi: true } }, 1);
+    child.once('error', error => finish(new Error(`无法运行 PowerShell 查询 Codex 安装目录：${error.message}`)));
+    child.once('close', (code, signal) => {
+      if (code !== 0) return finish(new Error(`Codex 安装目录查询失败（退出码 ${code ?? '未知'}${signal ? `，信号 ${signal}` : ''}）`));
+      const installLocation = output.trim();
+      if (!installLocation) return finish(new Error('当前 Windows 用户未注册 OpenAI.Codex 桌面应用'));
+      try { finish(null, packagedCodexExecutable(installLocation)); }
+      catch (error) { finish(error); }
+    });
+  });
+  codexAppCache.pending = pending.then(executable => {
+    codexAppCache = { expiresAt: Date.now() + CODEX_APP_CACHE_MS, executable, error: null, pending: null };
+    return executable;
+  }, error => {
+    codexAppCache = { expiresAt: Date.now() + CODEX_APP_CACHE_MS, executable: null, error: error.message, pending: null };
+    throw error;
+  });
+  return codexAppCache.pending;
+}
+
+function listCodexHooks(home, options = {}) {
+  const platform = options.platform || process.platform;
+  const spawnProcess = options.spawnProcess || spawn;
+  const resolveFallback = options.resolveFallback || findPackagedCodexExecutable;
+  const timeoutMs = options.timeoutMs || CODEX_HOOKS_TIMEOUT_MS;
+  return new Promise(resolve => {
+    const explicitExecutable = options.executable || process.env.AGENT_TITLE_SYNC_CODEX_EXE;
+    let executable = explicitExecutable || (platform === 'win32' ? null : 'codex');
+    let packagedExecutable = null;
+    let packagedLookupAttempted = false;
+    let pathFallbackAttempted = false;
+    let packageLookupError = '';
+    let settled = false;
+    let child;
+    let lines;
+    let timer;
+
+    const finish = (result, terminate = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      lines?.close();
+      child?.stdout?.destroy();
+      if (terminate) child?.kill();
+      child?.stdin?.end();
+      resolve({ ...result, executable });
+    };
+
+    const fail = (errorCode, message, terminate = false) => finish({ hooks: null, errorCode, message }, terminate);
+    const protocolError = message => fail('PROTOCOL_ERROR', message || 'Codex app-server 返回了无法识别的 hooks/list 响应');
+
+    const launch = () => {
+      if (platform === 'win32' && !explicitExecutable && !packagedLookupAttempted) {
+        packagedLookupAttempted = true;
+        Promise.resolve().then(() => resolveFallback()).then(found => {
+          if (settled) return;
+          packagedExecutable = found || null;
+          executable = found || 'codex.exe';
+          launch();
+        }, error => {
+          if (settled) return;
+          packageLookupError = error.message;
+          executable = 'codex.exe';
+          launch();
+        });
+        return;
+      }
+      try {
+        child = spawnProcess(executable, ['app-server', '--listen', 'stdio://'], {
+          cwd: home,
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'ignore'],
+        });
+      } catch (error) {
+        onSpawnError(error);
+        return;
+      }
+
+      lines = createInterface({ input: child.stdout });
+      child.once('error', onSpawnError);
+      child.once('exit', (code, signal) => fail('PROCESS_EXITED',
+        `Codex app-server 在返回钩子列表前退出（退出码 ${code ?? '未知'}${signal ? `，信号 ${signal}` : ''}）`));
+      child.stdin.once('error', error => fail('STDIN_ERROR', `无法向 Codex app-server 发送核验请求：${error.message}`));
+      lines.on('line', line => {
+        let message;
+        try { message = JSON.parse(line); } catch { return; }
+        if (message.id === 1) {
+          if (message.error) return protocolError(`Codex app-server 初始化失败：${message.error.message || JSON.stringify(message.error)}`);
+          if (!message.result) return protocolError('Codex app-server 未返回初始化结果');
+          try {
+            child.stdin.write(JSON.stringify({ method: 'initialized', params: {} }) + '\n');
+            child.stdin.write(JSON.stringify({ method: 'hooks/list', params: { cwds: [home] }, id: 2 }) + '\n');
+          } catch (error) { fail('STDIN_ERROR', `无法向 Codex app-server 发送钩子核验请求：${error.message}`); }
+        } else if (message.id === 2) {
+          if (message.error) return protocolError(`Codex 拒绝 hooks/list 核验：${message.error.message || JSON.stringify(message.error)}`);
+          const loaded = message.result?.data?.[0]?.hooks;
+          if (!Array.isArray(loaded)) return protocolError('Codex app-server 未返回预期的 hooks/list 钩子数组');
+          finish({ hooks: loaded, errorCode: null, message: null });
+        }
+      });
+      timer = setTimeout(() => fail('TIMEOUT', `Codex app-server 在 ${timeoutMs} 毫秒内未返回 hooks/list`, true), timeoutMs);
+      child.once('spawn', () => {
+        try {
+          child.stdin.write(JSON.stringify({ method: 'initialize', params: {
+            clientInfo: { name: 'agent_title_sync', version: PACKAGE_VERSION }, capabilities: { experimentalApi: true },
+          }, id: 1 }) + '\n');
+        } catch (error) { fail('STDIN_ERROR', `无法向 Codex app-server 发送初始化请求：${error.message}`); }
+      });
+    };
+
+    async function onSpawnError(error) {
+      if (error.code === 'ENOENT' && platform === 'win32' && packagedExecutable && !pathFallbackAttempted) {
+        pathFallbackAttempted = true;
+        clearTimeout(timer);
+        lines?.close();
+        child?.stdout?.destroy();
+        child?.stdin?.end();
+        executable = 'codex.exe';
+        launch();
+        return;
+      }
+      fail(error.code === 'ENOENT' ? 'EXECUTABLE_NOT_FOUND' : error.code || 'SPAWN_ERROR',
+        error.code === 'ENOENT'
+          ? `找不到 Codex 可执行文件：${executable}${packageLookupError ? `；桌面应用路径查询失败：${packageLookupError}` : ''}`
+          : `无法启动 Codex app-server：${error.message}`);
+    }
+
+    launch();
   });
 }
 
-export async function getVerifiedHooksStatus(agent = 'all') {
-  const hooks = getHooksStatus(agent);
+export async function getVerifiedHooksStatus(agent = 'all', opts = {}) {
+  const hooks = getHooksStatus(agent, opts);
   const info = hooks.codex;
   if (info?.status !== 'installed') return hooks;
-  const loaded = await listCodexHooks(os.homedir()).catch(() => null);
-  if (!Array.isArray(loaded)) {
+  const result = await listCodexHooks(resolveHome(opts), opts.codexVerification);
+  info.verification = result.hooks
+    ? { status: 'verified', executable: result.executable, errorCode: null, message: null }
+    : { status: 'unavailable', executable: result.executable, errorCode: result.errorCode, message: result.message };
+  if (!Array.isArray(result.hooks)) {
     info.status = 'unverified';
-    info.detail = '已写入配置，无法通过 Codex hooks/list 核实是否获信任。请在 Codex 的 /hooks 中检查。';
+    info.detail = `已写入配置，但当前无法核验 Codex 钩子（${result.message}）。请检查 Codex 应用是否可用。`;
     return hooks;
   }
   const expected = CODEX_EVENTS.map(event => event[0].toLowerCase() + event.slice(1));
-  const ours = loaded.filter(hook => hook?.source === 'user' && hook.sourcePath && path.relative(info.path, hook.sourcePath) === '' &&
+  const ours = result.hooks.filter(hook => hook?.source === 'user' && hook.sourcePath && path.relative(info.path, hook.sourcePath) === '' &&
     expected.includes(hook.eventName) && isOurHookEntry(hook));
   info.untrustedEvents = ours.filter(hook => !['trusted', 'managed'].includes(hook.trustStatus)).map(hook => hook.eventName);
   info.disabledEvents = ours.filter(hook => !hook.enabled).map(hook => hook.eventName);

@@ -44,6 +44,51 @@ test('version endpoint reports the running build and the current local sources',
   assert.deepEqual(disk, running);
 });
 
+test('model list uses saved credentials, reads all pages and only publishes names and IDs', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  const apiKey = 'model-test-only';
+  config.updateConfig({ llm: { apiKey, baseUrl: 'https://models.invalid/v1/' } });
+  const originalFetch = globalThis.fetch;
+  let failed = false;
+  context.mock.method(globalThis, 'fetch', async (request, options) => {
+    if (!String(request).startsWith('https://models.invalid/')) return originalFetch(request, options);
+    assert.equal(options.headers.Authorization, 'Bearer ' + apiKey);
+    assert.equal(options.redirect, 'error');
+    if (failed) return new Response(apiKey, { status: 403 });
+    if (request.searchParams.has('after')) {
+      assert.equal(request.searchParams.get('after'), 'group/local');
+      return Response.json({ data: [{ id: 'group/local', magpie_label: '本地组' }, { id: 'other', apiKey }] });
+    }
+    assert.equal(request.pathname, '/v1/models');
+    return Response.json({ data: [{ id: 'group/local' }], has_more: true, last_id: 'group/local' });
+  });
+  assert.deepEqual((await api('models')).models, [{ id: 'group/local', label: '本地组' }, { id: 'other' }]);
+  failed = true;
+  const result = await api('models', null, 502);
+  assert.match(result.error, /403/);
+  assert.equal(result.error.includes(apiKey), false);
+  await api('test-llm', { baseUrl: 'https://other.invalid', model: 'other' }, 400);
+  assert.equal(config.loadConfig().llm.model, settings.llm.model);
+});
+
+test('web regeneration requires explicit adoption and respects intervening manual edits', async context => {
+  const { names, model } = mockOutdated(context, [['one-preview', '✅ 旧标题'], ['two-preview', '✅ 第二条']]);
+  const suggest = sessionId => api('sessions/regenerate', { agent: 'codex', sessionId });
+  const first = await suggest('one-preview');
+  assert.equal(names.get('one-preview'), '✅ 旧标题');
+  assert.ok(first.candidateId, first.error);
+  const applied = await api('sessions/adopt', { candidateId: first.candidateId, newTitle: '替换候选' });
+  assert.ok(applied.ok, applied.error);
+  assert.equal(names.get('one-preview'), first.newTitle);
+  assert.equal(model.calls, 1);
+  await api('sessions/adopt', { candidateId: first.candidateId }, 409);
+  const second = await suggest('two-preview');
+  names.set('two-preview', '手动设置');
+  assert.equal((await api('sessions/adopt', { candidateId: second.candidateId })).skipped, true);
+  assert.equal(names.get('two-preview'), '手动设置');
+});
+
 test('same-project duplicates use saved candidates across pages and recheck before applying or restoring', async context => {
   const settings = config.loadConfig();
   const adapter = ADAPTERS.codex;
@@ -117,6 +162,8 @@ test('only legacy default title limits migrate to 60 and explicit settings survi
 
 test('web settings preview uses client overrides without persisting them or exposing the model key', async () => {
   const html = await (await fetch(url, { signal: AbortSignal.timeout(5000) })).text();
+  const ids = [...html.split('<script>')[0].matchAll(/\sid="([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(ids.filter((id, index) => ids.indexOf(id) !== index), []);
   assert.doesNotThrow(() => new vm.Script(html.match(/<script>([\s\S]+?)<\/script>/)[1]));
   assert.match(html, /id="cfgMaxChars"[^>]*min="8"[^>]*max="80"[^>]*value="60"/);
   config.saveConfig({ llm: { apiKey: 'test-key' } });
@@ -291,6 +338,11 @@ test('session pages, full locks and preview snapshots only affect selected sessi
   assert.equal(entries[0].title, 'alpha ✅');
   assert.equal(entries[2].title, '✅ charlie');
   await api('apply-preview', selection, 409);
+  assert.ok(applied.remainingPreview?.previewId);
+  assert.equal(applied.remainingPreview.items.length, 1);
+  const rest = await api('apply-preview', { previewId: applied.remainingPreview.previewId, indices: [0] });
+  assert.equal(rest.succeeded, 1);
+  assert.equal((await api('restore', { snapshotId: rest.snapshotId })).restored, 1);
   await api('restore', { snapshotPath: applied.snapshotPath }, 409);
   const restored = await api('restore', { snapshotId: applied.snapshotId });
   assert.equal(restored.restored, 1);
@@ -305,6 +357,30 @@ test('session pages, full locks and preview snapshots only affect selected sessi
   assert.equal(conflict.skipped, 1);
   assert.ok(conflict.items[0].error);
   assert.equal(entries[2].title, 'FPGA');
+});
+
+test('outdated selection generates only checked indices and stale refresh keeps other previews', async context => {
+  const { model, scan } = mockOutdated(context, [['pending-a', '✅ 第一条旧标题'], ['pending-b', '✅ 第二条旧标题']]);
+  const initial = await scan();
+  await api('outdated', { scanId: initial.scanId, action: 'preview', indices: [1] });
+  assert.equal(model.calls, 1);
+  await api('outdated', { agent: 'codex' }).then(result => assert.equal(result.items[0].pending, true));
+  const ready = await scan();
+  assert.equal(ready.items.filter(item => item.pending).length, 1);
+  const generated = ready.items.findIndex(item => item.pending);
+  await api('outdated', { scanId: ready.scanId, action: 'preview', indices: [99] }, 400);
+
+  await api('outdated', { scanId: ready.scanId, action: 'preview', indices: [generated] });
+  assert.equal(model.calls, 2);
+  await api('config', { llm: { customInstruction: '摘要改为强调技术决策' } });
+  const stale = await scan();
+  assert.ok(stale.items.some(item => item.stale));
+  const staleIndex = stale.items.findIndex(item => item.stale);
+  await api('outdated', { scanId: stale.scanId, action: 'stale', indices: [staleIndex + 100] }, 400);
+  const refreshed = await api('outdated', { scanId: stale.scanId, action: 'stale', indices: [staleIndex] });
+  assert.equal(model.calls, 3);
+  assert.equal(refreshed.items.filter(item => item.ok && !item.skipped && !item.applied && item.newTitle).length, 1);
+  assert.ok(refreshed.items.some(item => item.ok && !item.skipped && !item.applied && item.newTitle));
 });
 
 function mockOutdated(context, entries) {
@@ -325,6 +401,7 @@ function mockOutdated(context, entries) {
   context.mock.method(globalThis, 'fetch', async (request, options) => {
     if (!String(request).startsWith('https://mock.invalid/')) return originalFetch(request, options);
     model.calls++;
+    if (model.beforeReply) await model.beforeReply();
     if (model.fail) return new Response(null, { status: 503 });
     const content = JSON.stringify({ keepTitle: false, state: 'done', keyword: '数据库',
       summaries: { short: '查超时', standard: '修复连接池超时', detailed: '排查超时并优化断线重连' } });
@@ -338,6 +415,69 @@ function mockOutdated(context, entries) {
   const scan = () => api('outdated', { agent: 'codex' });
   return { names, model, scan };
 }
+
+test('full scan includes current titles, isolates drafts, protects manual edits and supports undo', async context => {
+  const { names, model, scan } = mockOutdated(context, [
+    ['full-current', '✅ 当前规则'], ['full-old', '✅ 旧版标题'], ['full-hand', '✅ 初始标题'], ['full-active', '✅ 进行中'],
+  ]);
+  const { titleRuleId } = await import('../src/llm.mjs');
+  config.upsertSessionRecord('codex', 'full-current', { titleRule: titleRuleId(config.forAgent(config.loadConfig(), 'codex')) });
+  config.upsertSessionRecord('codex', 'full-active', { status: 'running' });
+  names.set('full-hand', '手动命名');
+  const full = () => api('outdated', { agent: 'codex', full: true });
+  const initial = await full();
+  assert.equal(initial.full, true);
+  assert.deepEqual(initial.counts, { all: 4, offline: 0, protected: 1, running: 1, excluded: 0 });
+  assert.equal(initial.total, 2);
+  await api('outdated', { scanId: initial.scanId, action: 'apply' }, 409);
+  assert.equal(model.calls, 0);
+  const preview = await api('outdated', { scanId: initial.scanId, action: 'regenerate' });
+  assert.equal(names.get('full-current'), '✅ 当前规则');
+  const legacy = await scan();
+  assert.deepEqual(legacy.items.map(row => row.sessionId), ['full-old']);
+  assert.equal(legacy.items[0].pending, true);
+  const reopened = await full();
+  assert.equal(model.calls, 2);
+  assert.deepEqual(reopened.items.map(row => row.candidateId), preview.items.map(row => row.candidateId));
+  names.set('full-old', '预览后手动改名');
+  const applied = await api('apply-preview', { previewId: reopened.previewId, indices: [0, 1] });
+  assert.equal(applied.succeeded, 1);
+  assert.equal(applied.skipped, 1);
+  assert.equal(names.get('full-current'), '✅ 数据库 · 修复连接池超时');
+  const afterWrite = await full();
+  assert.equal(afterWrite.items.find(row => row.sessionId === 'full-current').adopted, true);
+  assert.equal(afterWrite.previewId, null);
+  assert.equal((await api('restore', { snapshotId: applied.snapshotId })).restored, 1);
+  assert.equal(names.get('full-current'), '✅ 当前规则');
+  assert.equal(names.get('full-old'), '预览后手动改名');
+  assert.equal(names.get('full-hand'), '手动命名');
+});
+
+test('full generation pauses after in-flight requests and resumes only unfinished rows', async context => {
+  const entries = Array.from({ length: 14 }, (_, index) => ['pause-' + index, '✅ 原始名称' + index]);
+  const { names, model } = mockOutdated(context, entries);
+  const { scanId } = await api('outdated', { agent: 'codex', full: true });
+  let pause;
+  model.beforeReply = () => pause ??= api('outdated', { scanId, action: 'progress' }).then(async progress => {
+    await api('outdated', { scanId, action: 'pause' });
+    return progress;
+  });
+  const paused = await api('outdated', { scanId, action: 'regenerate' });
+  const progress = await pause;
+  assert.equal(progress.stage, 'llm');
+  assert.equal(progress.total, entries.length);
+  assert.ok(paused.remaining > 0 && paused.remaining < entries.length);
+  assert.equal(model.calls + paused.remaining, entries.length);
+  model.beforeReply = null;
+  const reopened = await api('outdated', { agent: 'codex', full: true });
+  assert.equal(reopened.remaining, paused.remaining);
+  assert.equal(reopened.items.filter(row => row.newTitle).length, model.calls);
+  const completed = await api('outdated', { scanId: reopened.scanId, action: 'resume' });
+  assert.equal(completed.remaining, 0);
+  assert.ok(completed.items.every(row => row.ok && row.newTitle));
+  assert.equal(model.calls, entries.length);
+  assert.deepEqual([...names], entries);
+});
 
 test('outdated scan pins proven legacy titles, reuses remaining previews and rolls back same-name updates', async context => {
   const { names, model, scan } = mockOutdated(context, [
