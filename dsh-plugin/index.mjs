@@ -10,6 +10,7 @@ import {
 import {
   resolveTitleProtection,
   composeTitle,
+  runningTitle,
   extractFallbackCoreTitle,
   isGreeting,
   selectDisplayTitle,
@@ -17,11 +18,13 @@ import {
   statusDetail,
   heuristicInferFinalState,
 } from '../src/title-utils.mjs';
-import { dshTitleSource } from '../src/adapters/dsh.mjs';
+import { dshActivity, dshTitleSource } from '../src/adapters/dsh.mjs';
+import { PROGRESS_INTERVAL, attentionReason, stageFields } from '../src/progress.mjs';
 import { generatedTitleFields, summarizeTitleAndState, titleRuleId } from '../src/llm.mjs';
 
 export const name = 'dsh-agent-title-sync';
 export const inject = ['sessions', 'sessionTitle'];
+const progressEvents = new Set(['tool/call', 'tool/result', 'todo/write', 'approval/asked', 'approval/decided', 'job/registered', 'job/settled']);
 
 function extractText(content) {
   if (typeof content === 'string') return content.trim();
@@ -67,8 +70,17 @@ export function apply(ctx) {
     return { rawTitle, ...protection, preserve: protection.locked || statusOnly };
   }
 
+  function displayTitle(current, core, cfg, patch) {
+    const showPrefix = cfg.agents.dsh.statusPrefix !== false;
+    if (showPrefix && patch.status === 'running' && patch.progress) {
+      const title = runningTitle(core, cfg, patch.progress, byteLimit());
+      if (title || !current.preserve) return title;
+    }
+    return composeTitle(patch.statusDetail, core, cfg, showPrefix, true);
+  }
+
   function writeTitle(session, current, core, cfg, record, patch) {
-    const title = composeTitle(patch.statusDetail, core, cfg, cfg.agents.dsh.statusPrefix !== false, true);
+    const title = displayTitle(current, core, cfg, patch);
     if (!title || ctx.sessions.get(session.id) !== session) return;
     if ((ctx.sessionTitle.get(session)?.title || '') !== current.rawTitle) return;
     if (Buffer.byteLength(title) > byteLimit()) return;
@@ -103,13 +115,15 @@ export function apply(ctx) {
       const current = currentTitle(session, latest, active);
       const eligible = !current.preserve && active.llm.enabled && llmRes.source === 'llm' && titleRuleId(cfg) === titleRuleId(active);
       const status = eventKind === 'stop' && eligible ? llmRes.state : latest.status;
-      const detail = statusDetail(status, messages.lastAssistant);
+      const detail = latest.waitingForTool ? latest.statusDetail : statusDetail(status, messages.lastAssistant);
       const candidate = eligible && !llmRes.keepTitle
         ? selectDisplayTitle(llmRes.titles, active, detail, active.agents.dsh.statusPrefix !== false, byteLimit()) : '';
       const accepted = eligible && (llmRes.keepTitle || Boolean(candidate));
       const core = accepted && candidate ? candidate : current.coreTitle;
       const saved = writeTitle(session, current, core, active, latest, {
         status, statusDetail: detail,
+        progress: status === 'running' ? latest.progress : undefined,
+        attentionReason: attentionReason(detail, messages.lastAssistant),
         ...(accepted ? { llmTitledTurn: latest.turnCount } : {}),
         ...(accepted && !llmRes.keepTitle ? generatedTitleFields(llmRes, cfg) : {}),
       });
@@ -136,8 +150,39 @@ export function apply(ctx) {
     }
   }
 
+  function updateProgress(session, event) {
+    const cfg = forAgent(loadConfig(), 'dsh');
+    if (!cfg.enabled || !cfg.agents.dsh.enabled || !cfg.agents.dsh.statusPrefix || cfg.prefixStyle === 'off' || cfg.protectionMode === 'manual') return;
+    const record = getSessionRecord('dsh', session.id);
+    if (!record || record.fullyLocked || !record.lastWrittenCore || record.coreTitle !== record.lastWrittenCore ||
+        (record.status !== 'running' && !record.waitingForTool)) return;
+    const basic = cfg.progressMode === 'basic';
+    const clearStage = basic && record.progress;
+    const needsResponse = event.type === 'approval/asked' || (event.type === 'tool/call' && event.data?.name === 'ask_user_question');
+    if (basic && !clearStage && !record.waitingForTool && !needsResponse) return;
+    const current = currentTitle(session, record, cfg);
+    if (current.rawTitle !== record.lastWrittenTitle) return;
+    const log = session.log || [];
+    const latest = log.at(-1);
+    const recorded = latest === event || (event.seq != null && latest?.seq === event.seq);
+    const activity = dshActivity(recorded ? log : [...log, event]);
+    if (activity?.event !== 'start' || activity.at < (record.lastHookAt || 0) - 5000) return;
+    const waiting = activity.progress.waiting;
+    const now = Date.now();
+    const progress = !waiting && !basic ? stageFields(activity.progress) : undefined;
+    if (!waiting && !record.waitingForTool && !clearStage && (!progress || now - (record.lastProgressAt || 0) < PROGRESS_INTERVAL)) return;
+    const detail = waiting || 'running';
+    const patch = {
+      status: waiting ? 'waiting' : 'running', statusDetail: detail, waitingForTool: Boolean(waiting),
+      attentionReason: attentionReason(detail), lastProgressAt: now, progress,
+    };
+    if (!clearStage && detail === record.statusDetail && displayTitle(current, current.coreTitle, cfg, patch) === current.rawTitle) return;
+    writeTitle(session, current, current.coreTitle, cfg, record, patch);
+  }
+
   ctx.on('session/event', (session, event) => {
     try {
+      if (progressEvents.has(event.type)) return updateProgress(session, event);
       const starting = event.type === 'user/message' && event.data?.source?.kind === 'user';
       if (!starting && event.type !== 'turn/end') return;
       const cfg = forAgent(loadConfig(), 'dsh');
@@ -161,6 +206,8 @@ export function apply(ctx) {
       const detail = interrupted ? 'interrupted' : statusDetail(status, messages.lastAssistant);
       const record = upsertSessionRecord('dsh', sid, {
         eventId: randomUUID(), turnCount, greeting: Boolean(greeting), status, statusDetail: detail,
+        lastHookAt: Date.now(), progress: undefined, lastProgressAt: undefined, waitingForTool: false,
+        attentionReason: attentionReason(detail, messages.lastAssistant),
         cwd: session.header?.cwd || previous.cwd || '',
       }, previous.eventId ?? null);
       if (!record) return;

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 
 import {
   parseTitlePrefix,
@@ -15,8 +16,8 @@ import {
   heuristicInferFinalState,
 } from '../src/title-utils.mjs';
 import { buildConversationArc } from '../src/llm.mjs';
-import { decompressZstdFrames, parseDshSessionFile, writeTitle as writeDshTitle } from '../src/adapters/dsh.mjs';
-import { parseClaudeTranscript } from '../src/adapters/claude.mjs';
+import { decompressZstdFrames, parseDshSessionFile, writeTitle as writeDshTitle, dshActivity, readActivity as readDshActivity } from '../src/adapters/dsh.mjs';
+import { parseClaudeTranscript, readActivity as readClaudeActivity } from '../src/adapters/claude.mjs';
 import { parseRollout as parseCodexRollout } from '../src/adapters/codex.mjs';
 import { getHooksStatus, installHooks, uninstallHooks } from '../src/hooks-installer.mjs';
 import { defaultConfig, SUPPORTED_AGENTS } from '../src/config.mjs';
@@ -136,6 +137,194 @@ test('DSH and Claude parsers extract assistant messages and filter task notifica
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Claude activity follows the latest main turn, completed plans and unresolved tools, even across chunks', context => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ats-claude-progress-'));
+  context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const transcriptPath = path.join(directory, 'session.jsonl');
+  const read = () => readClaudeActivity('session', { transcriptPath });
+  const start = Date.now() - 5000;
+  const append = (offset, type, content, extra = {}) => fs.appendFileSync(transcriptPath, JSON.stringify({
+    sessionId: 'session', timestamp: new Date(start + offset).toISOString(), type, message: { content }, ...extra,
+  }) + '\n');
+  append(0, 'user', 'private request');
+  append(1, 'assistant', [{ type: 'tool_use', name: 'TodoWrite', id: 'plan', input: {
+    todos: [{ status: 'completed', content: 'private task' }, { status: 'in_progress' }],
+  } }]);
+  assert.equal(read().progress.total, undefined);
+  append(2, 'user', [{ type: 'tool_result', tool_use_id: 'plan', content: 'private result' }]);
+  append(3, 'assistant', [
+    { type: 'tool_use', name: 'Bash', id: 'test', input: { command: 'npm test -- private-file' } },
+    { type: 'tool_use', name: 'AskUserQuestion', id: 'confirm' },
+  ]);
+  append(4, 'assistant', [{ type: 'text', text: 'private'.repeat(160000) }]);
+  append(5, 'system', '', { subtype: 'turn_duration', isSidechain: true });
+  append(6, 'custom-title', '', { customTitle: 'private heading' });
+  const snapshot = read();
+  assert.equal(snapshot.at, start);
+  assert.deepEqual(snapshot.progress, { phase: 'test', inFlight: true, waiting: 'waiting', activityAt: start + 4,
+    step: '模型输出', completed: 1, total: 2 });
+  assert.doesNotMatch(JSON.stringify(snapshot), /private|npm/);
+  assert.equal(parseClaudeTranscript(transcriptPath).rawTitle, 'private heading');
+  append(7, 'user', [{ type: 'tool_result', tool_use_id: 'confirm' }]);
+  assert.equal(read().progress.waiting, undefined);
+  assert.equal(read().progress.inFlight, true);
+  append(8, 'user', [{ type: 'tool_result', tool_use_id: 'test' }]);
+  assert.equal(read().progress.inFlight, false);
+  append(9, 'system', '', { subtype: 'turn_duration' });
+  assert.equal(read().event, 'stop');
+  append(10, 'user', 'another request');
+  assert.deepEqual(read().progress, { phase: '', step: '收到任务', inFlight: false, activityAt: start + 10 });
+  append(11, 'user', '[Request interrupted by user]');
+  assert.equal(read().interrupted, true);
+  append(12, 'user', 'background work');
+  append(13, 'assistant', [{ type: 'tool_use', name: 'Bash', id: 'background', input: { command: 'npm test' } }]);
+  append(14, 'user', [{ type: 'tool_result', tool_use_id: 'background' }], { toolUseResult: { backgroundTaskId: 'code-check' } });
+  assert.equal(read().progress.inFlight, true);
+  append(15, 'user', '<task-notification><task-id>unrelated</task-id><status>completed</status></task-notification>');
+  assert.equal(read().progress.inFlight, true);
+  append(16, 'user', '<task-notification><task-id>code-check</task-id><status>completed</status></task-notification>');
+  assert.equal(read().progress.inFlight, false);
+  assert.equal(readClaudeActivity('other', { transcriptPath }), undefined);
+});
+
+test('DSH activity matches logs and disk, respects parallel work and authorizations and clears on a new turn', context => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ats-dsh-progress-'));
+  context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const transcriptPath = path.join(directory, 'session.v4.jsonl.zstd');
+  const start = Date.now() - 5000;
+  const events = [{ type: 'session', id: 'session' }];
+  const append = (type, data) => events.push({ type, time: start + events.length, data });
+  assert.equal(dshActivity(events), undefined);
+  append('turn/start', { turn: 2 });
+  append('todo/write', { todos: [{ status: 'completed', content: 'private task' }, { status: 'pending' }] });
+  append('tool/call', { callId: 'run', name: 'pwsh', arguments: JSON.stringify({ command: 'npm test -- private-file' }) });
+  append('job/registered', { jobId: 'parallel' });
+  append('approval/asked', { id: 'approval' });
+  append('session/title', { title: 'private heading' });
+  append('tool/result', { turn: 1, message: { toolCallId: 'run' } });
+  const activity = dshActivity(events);
+  assert.deepEqual(activity, { event: 'start', at: start + 1, progress: { phase: 'test', step: '请求授权', completed: 1,
+    total: 2, inFlight: true, activityAt: start + 5, waiting: 'permission' } });
+  fs.writeFileSync(transcriptPath, zlib.zstdCompressSync(Buffer.from(events.map(event => JSON.stringify(event)).join('\n'))));
+  assert.deepEqual(readDshActivity('session', { transcriptPath }), activity);
+  assert.equal(readDshActivity('different', { transcriptPath }), undefined);
+  assert.equal(parseDshSessionFile(transcriptPath).activity, undefined);
+  append('approval/decided', { id: 'approval' });
+  append('tool/result', { message: { toolCallId: 'run' } });
+  assert.equal(dshActivity(events).progress.waiting, undefined);
+  assert.equal(dshActivity(events).progress.inFlight, true);
+  append('job/settled', { jobId: 'parallel' });
+  assert.equal(dshActivity(events).progress.inFlight, false);
+  append('todo/write', { todos: [] });
+  assert.equal(dshActivity(events).progress.total, undefined);
+  append('turn/end', { reason: { kind: 'aborted' } });
+  assert.equal(dshActivity(events).interrupted, true);
+  append('turn/start', { turn: 3 });
+  append('tool/call', { name: 'ask_user_question', callId: 'ask' });
+  assert.equal(dshActivity(events).progress.waiting, 'waiting');
+  assert.equal(dshActivity(events).progress.phase, '');
+  append('turn/end', { reason: { kind: 'completed' } });
+  assert.equal(dshActivity(events).event, 'stop');
+  assert.equal(dshActivity(events).progress.inFlight, false);
+});
+
+test('DSH live callbacks preserve locked text through detailed progress, approval, resume and completion', context => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ats-dsh-live-'));
+  context.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  async function exercise() {
+    const { default: assert } = await import('node:assert/strict');
+    const { default: path } = await import('node:path');
+    const { DATA_DIR, saveConfig, updateConfig, getSessionRecord } = await import('./src/config.mjs');
+    const { PROGRESS_INTERVAL } = await import('./src/progress.mjs');
+    const { apply } = await import('./dsh-plugin/index.mjs');
+    assert.equal(path.dirname(DATA_DIR), process.env.USERPROFILE);
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; throw new Error('Unexpected model call'); };
+    saveConfig({ agents: { dsh: { progressMode: 'detailed' } }, llm: { enabled: true, baseUrl: 'https://mock.invalid', apiKey: '' } });
+    const log = [];
+    let logReads = 0;
+    const session = { id: 'live-test', get log() { logReads++; return log; } };
+    const sessions = new Map([[session.id, session]]);
+    const core = '【Atlas】  v2.3 联调！';
+    let title = core;
+    let callback;
+    let now = Date.now();
+    Date.now = () => now;
+    apply({
+      sessions,
+      sessionTitle: {
+        get: () => ({ title, source: { kind: 'user' } }),
+        rename: (target, next) => { assert.equal(target, session); title = next; },
+      },
+      on(name, listener) { assert.equal(name, 'session/event'); callback = listener; },
+    });
+    const record = () => getSessionRecord('dsh', session.id);
+    const emit = (type, data) => {
+      const event = { seq: log.length, time: now, type, data };
+      log.push(event);
+      callback(session, event);
+    };
+    emit('turn/start', { turn: 1 });
+    emit('user/message', { source: { kind: 'user' }, content: '执行集成测试' });
+    assert.equal(title, '⏳ ' + core);
+    assert.equal(record().locked, true);
+    emit('todo/write', { todos: [{ status: 'completed' }, { status: 'in_progress' }] });
+    now += PROGRESS_INTERVAL + 1;
+    emit('tool/call', { name: 'pwsh', callId: 'call', arguments: JSON.stringify({ command: 'npm test' }) });
+    assert.equal(title, '🧪 测试中 1/2 ' + core);
+    emit('approval/asked', { id: 'permission' });
+    assert.equal(title, '🔐 ' + core);
+    assert.equal(record().statusDetail, 'permission');
+    emit('approval/decided', { id: 'permission' });
+    assert.equal(title, '🧪 测试中 1/2 ' + core);
+    assert.equal(record().waitingForTool, false);
+    updateConfig({ agents: { dsh: { progressMode: 'basic' } }, llm: { maxTitleChars: 8 } });
+    emit('tool/result', { message: { toolCallId: 'call' } });
+    assert.equal(title, '⏳ ' + core);
+    assert.equal(record().progress, undefined);
+    const readsBefore = logReads;
+    emit('tool/call', { name: 'read', callId: 'read-file' });
+    emit('tool/result', { message: { toolCallId: 'read-file' } });
+    assert.equal(logReads, readsBefore);
+    emit('tool/call', { name: 'ask_user_question', callId: 'ask' });
+    assert.equal(title, '⏸️ ' + core);
+    emit('tool/result', { message: { toolCallId: 'ask' } });
+    assert.equal(title, '⏳ ' + core);
+    emit('assistant/message', { message: { content: '测试通过' } });
+    emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    assert.equal(title, '✅ ' + core);
+    assert.equal(record().status, 'done');
+    assert.equal(record().locked, true);
+    assert.equal(record().coreTitle, core);
+    assert.equal(record().progress, undefined);
+    assert.equal(calls, 0);
+    updateConfig({ llm: { maxTitleChars: 60 } });
+    globalThis.fetch = async () => {
+      calls++;
+      const content = JSON.stringify({ title: '集成测试', state: 'done', keepTitle: false });
+      return Response.json({ choices: [{ message: { content } }] });
+    };
+    title = '';
+    log.length = 0;
+    sessions.clear();
+    session.id = 'live-approval';
+    sessions.set(session.id, session);
+    emit('turn/start', { turn: 1 });
+    emit('user/message', { source: { kind: 'user' }, content: '运行集成测试' });
+    emit('approval/asked', { id: 'approve' });
+    assert.equal(record().statusDetail, 'permission');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 1);
+    assert.equal(title, '🔐 集成测试');
+    assert.equal(record().statusDetail, 'permission');
+    emit('approval/decided', { id: 'approve' });
+    assert.equal(title, '⏳ 集成测试');
+  }
+  execFileSync(process.execPath, ['--no-warnings', '--input-type=module', '--eval', `await (${exercise.toString()})()`], {
+    cwd: REPO_ROOT, env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 5000, windowsHide: true,
+  });
 });
 
 test('buildConversationArc always preserves Turn 1 root goal alongside middle samples and latest turn', () => {

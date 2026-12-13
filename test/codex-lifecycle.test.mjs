@@ -11,6 +11,7 @@ const home = fs.mkdtempSync(path.join(tmp, 'ats-codex-'));
 const originalEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, CODEX_HOME: process.env.CODEX_HOME };
 Object.assign(process.env, { HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex') });
 const codex = await import('../src/adapters/codex.mjs');
+const { readLifecycle } = await import('../src/adapters/codex-rollout.mjs');
 const { resolveTitleProtection } = await import('../src/title-utils.mjs');
 assert.equal(codex.CODEX_DIR, path.join(home, '.codex'));
 fs.mkdirSync(codex.CODEX_DIR);
@@ -31,6 +32,10 @@ function event(type, time, data = {}) {
 
 function message(role, text) {
   return { type: 'response_item', payload: { type: 'message', role, content: [{ type: 'input_text', text }] } };
+}
+
+function tool(type, time, callId, data = {}) {
+  return { type: 'response_item', timestamp: new Date(time).toISOString(), payload: { type, call_id: callId, ...data } };
 }
 
 function transcript(name, entries) {
@@ -111,4 +116,142 @@ test('Codex lifecycle reads the latest turn from JSONL and compressed frames, re
   const [updated] = codex.listLifecycle();
   assert.equal(updated.turnId, 'retry');
   assert.equal(updated.event, 'start');
+});
+
+test('running progress uses the current plan, real tool results and activity timestamps without exposing arguments', () => {
+  const now = Date.now();
+  const file = transcript('progress.jsonl', [event('task_started', now, { turn_id: 'one' }),
+    event('user_message', now + 1, { message: '发布任务已经完成 8/10' }),
+    tool('function_call', now + 2, 'plan', { name: 'update_plan', arguments: JSON.stringify({ plan: [
+      { step: 'private step', status: 'completed' }, { step: 'private step', status: 'in_progress' }, { step: 'private step', status: 'pending' },
+    ] }) }), tool('function_call_output', now + 3, 'plan'),
+    tool('function_call', now + 4, 'test', { name: 'exec_command', status: 'completed', arguments: '{"cmd":"npm test -- private.spec"}' }),
+    event('token_count', now + 5),
+  ]);
+  const first = readLifecycle(file);
+  assert.equal(first.at, now);
+  assert.deepEqual(first.progress, { activityAt: now + 4, confirmedAt: now + 3, inFlight: true, phase: 'test', step: '运行测试', completed: 1, total: 3 });
+  first.progress.completed = 3;
+  assert.equal(readLifecycle(file).progress.completed, 1);
+  const append = entry => fs.appendFileSync(file, JSON.stringify(entry) + '\n');
+  append(tool('custom_tool_call', now + 6, 'edit', { name: 'apply_patch', input: 'private changes' }));
+  assert.equal(readLifecycle(file).progress.phase, 'edit');
+  append(tool('custom_tool_call_output', now + 7, 'edit'));
+  assert.equal(readLifecycle(file).progress.inFlight, true);
+  append(event('item_completed', now + 8, { turn_id: 'one', item: { type: 'CommandExecution', id: 'test', status: 'failed' } }));
+  const result = readLifecycle(file);
+  assert.equal(result.event, 'start');
+  assert.equal(result.progress.confirmedAt, now + 8);
+  assert.equal(result.progress.inFlight, false);
+  assert.equal(result.progress.phase, 'test');
+  append(event('turn_aborted', now + 9, { turn_id: 'one' }));
+  assert.equal(readLifecycle(file).interrupted, true);
+  append(event('task_started', now + 10, { turn_id: 'two' }));
+  append(event('turn_aborted', now + 11, { turn_id: 'one' }));
+  append(tool('function_call_output', now + 12, 'test'));
+  append(event('agent_message', now + 13, { message: '我会执行 npm test，2/9' }));
+  append(event('plan_update', now + 14, { plan: [{ step: 'not a confirmed plan' }] }));
+  const next = readLifecycle(file);
+  assert.equal(next.event, 'start');
+  assert.equal(next.turnId, 'two');
+  assert.equal(next.interrupted, undefined);
+  assert.deepEqual(next.progress, { activityAt: now + 14, phase: '', step: '更新计划', inFlight: false });
+});
+
+test('explicit approval requests survive unrelated activity and resume only on a matching response', () => {
+  const now = Date.now();
+  const file = transcript('approval.jsonl', [event('turn_started', now, { turn_id: 'approved' }),
+    tool('function_call', now + 1, 'other', { name: 'read_file' }),
+    tool('function_call', now + 2, 'push', { name: 'exec_command', arguments: '{"cmd":"git push origin main"}' }),
+    event('exec_approval_request', now + 3, { call_id: 'push' }), event('agent_message', now + 4, { message: '仍等待审批' }),
+  ]);
+  const append = entry => fs.appendFileSync(file, JSON.stringify(entry) + '\n');
+  assert.equal(readLifecycle(file).progress.confirmedAt, undefined);
+  append(tool('function_call_output', now + 5, 'other'));
+  const pending = readLifecycle(file).progress;
+  assert.equal(pending.waiting, 'permission');
+  assert.equal(pending.waitingAt, now + 3);
+  assert.equal(pending.confirmedAt, now + 5);
+  assert.equal(pending.answeredAt, undefined);
+  assert.equal(pending.inFlight, false);
+  append(event('exec_approval_response', now + 6, { call_id: 'push', decision: 'approved' }));
+  const approved = readLifecycle(file).progress;
+  assert.equal(approved.waiting, undefined);
+  assert.equal(approved.waitingAt, undefined);
+  assert.equal(approved.inFlight, true);
+  assert.equal(approved.confirmedAt, now + 6);
+  assert.equal(approved.answeredAt, now + 6);
+  assert.equal(approved.phase, 'publish');
+  append(tool('function_call_output', now + 7, 'push'));
+  append(tool('function_call', now + 8, 'question', { name: 'request_user_input' }));
+  assert.equal(readLifecycle(file).progress.waiting, 'waiting');
+  assert.equal(readLifecycle(file).progress.answeredAt, now + 6);
+  append(tool('function_call_output', now + 9, 'question'));
+  assert.equal(readLifecycle(file).progress.answeredAt, now + 9);
+  append(event('task_complete', now + 10, { turn_id: 'approved' }));
+  const finished = readLifecycle(file).progress;
+  assert.equal(finished.waiting, undefined);
+  assert.equal(finished.waitingAt, undefined);
+  assert.equal(finished.inFlight, false);
+  append(event('turn_started', now + 11, { turn_id: 'another' }));
+  assert.equal(readLifecycle(file).progress.answeredAt, undefined);
+});
+
+test('a yielded terminal command stays in flight while its actual process is still running', () => {
+  const now = Date.now();
+  const file = transcript('command.jsonl', [event('turn_started', now, { turn_id: 'live' }),
+    tool('function_call', now + 1, 'tests', { name: 'exec_command', arguments: '{"cmd":"npm test"}' }),
+    event('item_completed', now + 2, { item: { type: 'CommandExecution', id: 'tests', status: 'inProgress' } }),
+    tool('function_call_output', now + 2, 'tests', { output: 'Chunk ID: 303abc\nWall time: 10.01 seconds\nProcess running with session ID 123\nOriginal token count: 0' }),
+  ]);
+  assert.equal(readLifecycle(file).progress.inFlight, true);
+  const append = entry => fs.appendFileSync(file, JSON.stringify(entry) + '\n');
+  append(tool('function_call', now + 3, 'check', { name: 'write_stdin', arguments: '{"session_id":123}' }));
+  assert.equal(readLifecycle(file).progress.inFlight, true);
+  append(tool('function_call_output', now + 4, 'check', { output: 'Process exited with code 0' }));
+  assert.equal(readLifecycle(file).progress.inFlight, false);
+  assert.equal(readLifecycle(file).progress.phase, 'test');
+});
+
+test('native tool events without call ids close cleanly, and explicit failures differ from interruptions', () => {
+  const now = Date.now();
+  const file = transcript('native.jsonl', [event('turn_started', now, { turn_id: 'native' }),
+    event('exec_command_begin', now + 1, { command: ['powershell.exe', '-Command', 'npm test'] }),
+  ]);
+  const append = entry => fs.appendFileSync(file, JSON.stringify(entry) + '\n');
+  assert.equal(readLifecycle(file).progress.phase, 'test');
+  append(event('exec_command_end', now + 2));
+  assert.equal(readLifecycle(file).progress.inFlight, false);
+  append(tool('tool', now + 3, undefined, { name: 'apply_patch' }));
+  assert.equal(readLifecycle(file).progress.phase, 'edit');
+  append(tool('tool_output', now + 4));
+  assert.equal(readLifecycle(file).progress.inFlight, false);
+  append(event('turn_failed', now + 5, { turn_id: 'native' }));
+  const failed = readLifecycle(file);
+  assert.equal(failed.event, 'error');
+  assert.equal(failed.interrupted, false);
+});
+
+test('large active rollouts read only newly appended tool activity and keep the lifecycle timestamp intact', context => {
+  const now = Date.now();
+  const file = transcript('large-progress.jsonl', [
+    event('task_started', now - 30), event('turn_complete', now - 25),
+    event('task_started', now, { turn_id: 'latest' }),
+    event('plan_update', now + 1, { plan: [{ status: 'completed' }, { status: 'pending' }] }),
+    tool('function_call', now + 2, 'read', { name: 'exec_command', arguments: '{"cmd":"rg private"}' }),
+    tool('function_call_output', now + 3, 'read', { output: 'x'.repeat(2100000) }),
+  ]);
+  const first = readLifecycle(file);
+  assert.equal(first.progress.phase, 'investigate');
+  assert.equal(first.progress.inFlight, false);
+  assert.equal(first.progress.confirmedAt, now + 3);
+  assert.equal(first.progress.total, 2);
+  const read = context.mock.method(fs, 'readSync');
+  fs.appendFileSync(file, JSON.stringify(tool('custom_tool_call', now + 4, 'patch', { name: 'apply_patch' })) + '\n');
+  const latest = readLifecycle(file);
+  assert.equal(latest.at, now);
+  assert.equal(latest.progress.phase, 'edit');
+  assert.equal(latest.progress.inFlight, true);
+  assert.equal(latest.progress.completed, 1);
+  assert.ok(read.mock.calls.reduce((sum, call) => sum + call.result, 0) < 2048);
 });

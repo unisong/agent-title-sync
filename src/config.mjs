@@ -69,6 +69,7 @@ export const PREFIX_PRESETS = {
 };
 
 export const STYLE_OPTIONS = {
+  progressMode: ['basic', 'stage', 'detailed'],
   titleLength: ['short', 'standard', 'detailed'],
   titleStyle: ['topic', 'action', 'question', 'result', 'natural', 'keywords', 'project'],
   prefixStyle: [...Object.keys(PREFIX_PRESETS), 'custom'],
@@ -96,6 +97,8 @@ export function defaultConfig() {
   return {
     version: 2,
     enabled: true,
+    progressMode: 'basic',
+    stallMinutes: 30,
     titleLength: 'standard',
     titleStyle: 'topic',
     protectionMode: 'strict',
@@ -196,6 +199,9 @@ export function saveConfig(cfg) {
   const base = defaultConfig();
   const merged = deepMerge(base, cfg);
   merged.version = base.version;
+  if (!Number.isInteger(merged.stallMinutes) || (merged.stallMinutes !== 0 && (merged.stallMinutes < 5 || merged.stallMinutes > 1440))) {
+    throw new Error('疑似停滞时间须为 5–1440 之间的整数，设为 0 可关闭');
+  }
   const limit = merged.llm.maxTitleChars;
   if (!Number.isInteger(limit) || limit < MIN_TITLE_CHARS || limit > MAX_TITLE_CHARS) {
     throw new Error(`标题总字数上限须为 ${MIN_TITLE_CHARS}–${MAX_TITLE_CHARS} 之间的整数`);

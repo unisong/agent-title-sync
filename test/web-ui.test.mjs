@@ -94,6 +94,84 @@ test('unavailable hook targets are not reported as successfully installed', asyn
   assert.ok(result.result.cursor.skipped);
 });
 
+test('progress previews inherit scope, honor marker visibility and only change running titles', async context => {
+  const original = config.loadConfig();
+  context.after(() => config.saveConfig(original));
+  const settings = config.defaultConfig();
+  const plain = previewStyle(settings, 'codex');
+  settings.progressMode = 'detailed';
+  const detailed = await api('style-preview', { config: settings, agent: 'codex' });
+  assert.match(detailed.rows[0].title, /^🧪 测试中 2\/5 /);
+  assert.deepEqual(detailed.rows.slice(1), plain.rows.slice(1));
+  for (const client of ['cursor', 'workbuddy', 'gemini', 'opencode', 'antigravity']) {
+    const preview = previewStyle(settings, client);
+    assert.match(preview.unsupported, /仅支持基础/);
+    assert.equal(preview.rows[0].title, plain.rows[0].title);
+  }
+  settings.agents.codex.reconcile = false;
+  assert.match(previewStyle(settings, 'codex').unsupported, /自动补齐/);
+  assert.equal(previewStyle(settings, 'codex').rows[0].title, plain.rows[0].title);
+  settings.agents.codex.reconcile = true;
+  settings.llm.maxTitleChars = 14;
+  assert.equal(previewStyle(settings, 'codex').rows[0].title, plain.rows[0].title);
+  settings.llm.maxTitleChars = 60;
+  settings.agents.dsh.prefixStyle = 'custom';
+  settings.agents.dsh.prefixes = { running: '忙'.repeat(15) };
+  const constrained = previewStyle(settings, 'dsh').rows[0].title;
+  assert.ok(Buffer.byteLength(constrained) <= 80);
+  assert.equal(constrained, '忙'.repeat(15) + ' 数据库连接池超时与重连');
+  settings.agents.codex.progressMode = 'stage';
+  assert.match(previewStyle(settings, 'codex').rows[0].title, /^🧪 测试中 数据库/);
+  settings.agents.codex.progressMode = 'basic';
+  assert.deepEqual(previewStyle(settings, 'codex'), plain);
+  settings.agents.codex.progressMode = null;
+  settings.agents.codex.prefixStyle = 'custom';
+  settings.agents.codex.prefixes = { running: '' };
+  assert.match(previewStyle(settings, 'codex').rows[0].title, /^数据库/);
+  settings.agents.codex.prefixes.running = '忙';
+  assert.match(previewStyle(settings, 'codex').rows[0].title, /^忙 测试中 2\/5 /);
+  settings.agents.codex.statusPrefix = false;
+  assert.match(previewStyle(settings, 'codex').rows[0].title, /^数据库/);
+  const data = await api('config', { progressMode: 'stage', stallMinutes: 0, agents: { codex: { progressMode: 'detailed' } } });
+  assert.equal(data.config.progressMode, 'stage');
+  assert.equal(data.config.agents.codex.progressMode, 'detailed');
+  assert.equal(data.config.stallMinutes, 0);
+  assert.throws(() => config.updateConfig({ stallMinutes: 4 }), /5–1440/);
+  assert.equal(config.loadConfig().stallMinutes, 0);
+});
+
+test('attention totals ignore pagination, respect search and distinguish blocked, interrupted and inactive work', async context => {
+  const original = ADAPTERS.codex;
+  context.after(() => { ADAPTERS.codex = original; });
+  const at = Date.now() - 40 * 60000;
+  const entries = ['waiting', 'permission', 'review', 'error', 'interrupted', 'running', 'done'].map(detail => {
+    const id = 'attention-' + detail;
+    const status = ['permission', 'review'].includes(detail) ? 'waiting' : detail === 'interrupted' ? 'error' : detail;
+    config.upsertSessionRecord('codex', id, { lastWrittenTitle: id, lastWrittenCore: id, coreTitle: id, status, statusDetail: detail });
+    const activity = detail === 'running' ? { event: 'start', at, progress: { activityAt: at, inFlight: false, phase: 'test', completed: 2, total: 5 } } : undefined;
+    return { id, title: id, agent: 'codex', activity, offline: detail === 'waiting' };
+  });
+  ADAPTERS.codex = { listSessions: async () => entries };
+  const first = await api('sessions?agent=codex&attention=attention&limit=1');
+  assert.deepEqual(first.counts, { attention: 5, waiting: 1, permission: 1, review: 1, error: 1, stalled: 1 });
+  assert.equal(first.sessions[0].attention, 'permission');
+  assert.equal(first.offlineAttention, 1);
+  assert.ok(first.hasMore);
+  const waiting = await api('sessions?agent=codex&attention=waiting&status=error');
+  assert.deepEqual(waiting.sessions.map(row => row.statusDetail), ['waiting']);
+  assert.equal((await api('sessions?agent=codex&status=waiting')).sessions.length, 3);
+  assert.equal((await api('sessions?agent=codex&status=error')).sessions.length, 2);
+  const stalled = await api('sessions?agent=codex&attention=stalled&query=running');
+  assert.equal(stalled.counts.attention, 1);
+  assert.equal(stalled.offlineAttention, 0);
+  assert.equal(stalled.sessions[0].status, 'running');
+  assert.match(stalled.sessions[0].reason, /分钟/);
+  assert.equal(stalled.sessions[0].progress.label, '测试中');
+  assert.equal(stalled.sessions[0].progress.completed, 2);
+  assert.equal(stalled.sessions[0].progress.total, 5);
+  await api('sessions?agent=codex&attention=bad-filter', null, 400);
+});
+
 test('keyword previews inherit the saved style and include progress and spaces in the title limit', async () => {
   const settings = config.defaultConfig();
   settings.titleStyle = 'keywords';

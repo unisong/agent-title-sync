@@ -27,6 +27,7 @@ import { testLlmConnection } from './llm.mjs';
 import { pingEndpoint as pingAgy } from './adapters/antigravity.mjs';
 import { launchUiDetached } from './web-ui.mjs';
 import { PACKAGE_VERSION } from './version.mjs';
+import { ATTENTION_TYPES } from './progress.mjs';
 
 const SERVER_INFO = {
   name: 'agent-titles',
@@ -63,6 +64,7 @@ const TOOLS = [
           enum: ['all', ...Object.keys(PREFIX_PRESETS.emoji), 'untagged'],
           description: '按任务状态筛选，默认 all',
         },
+        attention: { type: 'string', enum: ['attention', ...ATTENTION_TYPES], description: '只看需要处理的会话，按原因精确筛选，优先于 status' },
         query: { type: 'string', description: '按标题关键词、目录路径或会话 ID 过滤' },
         limit: { type: 'integer', minimum: 1, maximum: 100, description: '返回最大条数，默认 25' },
         offset: { type: 'integer', minimum: 0, description: '跳过的匹配条数，默认 0' },
@@ -123,6 +125,7 @@ const TOOLS = [
         baseUrl: { type: 'string', description: '摘要模型网关地址（如 Ollama / Magpie / OpenRouter / DeepSeek / OpenAI）' },
         llmEnabled: { type: 'boolean', description: '是否启用 LLM 总结' },
         maxTitleChars: { type: 'integer', minimum: MIN_TITLE_CHARS, maximum: MAX_TITLE_CHARS, description: '全局标题总字数上限，包含进度标记和空格' },
+        stallMinutes: { type: 'integer', minimum: 0, maximum: 1440, description: '疑似停滞提醒，5–1440 分钟，0 关闭' },
         customInstruction: { type: 'string', description: '追加到标题总结的系统偏好' },
         agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '配合 agentEnabled/autoRename/statusPrefix 单独配置某个 Agent' },
         agentEnabled: { type: 'boolean' },
@@ -196,6 +199,7 @@ async function executeTool(name, args = {}) {
       const sessions = await listAllSessions({
         agent: args.agent || 'all',
         status: args.status || 'all',
+        attention: args.attention,
         query: args.query || '',
         limit: Number(args.limit || 25),
         offset: Number(args.offset || 0),
@@ -222,6 +226,7 @@ async function executeTool(name, args = {}) {
       if (args.agent && !SUPPORTED_AGENTS.includes(args.agent)) throw new Error('无效的 Agent');
       const patch = {};
       if (args.enabled !== undefined) patch.enabled = Boolean(args.enabled);
+      if (args.stallMinutes !== undefined) patch.stallMinutes = args.stallMinutes;
       const options = {};
       for (const field of Object.keys(STYLE_OPTIONS)) {
         if (args[field] !== undefined) options[field] = args.agent && args[field] === 'inherit' ? null : args[field];

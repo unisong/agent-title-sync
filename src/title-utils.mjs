@@ -1,4 +1,5 @@
 import { DEFAULT_TITLE_CHARS, DSH_TITLE_BYTES, MAX_TITLE_CHARS, PREFIX_PRESETS } from './config.mjs';
+import { PHASES, planCount } from './progress.mjs';
 
 const ALL_PREFIX_PATTERNS = [
   { status: 'running', rx: /^(?:⏳|🔄|▶️|\[进行中\]|\[执行中\])\s*/u },
@@ -39,6 +40,35 @@ export function getPrefixForStatus(status, config) {
   const map = config?.prefixes || presets;
   const base = BASE_STATUS[status] || status;
   return map[status] ?? map[base] ?? presets[status] ?? presets[base] ?? '';
+}
+
+const phaseMarkers = { investigate: '🔍', edit: '🔧', test: '🧪', publish: '📦' };
+
+export function withProgress(config, progress) {
+  if (!progress || !['stage', 'detailed'].includes(config.progressMode)) return config;
+  const marker = getPrefixForStatus('running', config);
+  if (!marker) return config;
+  const label = Object.hasOwn(PHASES, progress.phase) ? PHASES[progress.phase] : '';
+  const count = config.progressMode === 'detailed' ? planCount(progress) : '';
+  if (!label && !count) return config;
+  let stage = marker;
+  if (label) {
+    if (config.prefixStyle === 'bracket') stage = `[${label}]`;
+    else if (config.prefixStyle === 'emoji') stage = `${phaseMarkers[progress.phase]} ${label}`;
+    else stage = `${marker} ${label}`;
+  }
+  const running = count ? `${stage} ${count}` : stage;
+  return { ...config, prefixes: { ...config.prefixes, running } };
+}
+
+export function runningTitle(core, config, progress, byteLimit = Infinity) {
+  const modes = config.progressMode === 'detailed' ? ['detailed', 'stage', 'basic'] : [config.progressMode, 'basic'];
+  for (const progressMode of modes) {
+    const scoped = withProgress({ ...config, progressMode }, progress);
+    const title = composeTitle('running', core, scoped, true, true);
+    if (countGraphemes(title) <= titleWidths(config).standard && Buffer.byteLength(title) <= byteLimit) return title;
+  }
+  return '';
 }
 
 export function resolveTitleProtection(record, { rawTitle, titleSource } = {}, { fresh = false } = {}) {

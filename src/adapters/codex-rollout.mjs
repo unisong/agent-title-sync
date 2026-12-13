@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { isGreeting } from '../title-utils.mjs';
+import { toolPhase } from '../progress.mjs';
 import { decompressZstdFrames } from './dsh.mjs';
 
 const COMPRESSED = /\.zst(?:d)?$/i;
@@ -7,6 +8,7 @@ const lifecycleCache = new Map();
 const LIFECYCLE = new Map([
   ['task_started', 'start'], ['turn_started', 'start'], ['task_complete', 'stop'],
   ['turn_complete', 'stop'], ['turn_completed', 'stop'], ['turn_aborted', 'error'],
+  ['turn_failed', 'error'], ['task_failed', 'error'],
 ]);
 
 function textBlocks(content) {
@@ -66,7 +68,7 @@ function readLines(filePath, lifecycle) {
         }
         const line = (partial.length ? Buffer.concat([fragment, ...partial.reverse()]) : fragment).toString('utf8');
         partial.length = 0;
-        if (line.includes('"event_msg"') || line.includes('"session_meta"') || line.includes('"response_item"') && line.includes('"message"')) {
+        if (line.includes('"event_msg"')) {
           const entry = events([line]).next().value;
           if (entry?.type === 'event_msg' && LIFECYCLE.has(entry.payload.type)) {
             const start = LIFECYCLE.get(entry.payload.type) === 'start';
@@ -74,9 +76,8 @@ function readLines(filePath, lifecycle) {
             lines.push(line);
             if (start) return { head, lines: lines.reverse() };
             terminal = true;
-          }
-          if (entry && (message(entry).role || entry.type === 'session_meta')) lines.push(line);
-        }
+          } else if (entry) lines.push(line);
+        } else if (line.includes('"session_meta"') || line.includes('"response_item"') || line.includes('"tool"') || line.includes('"tool_output"')) lines.push(line);
         boundary = newline;
       }
       end = offset;
@@ -89,10 +90,10 @@ function readLines(filePath, lifecycle) {
 
 function* events(lines) {
   for (const line of lines) {
-    if (!line.includes('event_msg') && !line.includes('response_item') && !line.includes('session_meta')) continue;
+    if (!line.includes('event_msg') && !line.includes('response_item') && !line.includes('session_meta') && !line.includes('"tool"') && !line.includes('"tool_output"')) continue;
     try {
       const entry = JSON.parse(line);
-      if (entry?.payload) yield entry;
+      if (entry?.payload && typeof entry.payload === 'object') yield entry;
     } catch {}
   }
 }
@@ -157,17 +158,123 @@ function eventTime(entry) {
   return typeof stamp === 'number' ? (stamp < 1e12 ? stamp * 1000 : stamp) : Date.parse(stamp) || 0;
 }
 
-function latestLifecycle(filePath) {
-  const { head, lines } = readLines(filePath, true);
-  let firstStartedAt = 0;
-  let current;
-  let prompt = '';
-  let assistantMessage = '';
+const PHASE_STEPS = { investigate: '排查问题', edit: '修改文件', test: '运行测试', publish: '发布版本' };
+const REQUESTS = new Map([
+  ['exec_approval_request', 'permission'], ['apply_patch_approval_request', 'permission'],
+  ['approval_request', 'permission'], ['request_permissions', 'permission'], ['request_approval', 'permission'],
+  ['request_user_input', 'waiting'], ['ask_user_question', 'waiting'], ['request_review', 'review'],
+]);
+const RESPONSES = new Map([
+  ['exec_approval_response', 'permission'], ['apply_patch_approval_response', 'permission'],
+  ['approval_response', 'permission'], ['request_permissions_response', 'permission'], ['permissions_response', 'permission'],
+  ['request_user_input_response', 'waiting'], ['user_input_response', 'waiting'], ['review_response', 'review'],
+]);
+const ITEM_TOOLS = new Map([
+  ['CommandExecution', 'exec_command'], ['FileChange', 'apply_patch'], ['WebSearch', 'web_search'],
+  ['McpToolCall', 'mcp_tool_call'], ['DynamicToolCall', 'dynamic_tool_call'],
+]);
+
+function argumentsOf(payload) {
+  const args = payload.arguments ?? payload.input;
+  if (typeof args === 'object') return args || {};
+  if (typeof args !== 'string' || !args.trimStart().startsWith('{')) return {};
+  try { return JSON.parse(args) || {}; } catch { return {}; }
+}
+
+function updatePlan(progress, plan) {
+  delete progress.completed;
+  delete progress.total;
+  if (!Array.isArray(plan) || !plan.length || !plan.every(item => ['completed', 'pending', 'in_progress', 'inProgress'].includes(item?.status))) return;
+  progress.total = plan.length;
+  progress.completed = plan.filter(item => item.status === 'completed').length;
+}
+
+function commandText(command) {
+  if (!Array.isArray(command)) return typeof command === 'string' ? command : '';
+  const wrapper = command.findIndex(value => /^-(?:command|c|lc)$/i.test(value));
+  return command.slice(wrapper + 1).join(' ');
+}
+
+function activeSession(output) {
+  if (typeof output !== 'string') return;
+  return /^(?:Chunk ID: [\w-]+\r?\n)?(?:Wall time: [\d.]+ seconds\r?\n)?Process running with session ID (\d+)(?:\r?\n|$)/.exec(output.slice(0, 256))?.[1];
+}
+
+function trackActivity(state, entry, role) {
+  const { payload } = entry;
+  const { progress, pending } = state;
+  const item = payload.item;
+  const type = payload.type ?? entry.type;
+  const itemEvent = type === 'item_started' || type === 'item_completed';
+  const call = payload.call_id ?? payload.callId ?? payload.request_id ?? payload.approval_id ?? item?.id ?? payload.id;
+  const isOutput = /^(?:function_call|custom_tool_call|tool_call|tool_search|tool)_output$/.test(type) ||
+    type === 'tool_result' || type === 'message' && payload.role === 'tool';
+  const native = /^(exec_command|mcp_tool_call|patch_apply|web_search)_(begin|end)$/.exec(type);
+  const response = RESPONSES.get(type);
+  const itemRunning = itemEvent && /^(?:running|in_progress|inProgress)$/.test(item?.status);
+  const completed = response || isOutput || native?.[2] === 'end' || type === 'item_completed' && !itemRunning && ITEM_TOOLS.has(item?.type);
+  const started = ['function_call', 'custom_tool_call', 'tool_call', 'tool_search_call', 'tool'].includes(type) ||
+    native?.[2] === 'begin' || (type === 'item_started' || itemRunning) && ITEM_TOOLS.has(item?.type);
+  const nativeName = native?.[1] === 'patch_apply' ? 'apply_patch' : native?.[1];
+  const name = String(payload.name || item?.tool || ITEM_TOOLS.get(item?.type) || nativeName || type).split(/__|\./).pop();
+  const waiting = REQUESTS.get(type) || (started && REQUESTS.get(name));
+  const at = eventTime(entry);
+  if (at && at < state.current.at) return;
+  if (started || completed || waiting) {
+    const args = started ? argumentsOf(payload) : {};
+    const command = args.cmd ?? args.command ?? payload.command ?? item?.command;
+    const key = call ?? (waiting || response || native?.[1] || 'unidentified');
+    const sessionKey = name === 'write_stdin' && args.session_id != null ? `session:${args.session_id}` : undefined;
+    const operation = pending.get(key) || pending.get(sessionKey);
+    const phase = operation?.phase || toolPhase(name, commandText(command));
+    if (completed) {
+      if (isOutput && !operation && (!payload.turn_id || payload.turn_id !== state.current.turnId)) return;
+      const session = operation?.command && activeSession(payload.output);
+      if (response && operation?.waiting && operation.waiting !== response) return;
+      if (response && operation?.tool && !/^(?:denied|declined|cancelled|canceled|abort|rejected)$/.test(payload.decision)) {
+        pending.set(key, { phase, tool: true, command: operation.command });
+      } else pending.delete(key);
+      if (session) pending.set(`session:${session}`, { phase, tool: true });
+      if (at && (operation || (payload.turn_id && payload.turn_id === state.current.turnId))) {
+        progress.confirmedAt = Math.max(progress.confirmedAt || 0, at);
+        if (response || (isOutput && operation?.answer)) progress.answeredAt = Math.max(progress.answeredAt || 0, at);
+      }
+    } else {
+      if (sessionKey) pending.delete(sessionKey);
+      pending.set(key, { phase, tool: operation?.tool || started && !waiting, waiting, waitingAt: waiting && at,
+        answer: operation?.answer || ['request_permissions', 'request_user_input'].includes(name),
+        command: operation?.command || name === 'exec_command' || name === 'write_stdin' });
+    }
+    if (name === 'update_plan' && started) updatePlan(progress, args.plan);
+    const active = [...pending.values()];
+    const request = active.findLast(record => record.waiting === 'permission') || active.findLast(record => record.waiting);
+    if (request) {
+      progress.waiting = request.waiting;
+      progress.waitingAt = request.waitingAt || progress.activityAt;
+    } else {
+      delete progress.waiting;
+      delete progress.waitingAt;
+    }
+    progress.inFlight = active.some(record => record.tool && !record.waiting);
+    progress.phase = active.findLast(record => record.phase)?.phase || phase || progress.phase;
+    progress.step = request ? '等待答复' : PHASE_STEPS[progress.phase] || (name === 'update_plan' ? '更新计划' : completed ? '收到工具结果' : '调用工具');
+  } else if (['plan_update', 'plan_updated', 'update_plan', 'turn_plan_updated', 'turn/plan/updated'].includes(type)) {
+    updatePlan(progress, payload.plan ?? payload.params?.plan);
+    progress.step = '更新计划';
+  } else if (role || type === 'reasoning' || type === 'agent_message' || itemEvent && ['AgentMessage', 'Reasoning'].includes(item?.type)) {
+    if (!progress.inFlight && !progress.waiting && !progress.phase) progress.step = role === 'assistant' ? '生成回复' : '分析任务';
+  } else return;
+  progress.activityAt = Math.max(progress.activityAt, at);
+}
+
+function latestLifecycle(filePath, previous) {
+  const { head, lines, resume } = lifecycleLines(filePath, previous);
+  const state = resume || { firstStartedAt: 0, prompt: '', assistantMessage: '' };
   if (head) {
     for (const entry of events(head)) {
       if (entry.type === 'session_meta' && internalSource(entry.payload)) return;
       if (entry.type === 'event_msg' && LIFECYCLE.get(entry.payload.type) === 'start') {
-        firstStartedAt = eventTime(entry);
+        state.firstStartedAt = eventTime(entry);
         break;
       }
     }
@@ -175,40 +282,76 @@ function latestLifecycle(filePath) {
   for (const entry of events(lines)) {
     if (entry.type === 'session_meta' && internalSource(entry.payload)) return;
     const { payload } = entry;
-    const event = entry.type === 'event_msg' && LIFECYCLE.get(payload.type);
+    const current = state.current;
+    const turnId = payload.turn_id || payload.turnId || '';
+    let event = entry.type === 'event_msg' && LIFECYCLE.get(payload.type);
+    if (event !== 'start' && turnId && current?.turnId && turnId !== current.turnId && current.event === 'start') continue;
     if (event) {
       const at = eventTime(entry);
-      const turnId = payload.turn_id || payload.turnId || '';
+      if (!at) continue;
+      const interrupted = payload.type === 'turn_aborted' || /^(aborted|interrupted|cancelled|canceled)$/.test(payload.status);
+      if (interrupted || payload.status === 'failed') event = 'error';
       if (event === 'start' || (turnId && current?.turnId && turnId !== current.turnId)) {
-        prompt = '';
-        assistantMessage = '';
+        state.prompt = '';
+        state.assistantMessage = '';
+        state.startedAt = event === 'start' ? at : undefined;
+        state.progress = state.startedAt ? { activityAt: at, phase: '', step: '开始任务', inFlight: false } : undefined;
+        state.pending = new Map();
       }
-      if (event === 'start' && !head) firstStartedAt ||= at;
-      if (event === 'stop') assistantMessage = textBlocks(payload.last_agent_message) || assistantMessage;
-      current = { event, at, turnId: turnId || (event === 'start' ? '' : current?.turnId || '') };
+      if (event === 'start' && !head) state.firstStartedAt ||= at;
+      if (event === 'stop') state.assistantMessage = textBlocks(payload.last_agent_message).slice(-2000) || state.assistantMessage;
+      state.current = { event, at, turnId: turnId || (event === 'start' ? '' : current?.turnId || ''), ...(event === 'error' ? { interrupted } : {}) };
+      if (event !== 'start' && state.progress) {
+        state.pending.clear();
+        delete state.progress.waiting;
+        delete state.progress.waitingAt;
+        Object.assign(state.progress, { activityAt: at, inFlight: false, step: interrupted ? '本轮中断' : event === 'error' ? '执行失败' : '本轮结束' });
+      }
       continue;
     }
     const { role, text } = message(entry);
     if (role === 'user') {
       const cleaned = cleanCodexUserText(text);
-      if (cleaned) {
-        prompt = cleaned.slice(0, 500);
-        assistantMessage = '';
-      }
+      if (!cleaned) continue;
+      state.prompt = cleaned.slice(0, 500);
+      state.assistantMessage = '';
     }
-    if (role === 'assistant' && text) assistantMessage = text;
+    if (role === 'assistant' && text) state.assistantMessage = text.slice(-2000);
+    if (current?.event === 'start') trackActivity(state, entry, role);
   }
-  if (!current?.at) return;
-  return { ...current, firstStartedAt, prompt, assistantMessage: assistantMessage.slice(-2000) };
+  return state.current && state;
 }
 
-export function readLifecycle(filePath, since) {
-  const { size, mtimeMs } = fs.statSync(filePath);
+function lifecycleLines(filePath, { size, resume }) {
+  if (resume) {
+    const descriptor = fs.openSync(filePath, 'r');
+    try {
+      const offset = Math.max(0, resume.size - 128);
+      if (readRange(descriptor, offset, resume.size - offset) === resume.boundary) {
+        return { lines: readRange(descriptor, resume.size, size - resume.size).split('\n'), resume: resume.state };
+      }
+    } finally { fs.closeSync(descriptor); }
+  }
+  return readLines(filePath, true);
+}
+
+export function readLifecycle(filePath, since = 0) {
+  const { size, mtimeMs, ino } = fs.statSync(filePath);
   let cached = lifecycleCache.get(filePath);
-  if (!cached || cached.size !== size || cached.mtimeMs !== mtimeMs) {
-    cached = { size, mtimeMs, entry: latestLifecycle(filePath) };
+  if (!cached || cached.size !== size || cached.mtimeMs !== mtimeMs || cached.ino !== ino) {
+    let boundary;
+    if (!COMPRESSED.test(filePath)) {
+      const descriptor = fs.openSync(filePath, 'r');
+      try { boundary = readRange(descriptor, Math.max(0, size - 128), Math.min(128, size)); }
+      finally { fs.closeSync(descriptor); }
+    }
+    const resume = cached?.state && cached.ino === ino && size > cached.size && size - cached.size <= 1024 * 1024 && cached.boundary?.endsWith('\n') ? cached : null;
+    cached = { size, mtimeMs, ino, boundary, state: latestLifecycle(filePath, { size, resume }) };
     lifecycleCache.set(filePath, cached);
     if (lifecycleCache.size > 80) lifecycleCache.delete(lifecycleCache.keys().next().value);
   }
-  if (cached.entry?.at >= since) return { ...cached.entry };
+  if (cached.state?.current.at >= since) {
+    const { current, startedAt, firstStartedAt, prompt, assistantMessage, progress } = cached.state;
+    return { ...current, startedAt, firstStartedAt, prompt, assistantMessage, ...(progress ? { progress: { ...progress } } : {}) };
+  }
 }

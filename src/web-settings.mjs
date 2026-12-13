@@ -1,5 +1,5 @@
 import { forAgent, DEFAULT_TITLE_CHARS, MIN_TITLE_CHARS, MAX_TITLE_CHARS, DSH_TITLE_BYTES } from './config.mjs';
-import { selectDisplayTitle, composeTitle } from './title-utils.mjs';
+import { selectDisplayTitle, composeTitle, runningTitle } from './title-utils.mjs';
 
 const samples = {
   topic: ['连接池超时', '数据库连接池超时与重连', '数据库连接池高峰期超时与断线重连策略'],
@@ -13,6 +13,11 @@ const samples = {
 
 export function previewStyle(config, agent) {
   const scoped = forAgent(config, agent);
+  const unsupported = !['all', 'codex', 'claude', 'dsh'].includes(agent) ? '此客户端仅支持基础状态。'
+    : agent === 'codex' && !config.agents.codex.reconcile ? '开启自动补齐遗漏状态后，Codex 才能在侧栏更新阶段。'
+      : !config.enabled || config.agents?.[agent]?.enabled === false || scoped.protectionMode === 'manual'
+        ? '自动更新已暂停。侧栏不会更新阶段和步数。' : '';
+  const progress = unsupported ? undefined : { phase: 'test', completed: 2, total: 5 };
   const [short, standard, detailed] = samples[scoped.titleStyle] || samples.topic;
   const titles = { short, standard, detailed };
   const compact = scoped.titleStyle === 'keywords' ? { short: '库 · 重连', standard: '数据库 · 重连' } : { short: '重连' };
@@ -22,11 +27,12 @@ export function previewStyle(config, agent) {
   const rows = statuses.map(status => {
     const title = selectDisplayTitle(titles, scoped, status, visible, byteLimit) ||
       selectDisplayTitle(compact, scoped, status, visible, byteLimit);
+    if (status === 'running' && visible) return { status, title: runningTitle(title, scoped, progress, byteLimit) };
     return { status, title: composeTitle(status, title, scoped, visible, true) };
   });
   rows.push({ status: 'locked', title: composeTitle('waiting', '【Atlas】  v2.3  联调记录', scoped, visible, true) });
   rows.push({ status: 'fullyLocked', title: 'FPGA · 验收！' });
-  return { rows };
+  return { rows, unsupported };
 }
 
 export const settingsForm = `
@@ -72,12 +78,22 @@ export const settingsForm = `
           </div>
           <p class="note" id="limitHint">所有客户端和三档共用。自动标题按可见字符计数，包含进度标记和空格。手动名称不裁剪。DSH 另限 UTF-8 字节数，默认 ${DSH_TITLE_BYTES} 字节。</p>
           <div class="form-row"><label for="cfgPrefixStyle">进度样式</label><select id="cfgPrefixStyle"></select></div>
+          <div class="form-row"><label for="cfgProgressMode">进度详略</label><select id="cfgProgressMode" aria-describedby="progressHint"></select></div>
+          <p class="note" id="progressHint"></p>
           <div class="form-row"><label for="cfgPosition">进度位置</label><select id="cfgPosition"></select></div>
           <div id="customProgress" hidden>
             <p class="note">自定义进度标记，留空可隐藏该状态。</p>
             <div id="customFields"></div>
           </div>
           <p class="note">调整详略或进度样式后可预览标题重排。更换命名风格后，点「更新旧版标题」检查哪些会话需要重新生成。</p>
+          <div class="form-row">
+            <label for="cfgStallMinutes">疑似停滞提醒</label>
+            <div class="switch-row">
+              <input type="number" required id="cfgStallMinutes" min="0" max="1440" value="30" aria-describedby="stallHint" style="width:88px" />
+              <span class="note">分钟，全局生效</span>
+            </div>
+          </div>
+          <p class="note" id="stallHint">可设 5–1440 分钟，填 0 关闭。无活动超过此时间后，结合执行记录在总览提醒，不会终止任务。</p>
         </section>
         <section class="card">
           <div class="toolbar between">
@@ -115,11 +131,13 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     titleLength: ['cfgTitleLength', { short: '简洁', standard: '标准', detailed: '详细' }],
     titleStyle: ['cfgTitleStyle', { topic: '主题', action: '动作', question: '提问', result: '结果', natural: '自然表达', keywords: '关键词＋项目摘要', project: '项目名' }],
     prefixStyle: ['cfgPrefixStyle', { emoji: '表情符号', plain: '简洁符号', bracket: '中文标签', focus: '专注模式', off: '隐藏进度', custom: '自定义' }],
+    progressMode: ['cfgProgressMode', { basic: '基础 · 仅状态', stage: '阶段 · 当前操作', detailed: '详细 · 阶段与完成步数' }],
     prefixPosition: ['cfgPosition', { prefix: '标题前', suffix: '标题后' }],
   };
   const toggles = { enabled: 'agentEnabled', autoRename: 'agentAuto', statusPrefix: 'agentStatus', desktopSync: 'desktopSync', reconcile: 'reconcile' };
   const agentSelect = get('styleAgent');
   const maxChars = get('cfgMaxChars');
+  const stallMinutes = get('cfgStallMinutes');
   for (const [key, label] of Object.entries({ all: '全局默认', ...agents })) agentSelect.add(new Option(label, key));
   const customKeys = Object.keys(labels).slice(0, 8);
   for (const key of customKeys) {
@@ -132,14 +150,21 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
   }
   let draft;
   let dirty = false;
+  let saving = false;
   let savedMaxChars;
   let otherChanges = false;
   let version = 0;
   let timer;
   const scope = () => agentSelect.value === 'all' ? draft : draft.agents[agentSelect.value];
+  function updateSaveButton() {
+    const valid = maxChars.validity.valid && stallMinutes.validity.valid;
+    get('saveConfig').disabled = saving || !valid;
+    get('settingsState').textContent = !stallMinutes.validity.valid ? '停滞提醒请填 5–1440 分钟或 0'
+      : !maxChars.validity.valid ? '请检查标题总字数上限' : dirty ? '尚未保存' : '';
+  }
   const setDirty = value => {
     dirty = value;
-    get('settingsState').textContent = dirty ? '尚未保存' : '';
+    updateSaveButton();
     for (const id of ['restyleConfig', 'regenerateConfig', 'outdatedConfig']) {
       get(id).disabled = dirty;
       get(id).title = dirty ? '请先保存当前配置' : id === 'outdatedConfig' ? '先扫描旧标题，不调用模型' : '';
@@ -170,11 +195,22 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     const agent = agentSelect.value;
     get('previewScope').textContent = agents[agent] || '全局默认';
     get('customProgress').hidden = scope().prefixStyle !== 'custom';
-    get('cfgPosition').disabled = (scope().prefixStyle || draft.prefixStyle) === 'off';
+    const style = scope().prefixStyle || draft.prefixStyle;
+    const hidden = style === 'off' || scope().statusPrefix === false;
+    const silentRunning = style === 'custom' && !(scope().prefixes?.running ?? draft.prefixes.running);
+    get('cfgPosition').disabled = hidden;
+    get('cfgProgressMode').disabled = hidden || silentRunning;
+    get('progressHint').textContent = hidden ? '已隐藏进度，侧栏仅显示标题正文。'
+      : silentRunning ? '进行中标记为空，侧栏不会显示阶段或步数。'
+        : '客户端提供执行记录时可显示阶段。仅在有明确计划时显示已完成步数和总数。';
     timer = setTimeout(async () => {
       try {
         const result = await api('/api/style-preview', { method: 'POST', body: { config: draft, agent } });
         if (revision !== version) return;
+        if (result.unsupported && !hidden && !silentRunning) {
+          get('cfgProgressMode').disabled = true;
+          get('progressHint').textContent = result.unsupported;
+        }
         const container = get('previewRows');
         container.replaceChildren();
         for (const row of result.rows) {
@@ -237,6 +273,8 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     get('cfgModel').value = draft.llm.model;
     savedMaxChars = draft.llm.maxTitleChars ?? Number(maxChars.defaultValue);
     maxChars.value = savedMaxChars;
+    stallMinutes.value = draft.stallMinutes ?? Number(stallMinutes.defaultValue);
+    stallMinutes.setCustomValidity('');
     get('cfgRetitleTurns').value = draft.llm.retitleOnTurns.join(', ');
     get('cfgCustomInstr').value = draft.llm.customInstruction;
     otherChanges = false;
@@ -252,8 +290,12 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     const input = event.target;
     if (input === agentSelect) return renderScope();
     if (input.id === 'previewWidth') return resizePreview();
-    if (input === maxChars) {
-      setDirty(otherChanges || !input.validity.valid || input.valueAsNumber !== savedMaxChars);
+    if (input === maxChars || input === stallMinutes) {
+      const minutes = stallMinutes.valueAsNumber;
+      stallMinutes.setCustomValidity(minutes > 0 && minutes < 5 ? '请输入 5–1440 分钟，或输入 0 关闭。' : '');
+      setDirty(otherChanges || !maxChars.validity.valid || maxChars.valueAsNumber !== savedMaxChars ||
+        !stallMinutes.validity.valid || minutes !== draft.stallMinutes);
+      if (input === stallMinutes) return;
       if (!input.validity.valid) return;
       draft.llm.maxTitleChars = input.valueAsNumber;
       return preview();
@@ -287,16 +329,17 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     const llm = { ...draft.llm, baseUrl: get('cfgBaseUrl').value.trim(), model: get('cfgModel').value.trim(),
       retitleOnTurns: turns, customInstruction: get('cfgCustomInstr').value.trim() };
     if (!llm.baseUrl || !llm.model) return toast('请填写接口地址与模型名称。');
-    const patch = { enabled: draft.enabled, agents: draft.agents, llm, prefixes: draft.prefixes };
+    const patch = { enabled: draft.enabled, agents: draft.agents, llm, prefixes: draft.prefixes, stallMinutes: stallMinutes.valueAsNumber };
     for (const key of Object.keys(choices)) patch[key] = draft[key];
-    get('saveConfig').disabled = true;
+    saving = true;
+    updateSaveButton();
     try {
       const data = await api('/api/config', { method: 'POST', body: patch });
       onSaved();
       populate(data.config);
       toast('已保存，已有标题尚未改动。');
     } catch (error) { toast('保存失败，' + error.message); }
-    finally { get('saveConfig').disabled = false; }
+    finally { saving = false; updateSaveButton(); }
   });
   get('restyleConfig').onclick = () => previewExisting(agentSelect.value, 'restyle');
   get('regenerateConfig').onclick = () => previewExisting(agentSelect.value, 'backfill');

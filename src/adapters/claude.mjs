@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseTitlePrefix } from '../title-utils.mjs';
+import { toolPhase } from '../progress.mjs';
 
 export const CLAUDE_DIR = path.join(os.homedir(), '.claude');
 export const CLAUDE_PROJECTS_DIR = path.join(CLAUDE_DIR, 'projects');
@@ -43,9 +44,8 @@ function readHeadTailLines(filePath, maxBytes = 512 * 1024) {
   }
 }
 
-function readLatestTitles(filePath, size) {
+function* reverseRecords(filePath, size, titlesOnly = false) {
   const fd = fs.openSync(filePath, 'r');
-  const found = {};
   try {
     const chunk = Buffer.alloc(512 * 1024);
     let partial = Buffer.alloc(0);
@@ -57,24 +57,31 @@ function readLatestTitles(filePath, size) {
       const data = Buffer.concat([chunk.subarray(0, bytes), partial]);
       const start = offset ? data.indexOf(10) + 1 : 0;
       partial = offset ? data.subarray(0, start || data.length) : null;
-      if ((offset && !start) || (!data.includes('custom-title') && !data.includes('ai-title') && !data.includes('"summary"'))) continue;
+      if (offset && !start) continue;
+      if (titlesOnly && !data.includes('custom-title') && !data.includes('ai-title') && !data.includes('"summary"')) continue;
       for (const line of data.subarray(start).toString('utf8').split('\n').reverse()) {
-        if (!/custom-title|ai-title|"summary"/.test(line)) continue;
-        try {
-          const record = JSON.parse(line);
-          if (record.type === 'custom-title' && typeof record.customTitle === 'string') {
-            found.customTitle ??= record.customTitle;
-            if (found.customTitle) return found;
-          }
-          if (record.type === 'ai-title' && typeof record.aiTitle === 'string') found.aiTitle ??= record.aiTitle;
-          if (record.type === 'summary' && typeof record.summary === 'string') found.summary ??= record.summary;
-        } catch {}
+        if (!line || (titlesOnly && !/custom-title|ai-title|"summary"/.test(line))) continue;
+        let record;
+        try { record = JSON.parse(line); } catch { continue; }
+        if (record) yield record;
       }
     }
-    return found;
   } finally {
     fs.closeSync(fd);
   }
+}
+
+function readLatestTitles(filePath, size) {
+  const found = {};
+  for (const record of reverseRecords(filePath, size, true)) {
+    if (record.type === 'custom-title' && typeof record.customTitle === 'string') {
+      found.customTitle ??= record.customTitle;
+      if (found.customTitle) return found;
+    }
+    if (record.type === 'ai-title' && typeof record.aiTitle === 'string') found.aiTitle ??= record.aiTitle;
+    if (record.type === 'summary' && typeof record.summary === 'string') found.summary ??= record.summary;
+  }
+  return found;
 }
 
 export function findTranscriptPath(sessionId, hintPath = '') {
@@ -149,7 +156,74 @@ export function parseClaudeTranscript(filePath, { fullScan = false } = {}) {
   };
 }
 
-export async function listSessions({ limit = 30 } = {}) {
+export function readActivity(sessionId, { transcriptPath } = {}) {
+  const file = findTranscriptPath(sessionId, transcriptPath);
+  if (!file) return;
+  const finished = new Map();
+  const settledTasks = new Set();
+  const progress = { activityAt: 0, phase: '', step: '', inFlight: false };
+  let planSeen = false;
+  try {
+    for (const record of reverseRecords(file, fs.statSync(file).size)) {
+      if (record.isSidechain || (record.sessionId && record.sessionId !== sessionId)) continue;
+      const at = typeof record.timestamp === 'number' ? record.timestamp : Date.parse(record.timestamp);
+      const blocks = Array.isArray(record.message?.content) ? record.message.content : [];
+      const text = record.type === 'user' ? extractTextFromContent(record.message?.content) : '';
+      const interrupted = /^\[Request interrupted by user(?: for tool use)?\]$/i.test(text);
+      const ended = (record.type === 'system' && record.subtype === 'turn_duration') ||
+        (record.type === 'assistant' && record.message?.stop_reason === 'end_turn');
+      if (ended || interrupted) {
+        if (!(at > 0) || progress.activityAt) return;
+        return { event: interrupted ? 'error' : 'stop', at, ...(interrupted ? { interrupted } : {}),
+          progress: { ...progress, activityAt: at, step: interrupted ? '本轮中断' : '本轮结束' } };
+      }
+      const results = blocks.filter(block => block?.type === 'tool_result');
+      if (record.type === 'user' && !results.length && isRealUserPrompt(record, text)) {
+        if (!(at > 0)) return;
+        progress.activityAt = Math.max(progress.activityAt, at);
+        progress.step ||= '收到任务';
+        return { event: 'start', at, progress };
+      }
+      if (!(at > 0)) continue;
+      if (text.startsWith('<task-notification>') && /<status>(?:completed|failed|stopped|cancelled)<\/status>/.test(text)) {
+        const taskId = text.match(/<task-id>([^<]+)<\/task-id>/)?.[1];
+        if (taskId) settledTasks.add(taskId);
+        progress.step ||= '后台作业结束';
+      } else if (record.type === 'user' && results.length) {
+        for (const result of results) if (result.tool_use_id) finished.set(result.tool_use_id, !result.is_error);
+        const result = record.toolUseResult;
+        const taskId = result?.backgroundTaskId || (result?.isAsync && result.agentId);
+        if (taskId && !settledTasks.has(taskId)) {
+          progress.inFlight = true;
+          progress.step ||= '启动后台作业';
+        } else progress.step ||= '工具返回结果';
+      } else if (record.type === 'assistant') {
+        for (const block of blocks.slice().reverse()) {
+          if (block?.type !== 'tool_use' || !block.id) continue;
+          progress.phase ||= toolPhase(block.name, block.input?.command);
+          if (!finished.has(block.id)) {
+            progress.inFlight = true;
+            if (block.name === 'AskUserQuestion') progress.waiting = 'waiting';
+            if (block.name === 'ExitPlanMode') progress.waiting = 'review';
+          } else if (finished.get(block.id) && block.name === 'TodoWrite' && !planSeen) {
+            planSeen = true;
+            const todos = block.input?.todos;
+            if (Array.isArray(todos) && todos.length && todos.every(todo => ['completed', 'pending', 'in_progress'].includes(todo?.status))) {
+              progress.total = todos.length;
+              progress.completed = todos.filter(todo => todo.status === 'completed').length;
+            }
+          }
+          progress.step ||= '调用工具';
+        }
+        progress.step ||= '模型输出';
+      } else if (record.type === 'progress') progress.step ||= '工具报告进度';
+      else continue;
+      progress.activityAt = Math.max(progress.activityAt, at);
+    }
+  } catch {}
+}
+
+export async function listSessions({ limit = 30, activityIds } = {}) {
   if (!fs.existsSync(CLAUDE_PROJECTS_DIR)) return [];
   const files = [];
   for (const proj of fs.readdirSync(CLAUDE_PROJECTS_DIR, { withFileTypes: true })) {
@@ -174,6 +248,7 @@ export async function listSessions({ limit = 30 } = {}) {
       const parsed = parseClaudeTranscript(item.fp);
       if (!parsed.rawTitle && parsed.userMessages.length === 0) continue;
       const { status, coreTitle } = parseTitlePrefix(parsed.rawTitle);
+      const activity = activityIds?.has(parsed.sessionId) && readActivity(parsed.sessionId, { transcriptPath: item.fp });
       out.push({
         agent: 'claude',
         id: parsed.sessionId,
@@ -183,6 +258,7 @@ export async function listSessions({ limit = 30 } = {}) {
         status,
         cwd: parsed.cwd,
         updatedAt: item.mtimeMs,
+        ...(activity ? { activity } : {}),
         transcriptPath: item.fp,
       });
     } catch {}

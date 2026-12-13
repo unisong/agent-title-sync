@@ -37,6 +37,16 @@
 
 **Agent Title Sync** 用生命周期 Hooks 或原生插件更新进度标记，后台根据对话主线调用 OpenAI 兼容模型生成标题。通过同一个本地程序提供 **MCP Server（8 工具）** 与 **按需打开的 Web 管理台**。侧栏刷新时机取决于客户端。
 
+## 1.3 的任务进度与待处理视图
+
+在「会话总览」点「需要我处理」，或直接选「待授权」「待选择」「待验收」「执行失败」「疑似停滞」。再次点击取消筛选。数量按客户端、搜索词和子任务范围跨页统计。每条会话显示处理原因，有执行记录时还可查看最近活动和步骤。总览可见且空闲时约每 20 秒自动刷新。
+
+在「规则与模型 → 标题与进度」选择「进度详略」。阶段来自实际执行记录，如 `🧪 测试中`。详细模式仅在计划明确时附加已完成步数和总数，如 `🧪 测试中 2/5`。没有对应记录时退回阶段或基础状态。
+
+- Codex 和 Claude Code 需要运行新版 Web 管理台或 MCP 服务，约每 20 秒检查一次侧栏进度。Codex 还需启用「自动补齐已记录的遗漏状态」。
+- DeepSeek Harness 由原生插件根据事件更新。其他客户端继续使用基础状态。升级后请重新启动管理台、重新连接 MCP 并重新加载常驻插件。
+- 「疑似停滞」只提醒你核查任务，既不会终止进程，也不会改名。必须有本轮执行记录且超过设定时间没有活动。缺少证据、工具仍在执行或明确等待回复时，不报停滞。
+
 ## 升级到 1.2.1
 
 1.2.1 将表达详略和标题总字数上限分开设置。Web 面板顶部显示版本号和源码指纹。打开、刷新或返回页面时，面板会核对当前页面、运行中的服务和本机文件。「本地已是最新」表示三者一致，检查不会访问 GitHub。看到「页面可刷新」时用浏览器重新加载，看到「需重启面板」时退出面板再打开。
@@ -140,7 +150,7 @@ node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
 ### Codex 标题或进度没变化时
 
 1. 打开「钩子与连通性 → Codex 同步诊断」，或查看 `status --test-llm` 返回的 `syncHealth.codex`。对比最近钩子时间和写入时间，查看模型耗时、最近错误和待补数量。钩子已安装不代表本轮实际触发。用 `list --agent codex --query <会话ID>` 核对持久化结果和锁定原因。
-2. 只有新版 MCP 服务或 Web 管理台运行时，才会按 `agents.codex.reconcile`（默认开启）约每 20 秒核对一次最近 24 小时内最多 80 条 Codex 会话。仅对已有工具写入记录、现名未变且有更新的开始、结束或中断事件可核实的会话对齐进度。核对不会生成缺失的正文。完全锁定、仅手动、关闭进度的会话会跳过。可点「检查 Codex 遗漏」手动预览。
+2. 开启 `agents.codex.reconcile`（默认开启）后，运行中的新版 MCP 服务或 Web 管理台会约每 20 秒核对最近 24 小时内最多 80 条 Codex 会话。根据本轮明确的开始、等待、已回答、完成或中断记录校正进度。仅处理已有工具写入记录且现名未变的会话，保留手动名称正文，不生成缺失标题。跳过完全锁定、仅手动或关闭进度的会话。点「检查 Codex 遗漏」可手动预览。
 3. 若存储已更新而侧栏未变，可尝试切换会话或刷新客户端。`desktop: "unverified"` 表示无法确认界面是否刷新。首轮钩子会短暂复查客户端是否把标题改回首句。手动名称恰好与首句一样时难以区分，建议显式锁定。
 
 可在「规则与模型」选择 Codex，开启「同步到 Codex 桌面侧栏」（`agents.codex.desktopSync`，默认关闭）。`UserPromptSubmit` 会通过 `additionalContext` 提示当前桌面会话在开始与最终答复前分别查询 `agent-titles.title_list`，核对本轮标识和当前标题后用 `codex_app.set_thread_title` 同步。每轮最多额外调用四次工具。提示中不包含标题或对话内容。需要当前会话已加载新版 MCP 和桌面工具。助手未执行提示、工具不可用或改名冲突时，侧栏仍可能延迟刷新。
@@ -155,6 +165,8 @@ node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
 | 标题总字数上限 `llm.maxTitleChars` | 在「规则与模型」→「标题与进度」设置，所有客户端和三档共用。默认 60 字，可设 8–80 字。自动标题按可见字符（字素）计数，包含进度标记、分隔符和空格。手动名称保留原文。 |
 | 命名风格 `titleStyle` | 主题 `topic`、动作 `action`、提问 `question`、结果 `result`、自然表达 `natural`、关键词＋项目摘要 `keywords`、项目名 `project`。 |
 | 进度 `prefixStyle`、`prefixPosition` | 表情 `emoji`、简洁符号 `plain`、中文标签 `bracket`、专注 `focus`（完成后隐藏状态标记）、隐藏 `off` 或自定义 `custom`（单项留空可隐藏）。位置为标题前 `prefix` 或标题后 `suffix`。 |
+| 进度详略 `progressMode` | 基础 `basic`（默认）、阶段 `stage` 或详细 `detailed`。可按客户端覆盖。隐藏进度或将进行中标记留空时，侧栏不显示阶段和步数。 |
+| 疑似停滞提醒 `stallMinutes` | 全局设置，默认 30 分钟。可设为 5–1440 的整数，填 `0` 关闭提醒。 |
 | 名称保护 `protectionMode` | 严格 `strict`（默认）优先保留已有改名。智能 `smart` 更信任客户端标明的自动名称。`status-only` 只自动更新进度，`manual` 停止自动修改。 |
 
 读取 v1 配置时，旧版内置的 22 和 28 会按 60 处理，其他有效的自定义值保留。可用 `agent-title-sync config --max-title-chars 60` 设置全局上限。DeepSeek Harness 还受客户端的 UTF-8 字节上限约束，默认 80 字节。例如 `⏸️` 算 1 个字素，占 6 字节。
@@ -229,10 +241,10 @@ magpie library mcp add agent-titles --local -- node --no-warnings ~/.agent-title
 | MCP 工具名 | 功能说明 |
 | :--- | :--- |
 | `title_status` | 查看公开配置、钩子健康度和 `syncHealth`，可选 `testLlm`、`includeLogs` |
-| `title_list` | 按 `agent`、`status`、`query` 筛选。支持 `limit`、`offset` 分页和 `includeInternal` 显示子任务 |
+| `title_list` | 按 `agent`、`status`、`query` 筛选。`attention` 优先于 `status`，传 `attention` 看待处理项，或传 `permission`、`waiting`、`review`、`error`、`stalled` 精确筛选。支持 `limit`、`offset` 分页和 `includeInternal` 显示子任务 |
 | `title_rename` | 手动改名、切换进度，或传 `regenerate: true` 让 AI 重算 |
 | `title_lock` | `locked: true` 锁定正文，同时传 `fullyLocked: true` 完全锁定。`locked: false` 解锁 |
-| `title_config` | 读取或更新规则。指定 `agent` 可覆盖样式和保护选项，传 `inherit` 恢复继承。Codex 支持 `desktopSync`、`reconcile` |
+| `title_config` | 读取或更新规则，包括全局 `stallMinutes`。指定 `agent` 可覆盖 `progressMode`、样式和保护选项，传 `inherit` 恢复继承。Codex 支持 `desktopSync`、`reconcile` |
 | `title_hooks` | 查看、安全安装/修复或彻底卸载单个/全部 Agent 的 Hooks |
 | `title_backfill` | `mode` 选 `backfill`（默认）、`outdated`（仅更新旧版标题）、`restyle` 或 `reconcile`。默认只预览，传 `sessionIds` 数组和 `dryRun: false` 写回指定会话 |
 | `title_open_ui` | 一句话唤起本地 Web 管理面板 |
@@ -244,6 +256,7 @@ agent-title-sync init [--base-url URL] [--model ID] [--lang zh-CN|ja|ko|en] [--i
 agent-title-sync status [--test-llm]
 agent-title-sync hooks <status|install|uninstall> [agent|all]
 agent-title-sync list [--agent AGENT] [--status running|waiting|done|error|untagged] [--query TEXT] [--limit 20] [--offset 0] [--include-internal]
+agent-title-sync list --attention [attention|permission|waiting|review|error|stalled]
 agent-title-sync rename <agent> <sessionId> <title> [--status done] [--lock true]
 agent-title-sync lock <agent> <sessionId> <true|false|full>
 agent-title-sync backfill [--agent AGENT] [--limit 10] [--all] [--ids id1,id2] [--outdated-only] [--apply]
@@ -252,6 +265,7 @@ agent-title-sync restyle [--agent AGENT] [--limit 10] [--ids id1,id2] [--apply]
 agent-title-sync reconcile [--limit 10] [--ids id1,id2] [--apply]
 agent-title-sync restore <snapshot.json>
 agent-title-sync config [--base-url URL] [--model ID] [--lang zh-CN] [--max-title-chars 60]
+agent-title-sync config [--progress-mode basic|stage|detailed] [--stall-minutes 30]
 agent-title-sync config [--agent AGENT] [--length short|standard|detailed] [--title-style topic|action|question|result|natural|keywords|project]
                         [--style emoji|plain|bracket|focus|off|custom] [--position prefix|suffix] [--protection strict|smart|status-only|manual]
 agent-title-sync ui [--port 38425] [--no-open]

@@ -102,6 +102,19 @@ test('a missed start, interruption and review get distinct status details', asyn
   }
 });
 
+test('a new turn needs a confirmed recent start to supersede the currently running hook', async () => {
+  config.upsertSessionRecord('codex', event.sessionId, { lastHookEvent: 'start' });
+  const later = { ...event, turnId: 'turn-2' };
+  for (const startedAt of [undefined, record.lastHookAt, now + 1]) {
+    assert.deepEqual(await planReconciliation({ events: [{ ...later, startedAt }], auto: true }), []);
+  }
+  const repair = async patch => (await planReconciliation({ events: [{ ...later, startedAt: now - 1, ...patch }], auto: true }))[0];
+  assert.equal((await repair({ event: 'start', startedAt: now })).turnId, later.turnId);
+  assert.equal((await repair({})).status, 'done');
+  assert.equal((await repair({ event: 'error', interrupted: false, assistantMessage: '上次用户中断' })).statusDetail, 'error');
+  assert.equal((await repair({ event: 'error', interrupted: true })).statusDetail, 'interrupted');
+});
+
 test('the real lifecycle reader produces previews without changing Codex metadata', async () => {
   fs.mkdirSync(codex.CODEX_DIR, { recursive: true });
   const database = new DatabaseSync(codex.CODEX_DB_PATH);
@@ -124,5 +137,83 @@ test('the real lifecycle reader produces previews without changing Codex metadat
     assert.equal(codex.readTitle(event.sessionId).rawTitle, event.rawTitle);
     assert.equal(config.getSessionRecord('codex', event.sessionId).locked, true);
     assert.equal((await reconcileCodex()).processed, 0);
+  } finally { database.close(); }
+});
+
+test('progress, permission and explicit resumption retain the desktop turn until a terminal event', async () => {
+  const { getDesktopSync, reconcileCodex, syncRunningProgress } = await import('../src/engine.mjs');
+  const sessionId = 'progress';
+  const transcriptPath = path.join(home, 'progress.jsonl');
+  const database = new DatabaseSync(codex.CODEX_DB_PATH);
+  const append = (offset, type, data = {}) => fs.appendFileSync(transcriptPath, JSON.stringify({
+    timestamp: new Date(now + offset).toISOString(), type: 'event_msg', payload: { type, turn_id: record.turnId, ...data },
+  }) + '\n');
+  const repair = async () => (await reconcileCodex({ sessionIds: [sessionId], auto: true, apply: true })).succeeded;
+  const title = () => codex.readTitle(sessionId).rawTitle;
+  const sync = () => getDesktopSync(sessionId);
+  const stage = offset => syncRunningProgress({ now: now + offset });
+  try {
+    database.exec('CREATE TABLE IF NOT EXISTS threads (id TEXT, name TEXT, rollout_path TEXT, updated_at_ms INTEGER)');
+    database.prepare('INSERT INTO threads VALUES (?,?,?,?)').run(sessionId, record.lastWrittenTitle, transcriptPath, now);
+    config.updateConfig({ progressMode: 'detailed', agents: { codex: { desktopSync: true } } });
+    config.upsertSessionRecord('codex', sessionId, { ...record, transcriptPath, desktopTurn: 'original', lastHookEvent: 'start' });
+    append(-1500, 'task_started');
+    append(-400, 'plan_updated', { plan: [{ status: 'completed' }, { status: 'pending' }] });
+    append(-100, 'exec_command_begin', { call_id: 'test', command: 'npm test' });
+    assert.equal(await stage(0), 1);
+    assert.equal(title(), `🧪 测试中 1/2 ${name}`);
+    assert.equal((await sync()).running, title());
+    assert.equal((await sync()).eventId, 'original');
+    append(10, 'exec_command_end', { call_id: 'test' });
+    append(20, 'patch_apply_begin', { call_id: 'patch' });
+    assert.equal(await stage(19999), 0);
+    assert.equal(await stage(20000), 1);
+    assert.equal(title(), `🔧 修改中 1/2 ${name}`);
+    config.updateConfig({ progressMode: 'basic' });
+    assert.equal((await sync()).running, title());
+    assert.equal(await stage(40000), 1);
+    assert.equal(title(), record.lastWrittenTitle);
+    append(30, 'apply_patch_approval_request', { call_id: 'patch' });
+    assert.equal(await repair(), 1);
+    assert.equal(title(), `🔐 ${name}`);
+    assert.equal((await sync()).eventId, 'original');
+    append(40, 'web_search_end', { call_id: 'other' });
+    assert.equal(await repair(), 0);
+    assert.equal(title(), `🔐 ${name}`);
+    append(50, 'apply_patch_approval_response', { call_id: 'patch', decision: 'approved' });
+    assert.equal(await repair(), 1);
+    assert.equal((await sync()).eventId, 'original');
+    assert.equal(title(), record.lastWrittenTitle);
+    append(60, 'task_complete', { last_agent_message: '请验收' });
+    assert.equal(await repair(), 1);
+    assert.equal(title(), `📋 ${name}`);
+    assert.equal(await sync(), undefined);
+    assert.equal(config.getSessionRecord('codex', sessionId).locked, true);
+  } finally { database.close(); }
+});
+
+test('a fully locked, manually changed, stale or disabled session gets no background stage writes', async () => {
+  const { syncRunningProgress } = await import('../src/engine.mjs');
+  const sessionId = 'manual';
+  const transcriptPath = path.join(home, 'manual.jsonl');
+  const database = new DatabaseSync(codex.CODEX_DB_PATH);
+  try {
+    database.exec('CREATE TABLE IF NOT EXISTS threads (id TEXT, name TEXT, rollout_path TEXT, updated_at_ms INTEGER)');
+    database.prepare('INSERT INTO threads VALUES (?,?,?,?)').run(sessionId, record.lastWrittenTitle, transcriptPath, now);
+    fs.writeFileSync(transcriptPath, ['task_started', 'patch_apply_begin'].map(type => JSON.stringify({
+      timestamp: new Date(now).toISOString(), type: 'event_msg', payload: { type, turn_id: record.turnId },
+    })).join('\n'));
+    config.updateConfig({ progressMode: 'stage' });
+    for (const patch of [{ fullyLocked: true }, { turnId: 'different' }, { manualAt: now + 1 }, { lastHookAt: now + 8000 }]) {
+      config.saveState({ sessions: { 'codex:manual': { ...record, transcriptPath, ...patch } } });
+      assert.equal(await syncRunningProgress(), 0);
+    }
+    config.saveState({ sessions: { 'codex:manual': { ...record, transcriptPath } } });
+    config.updateConfig({ agents: { codex: { reconcile: false } } });
+    assert.equal(await syncRunningProgress(), 0);
+    config.updateConfig({ agents: { codex: { reconcile: true } } });
+    database.prepare('UPDATE threads SET name = ? WHERE id = ?').run('我自己的名字', sessionId);
+    assert.equal(await syncRunningProgress(), 0);
+    assert.equal(codex.readTitle(sessionId).rawTitle, '我自己的名字');
   } finally { database.close(); }
 });

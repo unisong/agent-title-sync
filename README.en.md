@@ -31,6 +31,16 @@ When running multiple local AI coding agents side by side (**Claude Code, OpenAI
 
 **Agent Title Sync** combines lifecycle hooks and native plugins with a conversation summarizer, a standard MCP server (8 tools), and an on-demand Web Console. Each client controls when its sidebar refreshes.
 
+## Task progress and actions in 1.3
+
+In **Session overview**, select **Needs my attention** (需要我处理) to see all outstanding tasks, or filter by permission requests, pending decisions, reviews, failures or possible stalls. Click the active filter again to clear it. Counts include all pages matching the selected client, search and subtask scope. Each flagged session shows a reason, with the last activity and step when available. The overview refreshes about every 20 seconds while visible and idle.
+
+Choose **Progress detail** under **Rules and model → Title and progress**. A stage such as `🧪 测试中` reflects recorded activity. Detailed mode adds the number of completed steps and the total only when a plan provides both, as in `🧪 测试中 2/5`. Missing data falls back to the stage or basic status.
+
+- Codex and Claude Code check sidebar progress roughly every 20 seconds while the updated Web Console or MCP server runs. Codex also requires `agents.codex.reconcile` to be enabled.
+- DeepSeek Harness updates through native plugin events. Other clients retain basic status markers. After upgrading, restart the console, reconnect MCP and reload persistent plugins.
+- A possible stall only prompts a review. It never renames a session or stops a process. The check requires current-turn activity records followed by the configured period of inactivity. It skips sessions with insufficient evidence, tools still running or an explicit request for input.
+
 ## Upgrading to 1.2.1
 
 Version 1.2.1 separates the preferred level of detail from the total character limit. The Web Console header shows the version and source fingerprint. When you open, refresh or return to the page, the console compares the page, the running server and the files on disk. “本地已是最新” means all three match. This check never contacts GitHub. If you see “页面可刷新”, reload the page in your browser. If you see “需重启面板”, close and reopen the console.
@@ -109,7 +119,7 @@ The following commands use `agent-title-sync` as shorthand for `node --no-warnin
 ### Troubleshooting missing Codex titles or progress
 
 1. Check the Web Console's Codex sync diagnostics or `syncHealth.codex` in `agent-title-sync status --test-llm`. Compare the most recent hook and write times, model latency, recent errors and pending corrections. An installed hook may still have missed this turn. Run `agent-title-sync list --agent codex --query <sessionId>` to check the stored title and lock reason.
-2. Automatic reconciliation runs only while the updated MCP server or Web Console is running. With `agents.codex.reconcile` enabled (the default), it checks up to 80 recent Codex sessions from the past 24 hours roughly every 20 seconds. It corrects progress only when the current title still matches a previous write and a newer start, completion or interruption is verifiable. It skips full locks, manual mode and disabled status display. Missing title text still requires a hook or a manual action. Use `agent-title-sync reconcile --limit 80` to preview corrections.
+2. With `agents.codex.reconcile` enabled (the default), the updated MCP server or Web Console checks up to 80 recent Codex sessions from the past 24 hours roughly every 20 seconds. It checks for an explicit start, request for input, answer, completion or interruption in the current turn. Corrections affect progress only when the title still matches a previous write. They preserve manual text and skip full locks, manual mode and disabled status display. Missing title text still requires a hook or a manual action. Use `agent-title-sync reconcile --limit 80` to preview corrections.
 3. If the saved title is current, try switching sessions or refreshing the client. `desktop: "unverified"` means the actual sidebar refresh cannot be confirmed. On the first turn, the hook briefly rechecks for a client overwrite that exactly echoes the opening prompt. If you deliberately use that same text as a name, lock it to avoid ambiguity.
 
 Enable `agents.codex.desktopSync` in the Web Console to request a Desktop sidebar refresh (off by default). `UserPromptSubmit` adds an `additionalContext` hint asking the current Desktop session to call `agent-titles.title_list` at the start and before its final reply. After checking the turn ID and live name, it can use `codex_app.set_thread_title` to show the result. This adds up to four tool calls per turn. The hint contains no title or conversation text. A session needs the updated MCP server and Desktop tools. If tools are unavailable, the assistant skips the hint, or the name has changed, the sidebar may lag until it refreshes.
@@ -124,6 +134,8 @@ Choose global or per-agent settings in the Web Console and preview the sample si
 | `llm.maxTitleChars` | Set **Total title character limit** under **Rules and model → Title and progress**. All clients share the limit, which defaults to 60 and accepts 8–80. Generated titles count visible characters (grapheme clusters), including the progress marker, separators and spaces. Manual names stay intact. |
 | `titleStyle` | Choose a topic, action, question, result, natural phrase, keyword + project summary or project name with `topic`, `action`, `question`, `result`, `natural`, `keywords` or `project`. |
 | `prefixStyle`, `prefixPosition` | Choose `emoji`, `plain`, `bracket` (Chinese), `focus`, `off` or `custom`. Focus mode hides the marker when a task is complete. An empty custom label hides that state. Place markers at the `prefix` or `suffix` position. |
+| `progressMode` | `basic` (default), `stage` or `detailed`, with per-client overrides. Disabling markers or leaving the running marker blank hides stages and counts in the sidebar. |
+| `stallMinutes` | Global inactivity threshold in minutes. Defaults to 30. Use an integer from 5 to 1440, or `0` to turn reminders off. |
 | `protectionMode` | `strict` (default) prioritizes preserving changed names. `smart` gives more weight to client-reported automatic names. `status-only` limits automatic updates to progress. `manual` disables automatic changes. |
 
 When loading a v1 configuration, the tool treats the old defaults of 22 and 28 as 60 and preserves other valid custom values. DeepSeek Harness also enforces a client limit of 80 UTF-8 bytes by default. For example, `⏸️` counts as one grapheme cluster and takes six bytes.
@@ -134,6 +146,9 @@ Renaming through the tool locks the text by default. Text locks allow progress c
 
 ```bash
 agent-title-sync config --max-title-chars 60
+agent-title-sync config --progress-mode detailed --stall-minutes 30
+agent-title-sync list --attention attention
+agent-title-sync list --attention stalled
 agent-title-sync config --agent codex --length short --title-style action --style plain --position suffix --protection strict
 agent-title-sync config --agent codex --length inherit
 agent-title-sync lock <agent> <sessionId> <true|false|full>
@@ -185,10 +200,10 @@ Register the stdio MCP server in your client config (or via `magpie library mcp 
 | Tool | Usage |
 | :--- | :--- |
 | `title_status` | Inspect public configuration, hook health and `syncHealth`. Optional `testLlm` and `includeLogs`. |
-| `title_list` | Filter with `agent`, `status` and `query`. Use `limit` and `offset` for pagination or `includeInternal` to show subtasks. |
+| `title_list` | Filter with `agent`, `status` and `query`. The `attention` field overrides `status`. Set it to `attention` for all outstanding tasks, or `permission`, `waiting`, `review`, `error` or `stalled` for one category. Use `limit` and `offset` for pagination or `includeInternal` to show subtasks. |
 | `title_rename` | Change the title or progress manually, or use `regenerate: true` for AI regeneration. |
 | `title_lock` | Set `locked: true` to lock the text. Add `fullyLocked: true` to freeze progress too. Set `locked: false` to unlock. |
-| `title_config` | Read or update settings. Specify `agent` for style and protection overrides or use `inherit` to reset them. Codex also accepts `desktopSync` and `reconcile`. |
+| `title_config` | Read or update settings, including global `stallMinutes`. Specify `agent` for `progressMode`, style and protection overrides or use `inherit` to reset them. Codex also accepts `desktopSync` and `reconcile`. |
 | `title_hooks` | Check, install or uninstall a client's hooks. |
 | `title_backfill` | Choose `backfill` (default), `outdated` (eligible outdated titles only), `restyle` or `reconcile` in `mode`. Preview by default. Apply to selected sessions with a `sessionIds` array and `dryRun: false`. |
 | `title_open_ui` | Launch the local Web Console. |

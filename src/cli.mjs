@@ -248,6 +248,7 @@ async function main() {
     const list = await listAllSessions({
       agent: flags.agent || pos[0] || 'all',
       status: flags.status || 'all',
+      attention: flags.attention === true ? 'attention' : flags.attention,
       query: flags.query || '',
       limit: Number(flags.limit || 20),
       offset: Number(flags.offset || 0),
@@ -322,9 +323,11 @@ async function main() {
     if (flags['base-url']) llmPatch.baseUrl = flags['base-url'];
     if (flags.lang) llmPatch.language = flags.lang;
     if (flags['max-title-chars'] !== undefined) llmPatch.maxTitleChars = Number(flags['max-title-chars']);
+    if (flags['stall-minutes'] !== undefined) patch.stallMinutes = Number(flags['stall-minutes']);
     if (Object.keys(llmPatch).length) patch.llm = llmPatch;
     const options = {};
-    const fields = { length: 'titleLength', 'title-style': 'titleStyle', style: 'prefixStyle', position: 'prefixPosition', protection: 'protectionMode' };
+    const fields = { length: 'titleLength', 'title-style': 'titleStyle', style: 'prefixStyle', position: 'prefixPosition',
+      protection: 'protectionMode', 'progress-mode': 'progressMode' };
     for (const [flag, field] of Object.entries(fields)) {
       if (flags[flag] !== undefined) options[field] = flags.agent && flags[flag] === 'inherit' ? null : flags[flag];
     }
@@ -351,6 +354,7 @@ async function main() {
   test-llm                                  测试摘要模型连通性与防跑偏效果
   hooks <status|install|uninstall> [agent]  安全查看/挂载/卸载钩子（不触碰其他已有钩子）
   list [--agent <ag>] [--status <st>] [--limit N] [--offset N] [--include-internal]
+       [--attention [attention|permission|waiting|review|error|stalled]]
   rename <agent> <id> <title> [--status running|waiting|done|error|none]
   lock <agent> <id> <true|false|full>       仅锁文字、解锁或完全锁定（含状态）
   reconcile [--limit N] [--ids id1,id2] [--apply]   核对 Codex 会话状态，默认预览
@@ -362,6 +366,7 @@ async function main() {
   config [--base-url URL] [--model ID] [--lang zh-CN] [--max-title-chars ${MIN_TITLE_CHARS}..${MAX_TITLE_CHARS}]
   config [--agent <ag>] [--length short|standard|detailed] [--title-style topic|action|question|result|natural|keywords|project]
          [--style emoji|plain|bracket|focus|off|custom] [--position prefix|suffix] [--protection strict|smart|status-only|manual]
+         [--progress-mode basic|stage|detailed] [--stall-minutes 0|5..1440]
   ui [--port 38425] [--no-open]             按需打开本地 Web 管理面板
   mcp                                       启动标准 MCP stdio 服务
   logs [--limit 30]                         查看最近改名与状态同步日志`);

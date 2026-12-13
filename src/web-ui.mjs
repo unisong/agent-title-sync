@@ -14,7 +14,7 @@ import {
   ensureDataDirs,
 } from './config.mjs';
 import {
-  listAllSessions,
+  listSessionPage,
   renameSession,
   lockSession,
   regenerateSingleSession,
@@ -151,6 +151,8 @@ function remember(map, value) {
   return key;
 }
 
+const attentionLabels = { attention: '需要我处理', permission: '待授权', waiting: '待选择', review: '待验收', error: '执行失败', stalled: '疑似停滞' };
+
 const renderPage = pageVersion => `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -261,6 +263,16 @@ const renderPage = pageVersion => `<!doctype html>
   .title-sub { font-size: 12px; color: var(--muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: min(400px,28vw); }
   .actions-cell { display: flex; gap: 6px; align-items: center; white-space: nowrap; }
   .actions-cell select, .status-picker { padding: 4px 6px; font-size: 12px; }
+  #attentionFilters { gap: 4px; margin: -2px 0 8px; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+  #attentionFilters button { background: transparent; color: var(--muted); border-color: transparent; padding: 5px 9px; }
+  #attentionFilters button:first-child { color: var(--text); font-weight: 600; }
+  #attentionFilters button:hover { color: var(--text); background: var(--surface-2); }
+  #attentionFilters button[aria-pressed="true"] { color: #dceaff; background: #1f3553; border-color: #4676b3; }
+  #attentionFilters span { font-variant-numeric: tabular-nums; }
+  #sessionRefreshState { margin-left: auto; font-size: 12px; }
+  .task-detail { margin-top: 3px; font-size: 12.5px; overflow-wrap: anywhere; }
+  .task-phase { color: #9cc5ff; }
+  .sessions-table .mono { white-space: nowrap; }
   .pager { display: flex; align-items: center; gap: 10px; margin-top: 14px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
   #pageSummary { flex: 1; }
   #bfContainer { max-height: 54vh; overflow: auto; }
@@ -357,8 +369,9 @@ const renderPage = pageVersion => `<!doctype html>
           <option value="dsh">DeepSeek Harness</option>
           <option value="workbuddy">WorkBuddy / CodeBuddy</option>
         </select>
-        <select id="fStatus" aria-label="筛选进度" onchange="loadSessions(0)">
+        <select id="fStatus" aria-label="筛选进度" onchange="selectAttention('')">
           <option value="all">全部状态</option>
+          <option value="attention" hidden id="activeAttention">需要我处理</option>
           <option value="running">⏳ 进行中</option>
           <option value="waiting">⏸️ 待确认</option>
           <option value="permission">🔐 待授权</option>
@@ -374,6 +387,10 @@ const renderPage = pageVersion => `<!doctype html>
         <button class="primary" onclick="loadSessions(0)">查询</button>
         <button onclick="checkMissing()">检查 Codex 遗漏</button>
       </div>
+      <div class="toolbar" id="attentionFilters" role="group" aria-label="按待处理原因筛选">
+        ${Object.entries(attentionLabels).map(([key, label]) => `<button data-attention="${key}" aria-pressed="false" title="只看${label}的会话，再次点击取消筛选">${label} <span>–</span></button>`).join('\n        ')}
+        <span class="note" id="sessionRefreshState"></span>
+      </div>
       <div id="offlineBanner" style="display:none;margin-bottom:12px;padding:10px 14px;border-radius:8px;background:#2b2314;border:1px solid #8a6d28;color:#f5d580;font-size:13px"></div>
       <div class="table-wrap">
         <table class="sessions-table">
@@ -382,7 +399,7 @@ const renderPage = pageVersion => `<!doctype html>
               <th>Agent</th>
               <th>当前标题 / 工作目录</th>
               <th>状态</th>
-              <th>更新时间</th>
+              <th>最近活动</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -474,11 +491,18 @@ const renderPage = pageVersion => `<!doctype html>
 
 <script>
 const AGENT_NAMES = ${JSON.stringify(AGENT_LABELS)};
+const ATTENTION_LABELS = ${JSON.stringify(attentionLabels)};
 const STATUS_LABELS = { running:'⏳ 进行中', waiting:'⏸️ 待确认', permission:'🔐 待授权', review:'📋 待验收', done:'✅ 已完成', error:'❌ 异常', interrupted:'⏹️ 已中断', unknown:'⚪ 未知状态', none:'无标记' };
 const get = id => document.getElementById(id);
 const { loadConfigUI, hasUnsavedSettings } = (${mountSettings})({api, toast, updateGlobalBadge, previewExisting, onSaved: invalidateTitlePreview, agents:AGENT_NAMES, presets:${JSON.stringify(PREFIX_PRESETS)}});
 let pageOffset = 0;
 let requestVersion = 0;
+let attention = '';
+let sessionsLoading = false;
+let sessionsEditing = 0;
+let lastSessionQuery = '';
+let lastSessionRows = '';
+let lastSessionRefresh = 0;
 let previewId = '';
 let pendingPreview;
 let outdatedScan;
@@ -542,49 +566,122 @@ function switchTab(name) {
   if (name === 'sessions') loadSessions();
 }
 
-async function loadSessions(offset = pageOffset) {
+function selectAttention(category) {
+  attention = category;
+  if (category) {
+    get('activeAttention').textContent = ATTENTION_LABELS[category];
+    get('fStatus').value = 'attention';
+  } else if (get('fStatus').value === 'attention') get('fStatus').value = 'all';
+  for (const button of get('attentionFilters').querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(button.dataset.attention === attention));
+  }
+  loadSessions(0);
+}
+
+get('attentionFilters').onclick = event => {
+  const button = event.target.closest('button[data-attention]');
+  if (button) selectAttention(attention === button.dataset.attention ? '' : button.dataset.attention);
+};
+
+function taskDetail(session) {
+  const { progress, reason } = session;
+  const details = [];
+  if (progress && session.status !== 'done') {
+    const { label, step, completed, total, inFlight } = progress;
+    const phase = label || (inFlight ? '工具执行中' : '');
+    if (phase && !session.title?.includes(phase)) details.push(phase);
+    if (Number.isSafeInteger(completed) && Number.isSafeInteger(total) && total > 0 && completed >= 0 && completed <= total) {
+      const count = completed + '/' + total;
+      if (!session.title?.includes(count)) details.push('已完成 ' + count);
+    }
+    if (step && step !== phase && !session.title?.includes(step)) details.push(step);
+  }
+  const label = Object.hasOwn(ATTENTION_LABELS, session.attention) ? ATTENTION_LABELS[session.attention] : '';
+  const explanation = reason && String(reason).startsWith(label) ? reason : [label, reason].filter(Boolean).join(' · ');
+  const color = session.attention === 'error' ? 'issue' : 'notice';
+  return (details.length ? '<div class="task-detail task-phase">' + esc(details.join(' · ')) + '</div>' : '') +
+    (explanation ? '<div class="task-detail ' + color + '">' + esc(explanation) + '</div>' : '');
+}
+
+function sessionQuery() {
+  return new URLSearchParams({ agent: get('fAgent').value, status: attention ? 'all' : get('fStatus').value,
+    attention, query: get('fQuery').value, limit: pageLimit(), offset: pageOffset,
+    includeInternal: get('includeInternal').checked }).toString();
+}
+
+function canRefreshSessions() {
+  return !document.hidden && get('tab-sessions')?.classList.contains('active') && !sessionsEditing && !pendingPreview &&
+    !get('btnPreviewBf').disabled && !get('sessionsBody').querySelector('select:focus,button:focus') &&
+    window.getSelection()?.isCollapsed !== false && sessionQuery() === lastSessionQuery;
+}
+
+function refreshSessionsIfIdle() {
+  if (!sessionsLoading && Date.now() - lastSessionRefresh >= 15000 && canRefreshSessions()) loadSessions(pageOffset, true);
+}
+
+async function loadSessions(offset = pageOffset, quiet = false) {
+  if (!get('tab-sessions')?.classList.contains('active')) return;
   const revision = ++requestVersion;
+  sessionsLoading = true;
   pageOffset = Math.max(0, offset);
-  get('prevPage').disabled = true;
-  get('nextPage').disabled = true;
-  get('pageSummary').textContent = '';
-  const agent = document.getElementById('fAgent').value;
-  const status = document.getElementById('fStatus').value;
-  const query = document.getElementById('fQuery').value;
-  const tbody = document.getElementById('sessionsBody');
-  tbody.innerHTML = '<tr><td colspan="5" class="empty">加载中...</td></tr>';
+  const tbody = get('sessionsBody');
+  const refreshState = get('sessionRefreshState');
+  lastSessionQuery = sessionQuery();
+  if (!quiet) {
+    get('prevPage').disabled = true;
+    get('nextPage').disabled = true;
+    get('pageSummary').textContent = '';
+    refreshState.textContent = '正在更新…';
+    tbody.innerHTML = '<tr><td colspan="5" class="empty">加载中...</td></tr>';
+  }
   try {
-    const qs = new URLSearchParams({ agent, status, query, limit: pageLimit(), offset: pageOffset, includeInternal: get('includeInternal').checked });
-    const data = await api('/api/sessions?' + qs);
-    if (revision !== requestVersion) return;
+    const data = await api('/api/sessions?' + lastSessionQuery + (quiet ? '&auto=true' : ''), { signal: AbortSignal.timeout(30000) });
+    if (revision !== requestVersion || (quiet && !canRefreshSessions())) return;
+    if (!data.sessions.length && pageOffset > 0) return loadSessions(0, quiet);
+    lastSessionRefresh = Date.now();
+    refreshState.textContent = '更新于 ' + new Date(lastSessionRefresh).toLocaleTimeString('zh-CN', { hour12: false });
+    refreshState.title = '总览可见时每 20 秒自动更新';
+    for (const button of get('attentionFilters').querySelectorAll('button')) {
+      button.querySelector('span').textContent = data.counts[button.dataset.attention] ?? 0;
+    }
+    const signature = JSON.stringify([data.sessions, data.offlineAttention]);
+    if (quiet && signature === lastSessionRows && get('nextPage').disabled === !data.hasMore) return;
+    lastSessionRows = signature;
     get('prevPage').disabled = !pageOffset;
     get('nextPage').disabled = !data.hasMore;
     get('pageSummary').textContent = data.sessions.length ? '第 ' + (pageOffset + 1) + '–' + (pageOffset + data.sessions.length) + ' 条' : '';
     const offlineRows = (data.sessions || []).filter(s => s.offline);
     const banner = document.getElementById('offlineBanner');
-    if (offlineRows.length > 0) {
+    if (offlineRows.length || data.offlineAttention) {
       banner.style.display = 'block';
-      banner.textContent = 'Antigravity 当前离线，显示的是本地缓存标题。启动 Antigravity 后点击刷新即可重新连接。';
+      const cached = data.offlineAttention ? '待处理总数中有 ' + data.offlineAttention + ' 条来自离线缓存，状态可能已变化。' : '当前显示的是本地缓存标题。';
+      banner.textContent = 'Antigravity 当前离线。' + cached + '启动后点击刷新即可重新连接。';
     } else {
       banner.style.display = 'none';
     }
     if (!data.sessions.length) {
-      tbody.innerHTML = '<tr><td colspan="5" class="empty">没有匹配的会话记录</td></tr>';
+      const empty = attention ? '当前范围没有' + ATTENTION_LABELS[attention] + '的会话' : '没有匹配的会话记录';
+      tbody.innerHTML = '<tr><td colspan="5" class="empty">' + empty + '</td></tr>';
       return;
     }
+    const expanded = new Set([...tbody.querySelectorAll('details[open]')].map(block => block.closest('tr').dataset.key));
+    const anchor = quiet && window.scrollY > 0 && [...tbody.rows].find(row => row.getBoundingClientRect().bottom > 0);
+    const anchorTop = anchor && anchor.getBoundingClientRect().top;
     tbody.innerHTML = data.sessions.map((s, index) => {
+      const key = JSON.stringify([s.agent, s.id, s.variant]);
       const sidShort = s.id.length > 14 ? s.id.slice(0, 12) + '…' : s.id;
       const progress = s.status === 'untagged' ? 'none' : s.statusDetail || s.status;
       const blocked = s.offline || s.fullyLocked;
       const reason = s.fullyLocked ? '完全锁定，标题与进度均保持不变' : s.locked ? '锁定正文，允许更新进度' : '允许自动同步';
       const lengths = ['short','standard','detailed'].map((key, position) => s.titles?.[key] ? ['简洁','标准','详细'][position] + ' · ' + s.titles[key] : '').filter(Boolean);
       const note = s.offline ? '离线缓存' : s.internal ? '子任务' : '';
-      return \`<tr data-index="\${index}">
+      return \`<tr data-index="\${index}" data-key="\${esc(key)}">
         <td>\${esc(s.agentLabel)}\${note ? '<div class="note">'+note+'</div>' : ''}</td>
         <td class="title-cell">
           <div class="title-main">\${esc(s.title || '(无标题)')}</div>
           <div class="title-sub" title="\${esc([s.cwd, s.id].filter(Boolean).join(' · '))}">\${esc(s.cwd || sidShort)}</div>
-          \${lengths.length && !s.locked ? '<details class="note"><summary>标题候选</summary>' + lengths.map(esc).join('<br>') + '</details>' : ''}
+          \${taskDetail(s)}
+          \${lengths.length && !s.locked ? '<details class="note"' + (expanded.has(key) ? ' open' : '') + '><summary>标题候选</summary>' + lengths.map(esc).join('<br>') + '</details>' : ''}
           \${s.lastWriteError ? '<div class="issue">' + esc(s.lastWriteError) + '</div>' : ''}
         </td>
         <td>
@@ -592,7 +689,7 @@ async function loadSessions(offset = pageOffset) {
             \${Object.entries(STATUS_LABELS).map(([key,label]) => '<option value="' + key + '"' + (key === progress ? ' selected' : '') + '>' + label + '</option>').join('')}
           </select>
         </td>
-        <td class="mono">\${fmtTime(s.updatedAt)}</td>
+        <td class="mono" title="\${s.progress?.activityAt ? '最近活动' : '会话更新时间'}">\${fmtTime(s.progress?.activityAt || s.updatedAt)}</td>
         <td>
           <div class="actions-cell">
             <button class="sm" data-action="rename" \${blocked?'disabled':''}>改名</button>
@@ -606,21 +703,33 @@ async function loadSessions(offset = pageOffset) {
         </td>
       </tr>\`;
     }).join('');
-    tbody.onchange = event => {
+    if (anchor) {
+      const current = [...tbody.rows].find(row => row.dataset.key === anchor.dataset.key);
+      if (current) window.scrollBy(0, current.getBoundingClientRect().top - anchorTop);
+    }
+    tbody.onchange = tbody.onclick = async event => {
       const control = event.target;
+      if (event.type === 'click' && !control.matches('button[data-action]')) return;
+      if (!control.dataset.action) return;
       const item = data.sessions[control.closest('tr').dataset.index];
-      if (control.dataset.action === 'status') quickStatus(item.agent, item.id, control.value);
-      if (control.dataset.action === 'lock') toggleLock(item.agent, item.id, control.value);
-    };
-    tbody.onclick = event => {
-      if (!event.target.matches('button[data-action]')) return;
-      const item = data.sessions[event.target.closest('tr').dataset.index];
-      if (event.target.dataset.action === 'rename') promptRename(item.agent, item.id, item.coreTitle || item.title || '');
-      else regenOne(item.agent, item.id, event.target);
+      sessionsEditing++;
+      try {
+        if (control.dataset.action === 'status') await quickStatus(item.agent, item.id, control.value);
+        if (control.dataset.action === 'lock') await toggleLock(item.agent, item.id, control.value);
+        if (control.dataset.action === 'rename') await promptRename(item.agent, item.id, item.coreTitle || item.title || '');
+        if (control.dataset.action === 'regenerate') await regenOne(item.agent, item.id, control);
+      } finally { sessionsEditing--; }
     };
   } catch (e) {
     if (revision !== requestVersion) return;
+    refreshState.textContent = '更新失败，稍后重试';
+    refreshState.title = e.message;
+    if (quiet) return;
+    lastSessionRows = '';
+    get('prevPage').disabled = !pageOffset;
     tbody.innerHTML = \`<tr><td colspan="5" class="empty">加载失败：\${esc(e.message)}</td></tr>\`;
+  } finally {
+    if (revision === requestVersion) sessionsLoading = false;
   }
 }
 
@@ -1087,9 +1196,13 @@ function updateGlobalBadge(cfg) {
 }
 
 async function shutdownPanel() {
-  if (!confirm('关闭后仅退出本地管理网页，不影响各 Agent 后台 Hooks 运行。确定退出？')) return;
+  if (!confirm('退出后各客户端的钩子仍可运行。如果没有运行 MCP 服务，Codex 和 Claude Code 的阶段更新与 Codex 自动校正将暂停。确定退出？')) return;
   try { await api('/api/shutdown', { method: 'POST' }); } catch (error) { return toast(error.message); }
-  document.body.innerHTML = '<div style="padding:60px;text-align:center;color:#93a0b8">管理面板已退出，可关闭此标签页。各 Agent Hooks 仍在后台正常运行。</div>';
+  clearInterval(sessionRefreshTimer);
+  clearInterval(pendingPreview?.timer);
+  pendingPreview = null;
+  requestVersion++;
+  document.body.innerHTML = '<div style="padding:60px;text-align:center;color:#93a0b8">管理面板已退出，可关闭此标签页。</div>';
 }
 
 const pageVersion = ${JSON.stringify(pageVersion)};
@@ -1142,7 +1255,12 @@ async function refreshAll() {
 }
 
 window.addEventListener('pageshow', event => { if (event.persisted) checkVersion(); });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkVersion(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  checkVersion();
+  refreshSessionsIfIdle();
+});
+const sessionRefreshTimer = setInterval(refreshSessionsIfIdle, 20000);
 refreshAll();
 </script>
 </body>
@@ -1250,9 +1368,9 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
   };
 
   server = http.createServer(async (req, res) => {
-    lastActivity = Date.now();
     const u = new URL(req.url || '/', `http://${host}`);
     const pathname = u.pathname;
+    if (pathname !== '/api/sessions' || u.searchParams.get('auto') !== 'true') lastActivity = Date.now();
 
     try {
       if (req.method === 'GET' && pathname === '/') {
@@ -1305,15 +1423,18 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
       if (req.method === 'GET' && pathname === '/api/sessions') {
         const limit = Math.min(500, Math.max(1, Number.parseInt(u.searchParams.get('limit'), 10) || 40));
         const offset = Math.max(0, Number.parseInt(u.searchParams.get('offset'), 10) || 0);
-        const sessions = await listAllSessions({
+        const attention = u.searchParams.get('attention') || '';
+        if (attention && !Object.hasOwn(attentionLabels, attention)) return sendJson(res, 400, { error: '无效的待处理分类' });
+        const page = await listSessionPage({
           agent: u.searchParams.get('agent') || 'all',
           status: u.searchParams.get('status') || 'all',
+          attention,
           query: u.searchParams.get('query') || '',
           includeInternal: u.searchParams.get('includeInternal') === 'true',
           offset,
-          limit: limit + 1,
+          limit,
         });
-        return sendJson(res, 200, { sessions: sessions.slice(0, limit), hasMore: sessions.length > limit, offset });
+        return sendJson(res, 200, page);
       }
       if (req.method === 'POST' && pathname === '/api/sessions/rename') {
         const b = await readJsonBody(req);

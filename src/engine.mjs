@@ -23,6 +23,7 @@ import {
 import {
   parseTitlePrefix,
   composeTitle,
+  runningTitle,
   selectDisplayTitle,
   titleBudget,
   countGraphemes,
@@ -35,6 +36,8 @@ import {
 } from './title-utils.mjs';
 import { generatedTitleFields, summarizeTitleAndState, titleRuleId } from './llm.mjs';
 import { getAdapter } from './adapters/index.mjs';
+import { readLifecycle } from './adapters/codex-rollout.mjs';
+import { ATTENTION_TYPES, PROGRESS_INTERVAL, attentionReason, currentActivity, describeSession, stageFields } from './progress.mjs';
 import { planReconciliation } from './reconcile.mjs';
 
 export const RUNNER_SHIM_PATH = path.join(DATA_DIR, 'run.mjs');
@@ -147,8 +150,9 @@ function saveWrittenTitle(agent, sessionId, title, coreTitle, locked, patch, exp
     lastWrittenCore: coreTitle,
     lastWrittenTitle: title,
     locked,
+    ...(!patch.progress ? { progress: undefined, lastProgressAt: undefined } : {}),
     ...(locked ? { titles: undefined, titleRule: null } : {}),
-    ...(patch.status !== 'running' && patch.statusDetail !== 'permission' || patch.eventId
+    ...(!patch.desktopTurn && (patch.status !== 'running' && patch.statusDetail !== 'permission' || patch.eventId)
       ? { desktopPrefixes: undefined, desktopTitles: undefined, desktopTurn: undefined } : {}),
     unlockedCore: undefined,
     lastWriteAt: Date.now(),
@@ -188,7 +192,9 @@ async function publishStatus(job, cfg, proposedCore, status, extra = {}) {
   const liveCore = !unchanged && !protection.locked && live.rawTitle ? live.rawTitle : protection.coreTitle;
   const detail = extra.statusDetail || job.statusDetail || status;
   const core = preserve ? liveCore : fitAutomaticCore(proposedCore || protection.coreTitle, latest, cfg, agent, detail);
-  const title = composeTitle(detail, core, cfg, cfg.agents[agent].statusPrefix !== false, true);
+  const visible = cfg.agents[agent].statusPrefix !== false;
+  const progress = status === 'running' && visible && cfg.progressMode !== 'basic' ? latest.progress : undefined;
+  const title = progress ? runningTitle(core, cfg, progress) : composeTitle(detail, core, cfg, visible, true);
   if (!title) return { skipped: true };
   const result = live.rawTitle === title && !live.needsSync ? { ok: true } : await adapter.writeTitle(sessionId, title, {
     ...job, variant: live.variant, expectedTitle: live.rawTitle, lifecycle: true,
@@ -197,7 +203,8 @@ async function publishStatus(job, cfg, proposedCore, status, extra = {}) {
   if (result.ok) {
     const saved = saveWrittenTitle(agent, sessionId, title, core, protection.locked, {
       ...extra, status, statusDetail: detail,
-      desktopTitles: latest.desktopTurn ? desktopTitles(core, cfg) : undefined,
+      attentionReason: extra.attentionReason || attentionReason(detail, job.assistantMessage),
+      progress, desktopTitles: latest.desktopTurn ? desktopTitles(core, cfg, progress) : undefined,
     }, job.eventId);
     if (!saved) return { skipped: true };
   } else {
@@ -271,9 +278,11 @@ function hookSuccessOutput(agent, rawEvent, immediateTitle = '') {
   return {};
 }
 
-function desktopTitles(coreTitle, cfg) {
-  return Object.fromEntries(['running', 'done', 'waiting', 'error', 'permission', 'review', 'interrupted'].map(status =>
+function desktopTitles(coreTitle, cfg, progress) {
+  const titles = Object.fromEntries(['running', 'done', 'waiting', 'error', 'permission', 'review', 'interrupted'].map(status =>
     [status, composeTitle(status, coreTitle, cfg, true, true)]));
+  if (progress) titles.running = runningTitle(coreTitle, cfg, progress) || titles.running;
+  return titles;
 }
 
 export async function getDesktopSync(sessionId) {
@@ -281,11 +290,10 @@ export async function getDesktopSync(sessionId) {
   const options = cfg.agents.codex;
   if (!cfg.enabled || !options.enabled || !options.statusPrefix || !options.desktopSync || cfg.protectionMode === 'manual' || cfg.prefixStyle === 'off') return;
   const record = getSessionRecord('codex', sessionId);
-  if (record?.fullyLocked || !record?.desktopTurn || !record.lastWrittenCore ||
-      (record.status !== 'running' && record.statusDetail !== 'permission')) return;
+  if (record?.fullyLocked || !record?.desktopTurn || !record.lastWrittenCore || !['running', 'waiting'].includes(record.status)) return;
   const live = await readLiveTitle(getAdapter('codex'), sessionId);
   if (live.needsSync || live.rawTitle !== record.lastWrittenTitle) return;
-  const titles = desktopTitles(record.lastWrittenCore, cfg);
+  const titles = record.desktopTitles || desktopTitles(record.lastWrittenCore, cfg, record.progress);
   if (titles[record.statusDetail || record.status] !== live.rawTitle) return;
   return { eventId: record.desktopTurn, ...titles };
 }
@@ -376,8 +384,10 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     turnId: info.turnId || (starting ? undefined : prev?.turnId),
     lastHookEvent: info.event,
     lastHookAt: Date.now(),
+    progress: undefined, lastProgressAt: undefined,
     greeting: Boolean(greeting),
     statusDetail: detail,
+    attentionReason: attentionReason(detail, info.assistantMessage),
     firstPromptPending,
     coreTitle: knownCore,
     status: immediateStatus,
@@ -505,6 +515,7 @@ async function processWorker(job) {
     firstStopDone: job.event === 'stop' || Boolean(rec.firstStopDone),
     firstPromptPending: job.event === 'start' && rec.firstPromptPending,
     statusDetail: detail,
+    attentionReason: attentionReason(detail, assistantMessage),
     ...(accepted ? { llmTitledTurn: job.turnCount || rec.turnCount || 1,
       ...(llmRes.keepTitle ? {} : generatedTitleFields(llmRes, cfg)),
     } : {}),
@@ -527,7 +538,7 @@ async function processWorker(job) {
   });
 }
 
-export async function listAllSessions({ agent = 'all', status = 'all', query = '', limit = 30, offset = 0, includeInternal = false } = {}) {
+async function collectSessions({ agent = 'all', status = 'all', query = '', limit = 30, offset = 0, includeInternal = false, activity = true } = {}) {
   const agents = agent && agent !== 'all' ? [agent] : SUPPORTED_AGENTS;
   const unlimited = Number(limit) <= 0;
   const start = Math.max(0, Number(offset) || 0);
@@ -535,6 +546,7 @@ export async function listAllSessions({ agent = 'all', status = 'all', query = '
   const config = loadConfig();
   const state = loadState();
   const results = [];
+  const now = Date.now();
 
   await Promise.all(
     agents.map(async (ag) => {
@@ -542,7 +554,13 @@ export async function listAllSessions({ agent = 'all', status = 'all', query = '
         const adapter = getAdapter(ag);
         const cfg = forAgent(config, ag);
         const exactId = ag === 'codex' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(query) ? query : undefined;
-        const list = await adapter.listSessions({ limit: perAgent, includeInternal, id: exactId });
+        const activityIds = new Set();
+        if (activity && ['claude', 'dsh'].includes(ag)) {
+          for (const [key, record] of Object.entries(state.sessions)) {
+            if (key.startsWith(`${ag}:`) && record.status === 'running' && !record.fullyLocked) activityIds.add(key.slice(ag.length + 1));
+          }
+        }
+        const list = await adapter.listSessions({ limit: perAgent, includeInternal, id: exactId, activityIds });
         for (const item of list) {
           if (item.internal && !includeInternal) continue;
           const rec = state.sessions[`${ag}:${item.id}`];
@@ -553,8 +571,9 @@ export async function listAllSessions({ agent = 'all', status = 'all', query = '
           const effectiveStatus = item.runState === 'RUN_STATE_RUNNING' ? 'running'
             : (own ? rec?.status : statusFromTitle || rec?.status) || 'untagged';
           const core = protection.locked || own ? protection.coreTitle : parsed.coreTitle || item.coreTitle || item.title;
-          results.push({
-            ...item,
+          const { activity: clientActivity, ...summary } = item;
+          const row = {
+            ...summary,
             agentLabel: AGENT_LABELS[ag] || ag,
             titleOrigin: own ? (rec.locked ? 'manual' : 'tool') : item.titleSource || 'unknown',
             coreTitle: core,
@@ -568,7 +587,13 @@ export async function listAllSessions({ agent = 'all', status = 'all', query = '
               : protection.locked ? (item.titleSource === 'manual' ? '手动命名' : '外部改名或来源未知') : '',
             needsRetitle: !item.internal && !protection.locked && !rec?.greeting && needsRetitle(core, cfg.llm.language,
               titleBudget(cfg, ag, rec?.statusDetail || effectiveStatus).chars),
-          });
+          };
+          let recent = clientActivity;
+          if (activity && ag === 'codex' && own && effectiveStatus === 'running' && item.transcriptPath && !row.fullyLocked && !row.internal) {
+            try { recent = readLifecycle(item.transcriptPath, 0); } catch {}
+          }
+          if (activity) Object.assign(row, describeSession(row, rec, own ? recent : undefined, cfg, now));
+          results.push(row);
         }
       } catch (err) {
         appendEventLog({ level: 'warn', agent: ag, action: 'list-error', error: String(err?.message || err) });
@@ -577,9 +602,6 @@ export async function listAllSessions({ agent = 'all', status = 'all', query = '
   );
 
   let filtered = results;
-  if (status && status !== 'all') {
-    filtered = filtered.filter(item => item.status === status || item.statusDetail === status);
-  }
   if (query && String(query).trim()) {
     const q = String(query).trim().toLowerCase();
     filtered = filtered.filter(
@@ -590,7 +612,37 @@ export async function listAllSessions({ agent = 'all', status = 'all', query = '
     );
   }
   filtered.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  return filtered.slice(start, unlimited ? undefined : start + Number(limit));
+  return filtered;
+}
+
+function matchingSessions(rows, status, attention) {
+  if (attention || status === 'attention' || status === 'stalled') {
+    const kind = attention || status;
+    return rows.filter(row => kind === 'attention' ? row.attention : row.attention === kind)
+      .sort((left, right) => ATTENTION_TYPES.indexOf(left.attention) - ATTENTION_TYPES.indexOf(right.attention));
+  }
+  return !status || status === 'all' ? rows : rows.filter(row => row.status === status || row.statusDetail === status);
+}
+
+export async function listAllSessions(options = {}) {
+  const { status, attention, offset = 0, limit = 30 } = options;
+  const start = Math.max(0, Number(offset) || 0);
+  const results = await collectSessions(attention || (status && status !== 'all') ? { ...options, limit: 0 } : options);
+  return matchingSessions(results, status, attention).slice(start, Number(limit) <= 0 ? undefined : start + Number(limit));
+}
+
+export async function listSessionPage({ limit = 25, offset = 0, status, attention, ...filters } = {}) {
+  const rows = await collectSessions({ ...filters, limit: 0 });
+  const counts = Object.fromEntries(['attention', ...ATTENTION_TYPES].map(kind => [kind, 0]));
+  let offlineAttention = 0;
+  for (const row of rows) {
+    if (!row.attention) continue;
+    if (row.offline) offlineAttention++;
+    counts.attention++;
+    counts[row.attention]++;
+  }
+  const filtered = matchingSessions(rows, status, attention);
+  return { sessions: filtered.slice(offset, offset + limit), hasMore: filtered.length > offset + limit, offset, counts, offlineAttention };
 }
 
 export async function renameSession(agent, sessionId, newTitleInput, { status, lock, expectedTitle } = {}) {
@@ -622,6 +674,7 @@ export async function renameSession(agent, sessionId, newTitleInput, { status, l
       eventId: randomUUID(), batchId: undefined,
       firstPromptPending: false,
       status: finalStatus, statusDetail: detail === 'none' ? '' : detail,
+      attentionReason: attentionReason(detail),
       manualAt: Date.now(),
       ...(input ? { titles: undefined, titleRule: null, greeting: false, llmTitledTurn: 0 } : {}),
       cwd: ctx.cwd || rec.cwd || '',
@@ -826,7 +879,7 @@ function outdatedTargets(rows, config) {
 }
 
 async function batchTargets({ agent, limit, sessionIds, onlyNeedsFix, outdatedOnly, config }) {
-  const list = await listAllSessions({ agent, limit: 0 });
+  const list = await listAllSessions({ agent, limit: 0, activity: false });
   const offlineAgents = outdatedOnly ? [...new Set(list.filter(row => row.offline).map(row => row.agent))] : [];
   let targets = list.filter(item => !item.offline && !item.locked && !item.internal && item.status !== 'running');
   if (Array.isArray(sessionIds)) {
@@ -1037,16 +1090,65 @@ export async function getSyncHealth() {
   } };
 }
 
+export async function syncRunningProgress({ now = Date.now() } = {}) {
+  const config = loadConfig();
+  if (!config.enabled) return 0;
+  let updated = 0;
+  const { sessions } = loadState();
+  for (const [key, record] of Object.entries(sessions)) {
+    if (record.status !== 'running' || record.fullyLocked || !record.lastWrittenCore || !record.lastWrittenTitle ||
+        record.lastWrittenCore !== record.coreTitle || !record.transcriptPath || now - (record.lastProgressAt || 0) < PROGRESS_INTERVAL) continue;
+    const agent = key.split(':', 1)[0];
+    if (agent !== 'codex' && agent !== 'claude') continue;
+    const cfg = forAgent(config, agent);
+    const options = cfg.agents[agent];
+    if (!options.enabled || !options.statusPrefix || cfg.prefixStyle === 'off' || cfg.protectionMode === 'manual' ||
+        (agent === 'codex' && !options.reconcile) || (cfg.progressMode === 'basic' && !record.progress)) continue;
+    const sessionId = key.slice(agent.length + 1);
+    const adapter = getAdapter(agent);
+    try {
+      const recent = agent === 'codex' ? readLifecycle(record.transcriptPath, 0) : adapter.readActivity(sessionId, record);
+      const activity = currentActivity(record, recent);
+      if (activity?.event !== 'start' || activity.progress.waiting || !Number.isFinite(activity.progress.activityAt) ||
+          activity.at > now || activity.progress.activityAt > now || now - activity.progress.activityAt > 86400000) continue;
+      const progress = cfg.progressMode === 'basic' ? undefined : stageFields(activity.progress);
+      if (!progress && !record.progress) continue;
+      const core = record.lastWrittenCore;
+      const title = runningTitle(core, cfg, progress);
+      if (!title || title === record.lastWrittenTitle) continue;
+      const live = await readLiveTitle(adapter, sessionId, record);
+      const latest = getSessionRecord(agent, sessionId);
+      if (!latest || live.internal || live.rawTitle !== record.lastWrittenTitle || latest.eventId !== record.eventId ||
+          latest.lastWrittenTitle !== live.rawTitle || latest.status !== 'running' || latest.fullyLocked) continue;
+      const written = await adapter.writeTitle(sessionId, title, { transcriptPath: record.transcriptPath, expectedTitle: live.rawTitle });
+      if (!written.ok) {
+        if (!written.titleChanged) appendEventLog({ agent, sessionId, event: 'progress', action: 'stage', error: written.error, ok: false });
+        continue;
+      }
+      const saved = saveWrittenTitle(agent, sessionId, title, core, latest.locked, {
+        status: 'running', statusDetail: 'running', progress, lastProgressAt: now,
+        desktopTitles: latest.desktopTurn ? desktopTitles(core, cfg, progress) : undefined,
+      }, record.eventId ?? null);
+      if (saved) updated++;
+    } catch (error) {
+      appendEventLog({ agent, sessionId, event: 'progress', action: 'stage', error: error.message, ok: false });
+    }
+  }
+  return updated;
+}
+
 export function startReconciliation() {
-  const interval = 20000;
+  const interval = PROGRESS_INTERVAL;
   let busy = false;
   async function check() {
     if (busy) return;
     busy = true;
     try {
       const config = loadConfig();
-      if (config.enabled && config.agents.codex.enabled && config.agents.codex.reconcile && claimReconciliation(Date.now(), interval - 1000)) {
-        await reconcileCodex({ auto: true, apply: true });
+      const reconcile = config.agents.codex.enabled && config.agents.codex.reconcile;
+      if (config.enabled && (reconcile || config.agents.claude.enabled) && claimReconciliation(Date.now(), interval - 1000)) {
+        if (reconcile) await reconcileCodex({ auto: true, apply: true });
+        await syncRunningProgress();
       }
     } catch (error) {
       appendEventLog({ agent: 'codex', event: 'reconcile', action: 'check', ok: false, error: error.message });
@@ -1138,9 +1240,12 @@ export async function applyBackfillPreview(preview, onProgress) {
         Object.assign(item, { ok: !!result.titleChanged, skipped: !!result.titleChanged, error: result.error });
         continue;
       }
+      const continuing = correction && item.activeTurn && prev?.desktopTurn && item.turnId && item.turnId === prev.turnId;
       const saved = saveWrittenTitle(agent, sessionId, item.newTitle, item.coreTitle, protection.locked, {
         eventId: batchId, batchId, firstPromptPending: false, status: item.status, statusDetail: item.statusDetail || item.status,
-        ...(correction ? { lastReconciledAt: item.lifecycleAt, turnId: item.turnId, lastHookEvent: undefined } : {}),
+        ...(continuing ? { desktopTurn: prev.desktopTurn, desktopTitles: desktopTitles(item.coreTitle, cfg) } : {}),
+        ...(correction ? { lastReconciledAt: item.lifecycleAt, turnId: item.turnId, lastHookEvent: undefined,
+          attentionReason: item.attentionReason || attentionReason(item.statusDetail) } : {}),
         ...(item.titles ? { titles: item.titles, titleStyle: item.titleStyle, titleLanguage: item.titleLanguage, titleRule: item.titleRule,
           llmTitledTurn: Math.max(1, prev?.turnCount || 1) } : {}),
         cwd: item.cwd || prev?.cwd || '', transcriptPath: item.transcriptPath || prev?.transcriptPath || '',

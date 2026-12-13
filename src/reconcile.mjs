@@ -1,6 +1,7 @@
 import { forAgent, loadConfig, loadState } from './config.mjs';
 import { listLifecycle } from './adapters/codex.mjs';
 import { composeTitle, heuristicInferFinalState, resolveTitleProtection, statusDetail } from './title-utils.mjs';
+import { attentionReason } from './progress.mjs';
 
 export async function planReconciliation({ since = Date.now() - 24 * 60 * 60 * 1000, limit = 80, auto = false, events } = {}) {
   const config = forAgent(loadConfig(), 'codex');
@@ -17,25 +18,39 @@ export async function planReconciliation({ since = Date.now() - 24 * 60 * 60 * 1
   }
   const items = [];
   for (const entry of latest.values()) {
-    const { sessionId, event, transcriptPath, rawTitle, at, turnId, assistantMessage } = entry;
+    const { sessionId, event, transcriptPath, rawTitle, at, turnId, assistantMessage, progress } = entry;
     const record = sessions[`codex:${sessionId}`];
     if (entry.offline || entry.internal || !record?.lastWrittenTitle || !record.lastWrittenCore || record.fullyLocked) continue;
-    if (rawTitle !== record.lastWrittenTitle || at <= Math.max(record.lastHookAt || 0, record.manualAt || 0, record.lastReconciledAt || 0)) continue;
-    if (auto && record.lastHookAt && at > stableBefore) continue;
-    if (event === 'start' && record.lastHookAt && turnId && turnId === record.turnId) continue;
-    if (record.statusDetail === 'permission' && (!turnId || !record.turnId || turnId === record.turnId)) continue;
-    if (!['start', 'stop', 'error'].includes(event) || (event === 'stop' && !assistantMessage?.trim())) continue;
+    if (rawTitle !== record.lastWrittenTitle || !['start', 'stop', 'error'].includes(event)) continue;
+    const sameTurn = turnId && turnId === record.turnId;
+    const lastChange = Math.max(record.lastHookAt || 0, record.manualAt || 0, record.lastReconciledAt || 0);
+    const newTurn = turnId && !sameTurn && entry.startedAt > lastChange && entry.startedAt <= at;
+    const waiting = event === 'start' && ['permission', 'waiting', 'review'].includes(progress?.waiting) && progress.waitingAt >= at;
+    const answered = event === 'start' && sameTurn && !progress?.waiting && progress?.answeredAt >= at && record.status === 'waiting';
+    const lifecycleAt = waiting ? progress.waitingAt : answered ? progress.answeredAt : at;
+    if (!Number.isFinite(lifecycleAt) || lifecycleAt <= lastChange || lifecycleAt > Date.now()) continue;
+    if (waiting && (at < (record.manualAt || 0) || (record.turnId && !sameTurn && !newTurn))) continue;
+    if (auto && record.lastHookAt && lifecycleAt > stableBefore) continue;
+    if (event === 'start' && record.lastHookAt && sameTurn && !waiting && !answered) continue;
+    if (event !== 'start' && record.lastHookEvent === 'start' && record.turnId && turnId && !sameTurn && !newTurn) continue;
+    if (record.statusDetail === 'permission' && (!turnId || !record.turnId || sameTurn) && !answered &&
+        !(sameTurn && entry.progress && (event !== 'start' || waiting))) continue;
+    if (event === 'stop' && !assistantMessage?.trim()) continue;
     const protection = resolveTitleProtection(record, entry);
     if (protection.coreTitle !== record.lastWrittenCore) continue;
-    const status = event === 'start' ? 'running' : heuristicInferFinalState(assistantMessage, event);
-    const detail = event === 'error' ? 'interrupted' : statusDetail(status, assistantMessage);
-    if (auto && status === record.status && detail === (record.statusDetail || record.status)) continue;
+    const status = waiting ? 'waiting' : event === 'start' ? 'running' : heuristicInferFinalState(assistantMessage, event);
+    const detail = waiting ? progress.waiting : event === 'error' ? (entry.interrupted === false ? 'error' : 'interrupted') : statusDetail(status, assistantMessage);
+    const missedStart = event === 'start' && newTurn && record.turnId;
+    if (auto && !missedStart && status === record.status && detail === (record.statusDetail || record.status)) continue;
     const newTitle = composeTitle(detail, record.lastWrittenCore, config, true, true);
-    if (!newTitle || newTitle === rawTitle) continue;
+    if (!newTitle || (!missedStart && newTitle === rawTitle && status === record.status && detail === (record.statusDetail || record.status))) continue;
+    const reason = attentionReason(detail, assistantMessage);
     items.push({
       agent: 'codex', sessionId, transcriptPath, oldTitle: rawTitle, expectedTitle: rawTitle, newTitle,
       coreTitle: record.lastWrittenCore, status, statusDetail: detail, eventId: record.eventId ?? null,
-      locked: protection.locked, styleOnly: true, source: 'reconcile', lifecycleAt: at, turnId, ok: true,
+      locked: protection.locked, styleOnly: true, source: 'reconcile', lifecycleAt, turnId, ok: true,
+      ...(event === 'start' ? { activeTurn: true } : {}),
+      ...(reason ? { attentionReason: reason } : {}),
     });
     if (limit > 0 && items.length >= limit) break;
   }

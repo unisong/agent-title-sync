@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { defaultConfig, forAgent } from '../src/config.mjs';
 import { summarizeTitleAndState, testLlmConnection } from '../src/llm.mjs';
+import { describeSession, toolPhase } from '../src/progress.mjs';
 import {
-  composeTitle, extractFallbackCoreTitle, heuristicInferFinalState, isGreeting, needsRetitle,
+  composeTitle, extractFallbackCoreTitle, heuristicInferFinalState, isGreeting, needsRetitle, runningTitle,
   countGraphemes, parseTitlePrefix, resolveTitleProtection, sanitizeCoreTitle, selectDisplayTitle, selectTitle, statusDetail, titleBudget,
 } from '../src/title-utils.mjs';
 
@@ -16,6 +17,47 @@ const keywordTitles = { short: '数据库 · 查超时', standard: '数据库 ·
 const conversation = { userMessages: ['排查数据库连接池超时'], assistantMessage: '已完成。', eventHint: 'stop' };
 const gateway = { enabled: true, baseUrl: 'https://mock.invalid', model: 'mock' };
 const completion = result => Response.json({ choices: [{ message: { content: JSON.stringify(result) } }] });
+
+test('only real commands and valid plans produce stages and counts, and markers give way before text', () => {
+  for (const command of ['git push --dry-run', 'git push -n origin main', 'echo "example; git push origin main"', 'catastrophe']) {
+    assert.equal(toolPhase('exec_command', command), '');
+  }
+  assert.equal(toolPhase('exec_command', 'npm run build && node --test'), 'test');
+  assert.equal(toolPhase('exec_command', 'git status; git push origin main'), 'publish');
+  const scoped = forAgent({ ...defaultConfig(), progressMode: 'detailed' }, 'codex');
+  const progress = { phase: 'edit', completed: 2, total: 5 };
+  const core = '标题 · 保留  原文！';
+  const stage = `🔧 修改中 ${core}`;
+  assert.equal(runningTitle(core, scoped, progress), `🔧 修改中 2/5 ${core}`);
+  assert.equal(runningTitle(core, scoped, { ...progress, total: 1 }), stage);
+  assert.equal(runningTitle(core, scoped, progress, Buffer.byteLength(stage)), stage);
+  scoped.llm.maxTitleChars = countGraphemes(stage) - 1;
+  assert.equal(runningTitle(core, scoped, progress), `⏳ ${core}`);
+  assert.equal(runningTitle(core, scoped, progress, Buffer.byteLength(core) - 1), '');
+  scoped.llm.maxTitleChars = 60;
+  scoped.prefixPosition = 'suffix';
+  assert.equal(runningTitle(core, scoped, progress), `${core} 🔧 修改中 2/5`);
+});
+
+test('stalls require current idle evidence and explicit waits take precedence without changing stored state', () => {
+  const now = Date.now();
+  const at = now - 32 * 60000;
+  const record = { status: 'running', turnId: 'one', lastHookAt: at };
+  const current = { event: 'start', at, turnId: 'one', progress: { activityAt: at, inFlight: false } };
+  const describe = (activity, row, stallMinutes = 30) => describeSession({ status: 'running', ...row }, record, activity, { stallMinutes }, now);
+  assert.equal(describe(current).attention, 'stalled');
+  for (const activity of [undefined, { ...current, event: 'stop' }, { ...current, turnId: 'old' },
+    { ...current, progress: { inFlight: false } }, { ...current, progress: { activityAt: at, inFlight: true } },
+    { ...current, progress: { activityAt: now - 1000, inFlight: false } }]) assert.equal(describe(activity).attention, undefined);
+  for (const row of [{ fullyLocked: true }, { offline: true }, { internal: true }, { runState: 'RUN_STATE_RUNNING' }]) {
+    assert.equal(describe(current, row).attention, undefined);
+  }
+  assert.equal(describe(current, {}, 0).attention, undefined);
+  const waiting = describe({ ...current, progress: { ...current.progress, waiting: 'permission' } });
+  assert.equal(waiting.status, 'waiting');
+  assert.equal(waiting.attention, 'permission');
+  assert.equal(record.status, 'running');
+});
 
 test('one model call produces three selectable titles and uses the configured writing style', async context => {
   const calls = [];

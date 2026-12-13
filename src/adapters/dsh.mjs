@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { DSH_TITLE_BYTES } from '../config.mjs';
+import { toolPhase } from '../progress.mjs';
 import { parseTitlePrefix } from '../title-utils.mjs';
 
 export const DSH_DIR = path.join(os.homedir(), '.dsh');
@@ -67,7 +68,69 @@ export function dshTitleSource(snapshot) {
   return kind === 'provider' || kind === 'fallback' ? 'automatic' : 'unknown';
 }
 
-export function parseDshSessionFile(filePath) {
+const activitySteps = new Map([
+  ['user/message', '收到任务'], ['assistant/message', '模型输出'], ['assistant/attempt', '模型请求'],
+  ['step/start', '开始执行步骤'], ['step/end', '步骤结束'], ['tool/call', '调用工具'], ['tool/result', '工具返回结果'],
+  ['todo/write', '更新任务清单'], ['approval/asked', '请求授权'], ['approval/decided', '收到授权决定'],
+  ['job/registered', '启动后台作业'], ['job/settled', '后台作业结束'], ['llm/retry', '等待重试'],
+  ['llm/retry-started', '重试模型请求'], ['compaction/start', '压缩上下文'], ['compaction/end', '上下文压缩结束'],
+]);
+
+export function dshActivity(events) {
+  const start = events.findLastIndex(event => event?.type === 'turn/start' || event?.type === 'turn/end');
+  if (start < 0) return;
+  const current = events[start];
+  const at = current.time;
+  if (!Number.isFinite(at) || at <= 0) return;
+  const progress = { phase: '', step: '开始本轮任务', inFlight: false, activityAt: at };
+  if (current.type === 'turn/end') {
+    const reason = current.data?.reason?.kind;
+    const interrupted = ['aborted', 'cancelled', 'interrupted'].includes(reason);
+    if (!interrupted && !['completed', 'blocked', 'error', 'max-tokens', 'failed'].includes(reason)) return;
+    const event = reason === 'completed' ? 'stop' : 'error';
+    progress.step = interrupted ? '本轮中断' : event === 'stop' ? '本轮结束' : '本轮失败';
+    return { event, at, ...(interrupted ? { interrupted } : {}), progress };
+  }
+  const calls = new Map();
+  const approvals = new Set();
+  const jobs = new Set();
+  for (let index = start + 1; index < events.length; index++) {
+    const { type, data, time } = events[index] || {};
+    if (!data || !activitySteps.has(type) || !Number.isFinite(time) || time < at) continue;
+    if (data.turn != null && current.data?.turn != null && data.turn !== current.data.turn) continue;
+    progress.activityAt = Math.max(progress.activityAt, time);
+    progress.step = activitySteps.get(type);
+    if (type === 'tool/call') {
+      if (data.callId) calls.set(data.callId, data.name);
+      let args = data.arguments;
+      if (typeof args === 'string') {
+        try { args = JSON.parse(args); } catch { args = null; }
+      }
+      progress.phase = toolPhase(data.name, args?.command) || progress.phase;
+    } else if (type === 'tool/result') {
+      calls.delete(data.message?.toolCallId ?? data.callId);
+    } else if (type === 'approval/asked' && data.id) approvals.add(data.id);
+    else if (type === 'approval/decided') approvals.delete(data.id);
+    else if (type === 'job/registered' && data.jobId) jobs.add(data.jobId);
+    else if (type === 'job/settled') jobs.delete(data.jobId);
+    else if (type === 'todo/write') {
+      const todos = data.todos;
+      if (Array.isArray(todos) && todos.length && todos.every(todo => ['completed', 'pending', 'in_progress'].includes(todo?.status))) {
+        progress.completed = todos.filter(todo => todo.status === 'completed').length;
+        progress.total = todos.length;
+      } else {
+        delete progress.completed;
+        delete progress.total;
+      }
+    }
+  }
+  progress.inFlight = calls.size > 0 || jobs.size > 0;
+  if (approvals.size) progress.waiting = 'permission';
+  else if ([...calls.values()].includes('ask_user_question')) progress.waiting = 'waiting';
+  return { event: 'start', at, progress };
+}
+
+export function parseDshSessionFile(filePath, { activityIds } = {}) {
   const raw = fs.readFileSync(filePath);
   const text = decompressZstdFrames(raw);
   const lines = text.split('\n').filter(Boolean);
@@ -79,10 +142,12 @@ export function parseDshSessionFile(filePath) {
   let lastTurnReason = '';
   const userMessages = [];
   let lastAssistant = '';
+  const currentEvents = [];
 
   for (const line of lines) {
     let o;
     try { o = JSON.parse(line); } catch { continue; }
+    if (!o) continue;
     if (typeof o.seq === 'number' && o.seq > maxSeq) maxSeq = o.seq;
     if (o.type === 'session') {
       if (o.id) sessionId = o.id;
@@ -101,6 +166,10 @@ export function parseDshSessionFile(filePath) {
       lastTurnEvent = 'turn/end';
       lastTurnReason = o.data?.reason?.kind || 'completed';
     }
+    if (activityIds?.has(sessionId)) {
+      if (o.type === 'turn/start' || o.type === 'turn/end') currentEvents.length = 0;
+      if (o.type === 'turn/start' || o.type === 'turn/end' || activitySteps.has(o.type)) currentEvents.push(o);
+    }
   }
 
   return {
@@ -113,11 +182,21 @@ export function parseDshSessionFile(filePath) {
     lastTurnReason,
     userMessages,
     lastAssistant,
+    ...(currentEvents.length ? { activity: dshActivity(currentEvents) } : {}),
     transcriptPath: filePath,
   };
 }
 
-export async function listSessions({ limit = 30 } = {}) {
+export function readActivity(sessionId, { transcriptPath } = {}) {
+  try {
+    const file = findDshSessionFile(sessionId, transcriptPath);
+    if (!file) return;
+    const parsed = parseDshSessionFile(file, { activityIds: new Set([sessionId]) });
+    if (parsed.sessionId === sessionId) return parsed.activity;
+  } catch {}
+}
+
+export async function listSessions({ limit = 30, activityIds } = {}) {
   if (!fs.existsSync(DSH_SESSIONS_DIR)) return [];
   const files = [];
   for (const ws of fs.readdirSync(DSH_SESSIONS_DIR, { withFileTypes: true })) {
@@ -139,7 +218,7 @@ export async function listSessions({ limit = 30 } = {}) {
   const out = [];
   for (const item of files.slice(0, limit)) {
     try {
-      const parsed = parseDshSessionFile(item.fp);
+      const parsed = parseDshSessionFile(item.fp, { activityIds });
       if (!parsed.rawTitle && parsed.userMessages.length === 0) continue;
       const { status, coreTitle } = parseTitlePrefix(parsed.rawTitle);
       out.push({
@@ -151,6 +230,7 @@ export async function listSessions({ limit = 30 } = {}) {
         status,
         cwd: parsed.cwd,
         updatedAt: item.mtimeMs,
+        ...(parsed.activity ? { activity: parsed.activity } : {}),
         transcriptPath: item.fp,
       });
     } catch {}
