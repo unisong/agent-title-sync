@@ -1,6 +1,6 @@
 {
   "name": "agent-title-sync",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "description": "Unified native-language session titles & live lifecycle status (⏳/⏸️/✅/❌) across Claude Code, OpenAI Codex, Antigravity, OpenCode, Cursor, Gemini CLI, DeepSeek Harness & WorkBuddy — Hooks + MCP + On-Demand Web Console.",
   "type": "module",
   "license": "MIT",

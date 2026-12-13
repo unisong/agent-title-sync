@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { LEGACY_TITLE_DEFAULTS, normalizeModelId } from './config.mjs';
+import { resolveKeywordSeparator } from './keyword-separators.mjs';
 import {
   countGraphemes,
   sanitizeCoreTitle,
@@ -7,6 +8,7 @@ import {
   extractFallbackCoreTitle,
   isGreeting,
   isKeywordTitle,
+  parseKeywordTitle,
   formatKeywordTitles,
   needsRetitle,
   selectTitle,
@@ -81,7 +83,7 @@ function buildSystemPrompt(language, style) {
     `   - 文字风格（${style}）${TITLE_STYLES[style] || TITLE_STYLES.topic}`,
     '   - 围绕同一主线给出三个独立、完整的候选。short（简洁）省去可省略的修饰，standard（标准）自然说明主旨，detailed（详细）适当补充已有上下文。信息有限时可以相同，不凑字、不捏造、不截断。',
     structured
-      ? '   - 程序会拼接“keyword · 摘要”。summaries 三档只写右侧的一句简短任务摘要，优先以动作开头，说明具体做什么。省略左侧关键词和分隔符，避免名词堆叠。保留区分任务的重要版本、模块或模型名。只提到一个名称时可写“明确需求”，不猜测具体任务。'
+      ? '   - 程序会按设置把 keyword 和 summaries 拼成“关键词＋项目摘要”。summaries 三档只写右侧的一句简短任务摘要，优先以动作开头，说明具体做什么。省略左侧关键词和分隔符，避免名词堆叠。保留区分任务的重要版本、模块或模型名。只提到一个名称时可写“明确需求”，不猜测具体任务。'
       : '   - 仅有寒暄时可写“问候交流”，不要杜撰任务。',
     '   - 不要包含状态图标（如 ✅/⏳）、引号、句号或括号前缀。',
     '2. keepTitle（是否保持当前已有标题不变）：',
@@ -134,7 +136,7 @@ export function buildConversationArc(userMessages) {
   return { root, middle, latest, totalTurns: cleaned.length };
 }
 
-function buildUserPrompt({ userMessages, assistantMessage, currentTitle, currentTitleClean, forceRetitle, eventHint, customInstruction, widths, titleBudget, structured }) {
+function buildUserPrompt({ userMessages, assistantMessage, currentTitle, currentTitleClean, forceRetitle, eventHint, customInstruction, widths, titleBudget, structured, keywordSeparator }) {
   const arc = buildConversationArc(userMessages);
   const parts = [];
   parts.push(`整场对话总轮次：${arc.totalTurns} 轮`);
@@ -175,7 +177,7 @@ function buildUserPrompt({ userMessages, assistantMessage, currentTitle, current
     parts.push(snippet);
   }
   if (structured) {
-    parts.push('\n请返回 keyword 和 summaries。总长度包含关键词、分隔符“ · ”和摘要。摘要不重复关键词。长项目名可用对话中已有的简称或明确的讨论对象，不得自造缩写。优先保留完整型号和版本，精简外围描述。若仍超长，用对话中明确的对象和动作概括，不得截断型号。');
+    parts.push(`\n请返回 keyword 和 summaries。程序会使用“ ${keywordSeparator} ”连接关键词与摘要，标题总长度包含关键词、分隔符和摘要。摘要不重复关键词。长项目名可用对话中已有的简称或明确的讨论对象，不得自造缩写。优先保留完整型号和版本，精简外围描述。若仍超长，用对话中明确的对象和动作概括，不得截断型号。`);
   }
   return parts.join('\n');
 }
@@ -198,7 +200,7 @@ function readCompletion(choice, allowKeywordText) {
     try {
       content = JSON.parse(text);
     } catch {
-      if (allowKeywordText && !/[{}[\]`\r\n]/.test(text) && isKeywordTitle(text.replace(/\s*·\s*/g, ' · '))) {
+      if (allowKeywordText && !/[{}[\]`\r\n]/.test(text) && isKeywordTitle(text)) {
         return { parsed: { title: text } };
       }
       return { error: '模型返回的 JSON 无法解析' };
@@ -208,7 +210,7 @@ function readCompletion(choice, allowKeywordText) {
   return { parsed: content };
 }
 
-function parseJsonResponse(choice, widths, structured, nameOnly, context) {
+function parseJsonResponse(choice, widths, structured, nameOnly, keywordSeparator, context) {
   const { forceRetitle, probe } = context;
   const { parsed, error } = readCompletion(choice, structured && forceRetitle);
   if (error) return { error };
@@ -229,12 +231,12 @@ function parseJsonResponse(choice, widths, structured, nameOnly, context) {
   if (structured) {
     const values = Object.values(variants).filter(value => typeof value === 'string' && value.trim());
     if (!values.length) return { error: '模型缺少有效的 summaries 摘要字段' };
-    if (!parsed.keyword && !values.some(value => value.includes('·'))) return { error: '模型缺少 keyword 字段或明确的双段标题' };
-    let titles = formatKeywordTitles(parsed.keyword, variants, widths);
+    if (!parsed.keyword && !values.some(isKeywordTitle)) return { error: '模型缺少 keyword 字段或明确的双段标题' };
+    let titles = formatKeywordTitles(parsed.keyword, variants, widths, keywordSeparator);
     if (!titles) return { error: '关键词或摘要格式不合要求，需提供一个关键词和一条任务摘要' };
-    const label = titles.detailed.split(' · ')[0];
-    if (nameOnly && label.toLowerCase() === nameOnly.toLowerCase()) {
-      titles = formatKeywordTitles(nameOnly, { short: '待确认', standard: '明确需求', detailed: '确认具体任务和目标' }, widths);
+    const label = parseKeywordTitle(titles.detailed)?.keyword;
+    if (nameOnly && label && label.toLowerCase() === nameOnly.toLowerCase()) {
+      titles = formatKeywordTitles(nameOnly, { short: '待确认', standard: '明确需求', detailed: '确认具体任务和目标' }, widths, keywordSeparator);
     }
     return { keepTitle, titles, state };
   }
@@ -287,7 +289,8 @@ export async function summarizeTitleAndState(context, config) {
     return { ...fallback, source: 'fallback-disabled',
       ...(context.forceRetitle ? { error: '重新生成标题需要启用 AI 摘要' } : {}) };
   }
-  if (chars < (structured ? 5 : 1) || bytes < (structured ? 6 : 1)) {
+  const keywordSeparator = resolveKeywordSeparator(config?.keywordSeparator);
+  if (chars < (structured ? 5 : 1) || bytes < (structured ? 4 + Buffer.byteLength(keywordSeparator) : 1)) {
     return { ...fallback, source: 'fallback-limit', error: '进度标记后没有足够空间容纳标题。请缩短标记或调高标题总字数上限，未调用模型' };
   }
 
@@ -306,6 +309,7 @@ export async function summarizeTitleAndState(context, config) {
     widths,
     titleBudget: context.titleBudget,
     structured,
+    keywordSeparator,
   });
 
   const headers = { 'Content-Type': 'application/json' };
@@ -340,12 +344,12 @@ export async function summarizeTitleAndState(context, config) {
       };
     }
     const data = await resp.json().catch(() => null);
-    const parsed = parseJsonResponse(data?.choices?.[0], widths, structured, nameOnly, context);
+    const parsed = parseJsonResponse(data?.choices?.[0], widths, structured, nameOnly, keywordSeparator, context);
     const candidate = parsed?.titles && selectTitle(parsed.titles, config);
     if (!candidate) {
       return {
         ...fallback, transportOk: true, source: 'fallback-invalid',
-        error: parsed.error || `完整${structured ? '的“关键词 · 项目摘要”' : '标题'}超过当前长度上限 ${widths.detailed} 个字符`,
+        error: parsed.error || `完整${structured ? '的“关键词＋项目摘要”' : '标题'}超过当前长度上限 ${widths.detailed} 个字符`,
         latencyMs: Date.now() - startedAt,
       };
     }

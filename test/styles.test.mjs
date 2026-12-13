@@ -5,7 +5,7 @@ import { summarizeTitleAndState, testLlmConnection } from '../src/llm.mjs';
 import { describeSession, toolPhase } from '../src/progress.mjs';
 import {
   composeTitle, extractFallbackCoreTitle, heuristicInferFinalState, isGreeting, needsRetitle, runningTitle,
-  countGraphemes, parseTitlePrefix, resolveTitleProtection, sanitizeCoreTitle, selectDisplayTitle, selectTitle, statusDetail, titleBudget,
+  countGraphemes, isKeywordTitle, normalizeKeywordTitles, parseKeywordTitle, parseTitlePrefix, resolveTitleProtection, sanitizeCoreTitle, selectDisplayTitle, selectTitle, statusDetail, titleBudget,
 } from '../src/title-utils.mjs';
 
 const titles = { short: '连接池排查', standard: '排查数据库连接池超时', detailed: '修复数据库连接池超时并优化自动重连策略' };
@@ -13,7 +13,7 @@ const keywordReply = {
   keyword: '数据库', keepTitle: false, state: 'done',
   summaries: { short: '查超时', standard: '修复连接池超时', detailed: '排查连接池超时并优化断线重连' },
 };
-const keywordTitles = { short: '数据库 · 查超时', standard: '数据库 · 修复连接池超时', detailed: '数据库 · 排查连接池超时并优化断线重连' };
+const keywordTitles = { short: '数据库 • 查超时', standard: '数据库 • 修复连接池超时', detailed: '数据库 • 排查连接池超时并优化断线重连' };
 const conversation = { userMessages: ['排查数据库连接池超时'], assistantMessage: '已完成。', eventHint: 'stop' };
 const gateway = { enabled: true, baseUrl: 'https://mock.invalid', model: 'mock' };
 const completion = result => Response.json({ choices: [{ message: { content: JSON.stringify(result) } }] });
@@ -85,10 +85,33 @@ test('keywords keep the full product name and select another whole summary only 
   context.mock.method(globalThis, 'fetch', async () => completion({ ...keywordReply, summaries, keepTitle: true }));
   const result = await summarizeTitleAndState({ ...conversation, currentTitle: titles.standard }, { llm: gateway, titleStyle: 'keywords' });
   assert.equal(result.keepTitle, false);
-  assert.equal(result.title, '数据库 · 修复 PostgreSQL-Cluster 超时');
+  assert.equal(result.title, '数据库 • 修复 PostgreSQL-Cluster 超时');
   const limited = { llm: { ...gateway, maxTitleChars: 22 }, titleStyle: 'keywords' };
   assert.equal(selectTitle(result.titles, limited), keywordTitles.short);
   assert.equal((await summarizeTitleAndState(conversation, limited)).title, keywordTitles.short);
+});
+
+test('keyword separators use the selected symbol and normalize legacy summaries', async context => {
+  context.mock.method(globalThis, 'fetch', async () => completion(keywordReply));
+  for (const separator of ['·', '‧', '•', '●', '▪', '›', '│']) {
+    const config = { llm: gateway, titleStyle: 'keywords', keywordSeparator: separator };
+    const result = await summarizeTitleAndState(conversation, config);
+    assert.equal(result.title, `数据库 ${separator} 修复连接池超时`);
+    assert.equal(result.titles.detailed, `数据库 ${separator} 排查连接池超时并优化断线重连`);
+  }
+  assert.deepEqual(parseKeywordTitle('数据库 · 修复连接池超时'), {
+    keyword: '数据库', summary: '修复连接池超时', separator: '·',
+  });
+  assert.deepEqual(parseKeywordTitle('数据库 ▸ 修复连接池超时'), {
+    keyword: '数据库', summary: '修复连接池超时', separator: '▸',
+  });
+  assert.deepEqual(parseKeywordTitle('数据库 ‧ 修复连接池超时'), {
+    keyword: '数据库', summary: '修复连接池超时', separator: '‧',
+  });
+  assert.equal(isKeywordTitle('数据库 │ 修复连接池超时'), true);
+  assert.deepEqual(normalizeKeywordTitles({ standard: '数据库 · 修复连接池超时' }, '›'), {
+    standard: '数据库 › 修复连接池超时',
+  });
 });
 
 test('even concise keywords keep long project names when they fit the global limit', async context => {
@@ -97,11 +120,11 @@ test('even concise keywords keep long project names when they fit the global lim
   context.mock.method(globalThis, 'fetch', async () => completion(reply));
   const config = { llm: gateway, titleStyle: 'keywords', titleLength: 'standard' };
   const result = await summarizeTitleAndState(conversation, config);
-  assert.equal(result.title, 'Antigravity · 修复标题同步');
-  assert.equal(selectTitle(result.titles, { ...config, titleLength: 'short' }, '当前标题'), 'Antigravity · 查故障');
+  assert.equal(result.title, 'Antigravity • 修复标题同步');
+  assert.equal(selectTitle(result.titles, { ...config, titleLength: 'short' }, '当前标题'), 'Antigravity • 查故障');
   assert.equal((await summarizeTitleAndState(conversation, { ...config, titleLength: 'short' })).schemaOk, true);
   reply.keyword = 'PostgreSQL-Cluster';
-  assert.equal((await summarizeTitleAndState(conversation, config)).title, 'PostgreSQL-Cluster · 修复标题同步');
+  assert.equal((await summarizeTitleAndState(conversation, config)).title, 'PostgreSQL-Cluster • 修复标题同步');
 });
 
 test('a bare project name does not turn incidental assistant observations into a task', async context => {
@@ -110,9 +133,9 @@ test('a bare project name does not turn incidental assistant observations into a
   context.mock.method(globalThis, 'fetch', async () => completion(reply));
   const config = { llm: gateway, titleStyle: 'keywords' };
   const input = { userMessages: ['lab'], assistantMessage: '当前目录是空的。' };
-  assert.equal((await summarizeTitleAndState(input, config)).title, 'lab · 明确需求');
+  assert.equal((await summarizeTitleAndState(input, config)).title, 'lab • 明确需求');
   input.userMessages.push('请确认空目录任务目标');
-  assert.equal((await summarizeTitleAndState(input, config)).title, 'lab · 确认空目录任务目标');
+  assert.equal((await summarizeTitleAndState(input, config)).title, 'lab • 确认空目录任务目标');
 });
 
 test('keywords reuse whole candidates independently of the supplied length and ignore broken siblings', async context => {

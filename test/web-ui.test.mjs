@@ -188,6 +188,53 @@ test('web settings preview uses client overrides without persisting them or expo
   assert.equal(config.loadConfig().llm.apiKey, 'test-key');
 });
 
+test('batch selection promotes individual choices and restores unchecked rows', async () => {
+  const html = await (await fetch(url, { signal: AbortSignal.timeout(5000) })).text();
+  const script = html.match(/<script>([\s\S]+?)<\/script>/)?.[1];
+  assert.ok(script);
+  const renderStart = script.indexOf('function renderBatch');
+  const selectionStart = script.indexOf('const orderRows = () => {', renderStart);
+  const groupLoopStart = script.indexOf('  for (const [toggle, controls] of groups) {\n    toggle.parentElement.hidden', selectionStart);
+  assert.ok(renderStart >= 0 && selectionStart > renderStart && groupLoopStart > selectionStart);
+
+  const rows = [0, 1, 2, 3].map(index => ({ index }));
+  const first = { dataset: { idx: '1', kind: 'apply' }, checked: false, matches: selector => selector === '.bf-chk' };
+  const second = { dataset: { idx: '3', kind: 'apply' }, checked: false, matches: selector => selector === '.bf-chk' };
+  const toggle = id => ({ id, checked: false, indeterminate: false });
+  const groups = [[toggle('pickAllPending'), []], [toggle('pickAllApply'), [first, second]],
+    [toggle('pickAllRetry'), []], [toggle('pickAllStale'), []]];
+  const body = { rows: [...rows], replaceChildren(...nextRows) { this.rows = nextRows; } };
+  const box = { scrollTop: 24 };
+  const elements = new Map(['previewOutdated', 'generateAll', 'retryOutdated', 'staleOutdated', 'btnApplyBf', 'batchSummary']
+    .map(id => [id, { hidden: false, disabled: false, textContent: '' }]));
+  const context = {
+    applyBoxes: [first, second], batchMode: 'full', body, box, groups, items: rows.map(() => ({ applied: false })),
+    orderKey: 'batchOrder.full.codex.current', outdated: false, pendingBoxes: [], pinned: [], previewId: 'preview-test',
+    result: { full: true, remaining: 0, stage: null, items: [] }, retryBoxes: [], staleBoxes: [], summary: '',
+    rows, rowsByIndex: new Map(rows.map((row, index) => [index, row])),
+    get: id => elements.get(id), rememberChoice() {}, savePreference() {},
+  };
+  const selectionCode = script.slice(selectionStart, groupLoopStart);
+  const count = vm.runInNewContext(selectionCode + '\ncount;', context);
+  const order = () => body.rows.map(row => row.index);
+
+  first.checked = true;
+  count({ target: first });
+  assert.deepEqual(order(), [1, 0, 2, 3]);
+
+  second.checked = true;
+  count({ target: second });
+  assert.deepEqual(order(), [1, 3, 0, 2]);
+
+  first.checked = false;
+  count({ target: first });
+  assert.deepEqual(order(), [3, 0, 1, 2]);
+
+  second.checked = false;
+  count({ target: second });
+  assert.deepEqual(order(), [0, 1, 2, 3]);
+});
+
 test('unavailable hook targets are not reported as successfully installed', async () => {
   const result = await api('hooks', { agent: 'cursor', action: 'install' });
   assert.equal(result.ok, false);
@@ -279,17 +326,19 @@ test('keyword previews inherit the saved style and include progress and spaces i
   for (const [length, summary] of Object.entries({ short: '排查超时', standard: '修复连接池超时', detailed: '排查连接池超时并优化断线重连' })) {
     settings.agents.codex.titleLength = length;
     const { rows } = await api('style-preview', { config: settings, agent: 'codex' });
-    const title = '数据库 · ' + summary;
+    const title = '数据库 • ' + summary;
     assert.equal(rows.find(row => row.status === 'running').title, '⏳ ' + title);
     for (const status of ['done', 'interrupted', 'unknown']) assert.equal(rows.find(row => row.status === status).title, title);
   }
+  settings.keywordSeparator = '›';
+  assert.match(previewStyle(settings, 'codex').rows.find(row => row.status === 'done').title, /数据库 › /);
   settings.llm.maxTitleChars = 8;
   const graphemes = new Intl.Segmenter('zh', { granularity: 'grapheme' });
   for (const position of ['prefix', 'suffix']) {
     settings.agents.codex.prefixPosition = position;
     const { rows } = previewStyle(settings, 'codex');
     for (const row of rows.slice(0, 8)) {
-      assert.match(row.title, / · /);
+      assert.match(row.title, / › /);
       assert.ok([...graphemes.segment(row.title)].length <= 8, row.title);
     }
     assert.match(rows.find(row => row.status === 'waiting').title, position === 'prefix' ? /^⏸️ / : / ⏸️$/);
@@ -443,7 +492,7 @@ test('full scan includes current titles, isolates drafts, protects manual edits 
   const applied = await api('apply-preview', { previewId: reopened.previewId, indices: [0, 1] });
   assert.equal(applied.succeeded, 1);
   assert.equal(applied.skipped, 1);
-  assert.equal(names.get('full-current'), '✅ 数据库 · 修复连接池超时');
+  assert.equal(names.get('full-current'), '✅ 数据库 • 修复连接池超时');
   const afterWrite = await full();
   assert.equal(afterWrite.items.find(row => row.sessionId === 'full-current').adopted, true);
   assert.equal(afterWrite.previewId, null);
@@ -497,7 +546,7 @@ test('outdated scan pins proven legacy titles, reuses remaining previews and rol
   const result = await api('apply-preview', { previewId: preview.previewId, indices: [0] });
   assert.equal(result.succeeded, 1);
   assert.equal(model.calls, 2);
-  assert.equal(names.get('legacy'), '✅ 数据库 · 修复连接池超时');
+  assert.equal(names.get('legacy'), '✅ 数据库 • 修复连接池超时');
   const remaining = await scan();
   assert.equal(remaining.total, 1);
   assert.equal(remaining.items[0].newTitle, preview.items[1].newTitle);
@@ -619,13 +668,13 @@ test('saved previews reflow for length and marker changes without extra model ca
   await api('config', { titleLength: 'standard', prefixStyle: 'emoji', llm: { maxTitleChars: 60 } });
   const initial = await api('outdated', { scanId: (await scan()).scanId, action: 'preview' });
   const original = initial.items[0];
-  assert.equal(original.newTitle, '✅ 数据库 · 修复连接池超时');
+  assert.equal(original.newTitle, '✅ 数据库 • 修复连接池超时');
   await api('config', { titleLength: 'detailed', prefixPosition: 'suffix' });
   const detailed = (await scan()).items[0];
-  assert.equal(detailed.newTitle, '数据库 · 排查超时并优化断线重连 ✅');
+  assert.equal(detailed.newTitle, '数据库 • 排查超时并优化断线重连 ✅');
   assert.equal(detailed.candidateId, original.candidateId);
   await api('config', { llm: { maxTitleChars: 11 } });
-  assert.equal((await scan()).items[0].newTitle, '数据库 · 查超时 ✅');
+  assert.equal((await scan()).items[0].newTitle, '数据库 • 查超时 ✅');
   await api('config', { llm: { maxTitleChars: 8 } });
   const tooSmall = await scan();
   assert.equal(tooSmall.previewId, null);
@@ -662,7 +711,7 @@ test('v1 cached success and failure survive a default-limit migration only under
   const current = drafts.view([row]).items[0];
   assert.ok(writable(current));
   assert.equal(current.titleRule, row.titleRule);
-  assert.equal(current.newTitle, success.newTitle);
+  assert.equal(current.newTitle, '✅ 数据库 • 修复连接池超时');
   assert.equal(drafts.view([row], 'old').items[0].ok, false);
   assert.equal(drafts.view([{ ...row, eventId: 'changed' }]).items[0].stale, true);
   await api('config', { llm: { language: 'en' } });
@@ -675,7 +724,7 @@ test('outdated apply still generates and writes a fresh list without a preview',
   const { names, model, scan } = mockOutdated(context, [['fresh', '✅ 待更新会话']]);
   const result = await api('outdated', { scanId: (await scan()).scanId, action: 'apply' });
   assert.equal(result.succeeded, 1);
-  assert.equal(names.get('fresh'), '✅ 数据库 · 修复连接池超时');
+  assert.equal(names.get('fresh'), '✅ 数据库 • 修复连接池超时');
   assert.equal((await scan()).total, 0);
   assert.equal(model.calls, 1);
 });
@@ -694,7 +743,7 @@ test('outdated apply never generates pending rows beside cached previews and pre
   await api('outdated', { scanId: mixed.scanId, action: 'apply' }, 409);
   const applied = await api('apply-preview', { previewId: mixed.previewId, indices: [0, 1] });
   assert.equal(applied.succeeded, 1);
-  assert.equal(names.get('cached'), '✅ 数据库 · 修复连接池超时');
+  assert.equal(names.get('cached'), '✅ 数据库 • 修复连接池超时');
   assert.equal(names.get('manual'), '我刚改的名字');
   assert.equal(names.get('pending'), '✅ 新会话');
   assert.deepEqual((await scan()).items.map(row => row.sessionId), ['pending']);
@@ -709,8 +758,8 @@ test('project alias previews validate rules and fall back to the original when a
   const aliases = [{ project: '数据库', alias: 'DB' }, { project: 'F:/AI/atlas', alias: '商城' }];
   const preview = projectAliases => api('style-preview', { config: { ...settings, projectAliases }, agent: 'all' });
   const valid = await preview(aliases);
-  assert.match(valid.rows[0].title, /DB · 修复连接池超时/);
-  assert.match(valid.aliasExamples[1], /商城 · 修复连接池超时/);
+  assert.match(valid.rows[0].title, /DB • 修复连接池超时/);
+  assert.match(valid.aliasExamples[1], /商城 • 修复连接池超时/);
   assert.match((await preview([...aliases, { project: 'f:\\ai\\ATLAS', alias: '重复' }])).aliasError, /重复/);
   assert.match((await preview([{ project: './app', alias: '示例' }])).aliasError, /绝对目录/);
   settings.llm.maxTitleChars = 18;

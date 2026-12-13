@@ -312,6 +312,7 @@ const renderPage = pageVersion => `<!doctype html>
   #bfContainer th { position: sticky; top: 0; background: var(--surface); }
   #bfContainer td:nth-child(n+3) { min-width: 165px; white-space: pre-wrap; }
   #bfContainer .comparison { table-layout: fixed; min-width: 740px; }
+  #bfContainer .comparison tr:has(.bf-chk:checked) td { background: rgb(119 173 255 / 15%); }
   .comparison th:first-child { width: 92px; }
   .comparison th:nth-child(2) { width: 17%; }
   .comparison th:last-child { width: 22%; }
@@ -1095,13 +1096,20 @@ async function pauseBatchGeneration() {
   }
 }
 
+function selectedBatchIndices(kind) {
+  return [...get('bfContainer').querySelectorAll('.bf-chk:checked')]
+    .filter(control => control.dataset.kind === kind)
+    .map(control => Number(control.dataset.idx))
+    .sort((left, right) => left - right);
+}
+
 async function outdatedBatch(action) {
   if (action && (pendingPreview || !outdatedScan?.total || needsSettingsSave())) return;
   const agent = get('bfAgent').value;
   const version = get('previewVersion').value || 'current';
   const { scanId } = outdatedScan || {};
   const kind = { preview: 'preview', retry: 'retry', stale: 'stale' }[action];
-  const selectedIndices = [...document.querySelectorAll('.bf-chk[data-kind="' + kind + '"]:checked')].map(control => Number(control.dataset.idx));
+  const selectedIndices = kind ? selectedBatchIndices(kind) : [];
   const total = action === 'regenerate' ? outdatedScan.items.filter(item => !item.applied).length : action === 'resume' ? outdatedScan.remaining : selectedIndices.length;
   const prompts = { regenerate: '将重新生成范围内全部标题的预览，成功后替换已有全量预览，原名不变', resume: '继续生成本批剩余预览，不写入',
     preview: '只为勾选的标题生成建议，不写入', retry: '只重试勾选的失败标题，保留其他预览，不写入',
@@ -1204,9 +1212,9 @@ function renderBatch(result, preview) {
     return '<tr><td>' + check + '</td><td data-label="客户端">' + esc(AGENT_NAMES[item.agent] || item.agent || 'Codex') + '<div class="mono">' + esc(item.sessionId?.slice(0,12)) + '</div></td>' +
       '<td data-label="原标题">' + esc(item.oldTitle || '(空)') + '</td><td data-label="建议标题">' + esc(item.newTitle || '—') + '</td><td data-label="处理结果" class="' + color + '">' + state + (detail ? '<div class="note">' + esc(detail) + '</div>' : '') + '</td></tr>';
   }).join('') + '</tbody></table>';
-  box.scrollTop = scrollTop;
   const summary = '已跳过 ' + (result.skipped || 0) + ' 条，失败 ' + (result.failed || 0) + ' 条';
   if (!preview) {
+    box.scrollTop = scrollTop;
     get('batchSummary').textContent = '已写入 ' + result.succeeded + ' 条，' + summary;
     return;
   }
@@ -1217,8 +1225,41 @@ function renderBatch(result, preview) {
   const retryBoxes = boxes.filter(control => control.dataset.kind === 'retry');
   const staleBoxes = boxes.filter(control => control.dataset.kind === 'stale');
   const groups = [[get('pickAllPending'), missingBoxes], [get('pickAllApply'), applyBoxes], [get('pickAllRetry'), retryBoxes], [get('pickAllStale'), staleBoxes]];
+  const body = box.querySelector('tbody');
+  const rows = [...body.rows];
+  const rowsByIndex = new Map(rows.map((row, index) => [index, row]));
+  const orderKey = ['batchOrder', batchMode, get('bfAgent').value, result.version || 'current'].join('.');
+  const savedOrder = readPreference(orderKey, null);
+  let pinned = Array.isArray(savedOrder) ? savedOrder : groups.filter(([, controls]) =>
+    controls.length && controls.every(control => control.checked)).map(([toggle]) => toggle.id);
+  const selectedGroups = pinned.filter(id => groups.some(([toggle, controls]) => toggle.id === id && controls.some(control => control.checked)));
+  if (selectedGroups.length !== pinned.length) {
+    pinned = selectedGroups;
+    savePreference(orderKey, pinned);
+  }
+  const orderRows = () => {
+    const ordered = new Set();
+    for (const id of pinned) {
+      const group = groups.find(([toggle]) => toggle.id === id);
+      if (!group) continue;
+      for (const control of group[1]) {
+        if (control.checked) ordered.add(rowsByIndex.get(Number(control.dataset.idx)));
+      }
+    }
+    for (const row of rows) ordered.add(row);
+    body.replaceChildren(...ordered);
+  };
   const count = event => {
-    if (event?.target?.matches('.bf-chk')) rememberChoice(items[Number(event.target.dataset.idx)], event.target.checked, event.target.dataset.kind);
+    if (event?.target?.matches('.bf-chk')) {
+      rememberChoice(items[Number(event.target.dataset.idx)], event.target.checked, event.target.dataset.kind);
+      const group = groups.find(([, controls]) => controls.includes(event.target));
+      const selectedGroupIds = groups.filter(([, controls]) => controls.some(control => control.checked)).map(([toggle]) => toggle.id);
+      pinned = pinned.filter(id => selectedGroupIds.includes(id));
+      if (event.target.checked && group) pinned = [group[0].id, ...pinned.filter(id => id !== group[0].id)];
+      savePreference(orderKey, pinned);
+      orderRows();
+      if (event.target.checked) box.scrollTop = 0;
+    }
     const selectedApply = applyBoxes.filter(control => control.checked).length;
     const selectedPending = pendingBoxes.filter(control => control.checked).length;
     const selectedRetry = retryBoxes.filter(control => control.checked).length;
@@ -1241,16 +1282,24 @@ function renderBatch(result, preview) {
   };
   for (const [toggle, controls] of groups) {
     toggle.parentElement.hidden = !controls.length;
+    toggle.parentElement.append('（' + controls.length + '）');
     toggle.onchange = () => {
       for (const control of controls) {
         control.checked = toggle.checked;
         rememberChoice(items[Number(control.dataset.idx)], control.checked, control.dataset.kind, false);
       }
       savePreference('selected', [...selectedChoices].slice(-4000));
+      pinned = pinned.filter(id => id !== toggle.id);
+      if (toggle.checked) pinned.unshift(toggle.id);
+      savePreference(orderKey, pinned);
+      orderRows();
+      box.scrollTop = 0;
       count();
     };
   }
   boxes.forEach(control => control.onchange = count);
+  if (pinned.length) orderRows();
+  box.scrollTop = scrollTop;
   count();
 }
 
@@ -1298,7 +1347,7 @@ function showBatchResult(result) {
 async function applyBackfill() {
   if (pendingPreview) return toast('上一批仍在处理中，请稍后再试。');
   if (needsSettingsSave()) return;
-  const indices = [...document.querySelectorAll('.bf-chk[data-kind="apply"]:checked')].map(control => Number(control.dataset.idx));
+  const indices = selectedBatchIndices('apply');
   if (!indices.length || !previewId) return;
   const selection = { previewId, indices };
   const outdated = usesModel();

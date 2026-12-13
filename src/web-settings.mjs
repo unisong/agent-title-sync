@@ -1,4 +1,5 @@
 import { forAgent, validateProjectAliases, DEFAULT_TITLE_CHARS, MIN_TITLE_CHARS, MAX_TITLE_CHARS, DSH_TITLE_BYTES } from './config.mjs';
+import { resolveKeywordSeparator } from './keyword-separators.mjs';
 import { composeTitle, runningTitle } from './title-utils.mjs';
 import { generatedDisplay } from './naming.mjs';
 
@@ -8,12 +9,13 @@ const samples = {
   question: ['为何连接超时？', '连接池为什么频繁超时？', '为什么高峰期数据库连接池会频繁超时？'],
   result: ['超时问题已修复', '连接池重连验证通过', '数据库连接池重连已通过高峰期压力测试'],
   natural: ['查查连接超时', '看看数据库为什么连不上', '排查高峰期数据库连不上和重试失败的原因'],
-  keywords: ['数据库 · 排查超时', '数据库 · 修复连接池超时', '数据库 · 排查连接池超时并优化断线重连'],
+  keywords: ['数据库 • 排查超时', '数据库 • 修复连接池超时', '数据库 • 排查连接池超时并优化断线重连'],
   project: ['商城 · 重连', '商城 · 连接池超时修复', '商城后端 · 数据库连接池超时与重连策略'],
 };
 
 export function previewStyle(config, agent) {
   const scoped = forAgent(config, agent);
+  const separator = scoped.titleStyle === 'keywords' ? resolveKeywordSeparator(scoped.keywordSeparator) : '·';
   if (!scoped.agents?.[agent]) scoped.agents = { ...scoped.agents, [agent]: {} };
   let aliasError = '';
   try { scoped.projectAliases = validateProjectAliases(config.projectAliases ?? []); }
@@ -23,7 +25,7 @@ export function previewStyle(config, agent) {
   }
   const aliasExamples = scoped.projectAliases.map(({ project }) => {
     const name = project.split(/[\\/]/).filter(Boolean).at(-1) || '项目';
-    const example = `${name} · 修复连接池超时`;
+    const example = `${name} ${separator} 修复连接池超时`;
     const result = generatedDisplay({ standard: example }, scoped, agent, 'running', project);
     if (!result.coreTitle) return '示例超出长度限制，请缩短简称。';
     return example === result.coreTitle ? `示例沿用原名 ${example}` : `${example} → ${result.coreTitle}`;
@@ -35,7 +37,7 @@ export function previewStyle(config, agent) {
   const progress = unsupported ? undefined : { phase: 'test', completed: 2, total: 5 };
   const [short, standard, detailed] = samples[scoped.titleStyle] || samples.topic;
   const titles = { short, standard, detailed };
-  const compact = scoped.titleStyle === 'keywords' ? { short: '库 · 重连', standard: '数据库 · 重连' } : { short: '重连' };
+  const compact = scoped.titleStyle === 'keywords' ? { short: `库 ${separator} 重连`, standard: `数据库 ${separator} 重连` } : { short: '重连' };
   const visible = config.agents?.[agent]?.statusPrefix !== false;
   const byteLimit = agent === 'dsh' ? DSH_TITLE_BYTES : Infinity;
   const statuses = ['running', 'waiting', 'permission', 'review', 'done', 'error', 'interrupted', 'unknown'];
@@ -113,7 +115,8 @@ export const settingsForm = `
                 <label class="check"><input id="agentStatus" type="checkbox">显示进度</label>
               </div>
               <div id="desktopOption" hidden>
-                <label class="check"><input id="desktopSync" type="checkbox">同步到 Codex 桌面侧栏（需额外调用工具）</label>
+                <label class="check"><input id="desktopSync" type="checkbox">提示助手同步 Codex 桌面侧栏</label>
+                <p class="note">需要当前会话提供 codex_app.set_thread_title 工具并实际调用；此选项不能直接刷新客户端界面。</p>
                 <label class="check"><input id="reconcile" type="checkbox">运行时补齐已记录的遗漏状态</label>
               </div>
             </div>
@@ -170,6 +173,11 @@ export const settingsForm = `
         <details class="card settings-disclosure" id="advancedSettings">
           <summary>更多设置</summary>
           <section class="settings-group">
+            <h3>关键词摘要分隔符</h3>
+            <div class="form-row"><label for="cfgKeywordSeparator">分隔符</label><select id="cfgKeywordSeparator"></select></div>
+            <p class="note">仅用于“关键词＋项目摘要”格式，默认使用中等圆点 •。选择后，旧标题可通过“仅调整标题样式”重排。</p>
+          </section>
+          <section class="settings-group">
             <h3>项目简称</h3>
             <p class="note">所有客户端共用。按项目名或目录设置简称，只影响之后生成的标题。</p>
             <div class="toolbar"><button type="button" id="addProjectAlias">添加简称</button></div>
@@ -222,6 +230,10 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
     protectionMode: ['agentProtection', { strict: '严格保护', smart: '智能识别', 'status-only': '只更新进度', manual: '仅手动修改' }],
     titleLength: ['cfgTitleLength', { short: '简洁', standard: '标准', detailed: '详细' }],
     titleStyle: ['cfgTitleStyle', { topic: '主题', action: '动作', question: '提问', result: '结果', natural: '自然表达', keywords: '关键词＋项目摘要', project: '项目名' }],
+    keywordSeparator: ['cfgKeywordSeparator', {
+      '·': '· 小圆点', '‧': '‧ 中点', '•': '• 中等圆点（默认）', '●': '● 大圆点',
+      '▪': '▪ 小方块', '›': '› 箭头', '│': '│ 竖线',
+    }],
     prefixStyle: ['cfgPrefixStyle', { emoji: '表情符号', plain: '简洁符号', bracket: '中文标签', focus: '专注模式', off: '隐藏进度', custom: '自定义' }],
     progressMode: ['cfgProgressMode', { basic: '基础 · 仅状态', stage: '阶段 · 当前操作', detailed: '详细 · 阶段与完成步数' }],
     prefixPosition: ['cfgPosition', { prefix: '标题前', suffix: '标题后' }],
@@ -445,7 +457,7 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
       const stats = result.stats;
       suggestions = result.suggestions;
       const counts = ['已统计 ' + stats.samples + ' 个会话'];
-      if (stats.samples) counts.push('缩短 ' + stats.shorter, '扩写 ' + stats.longer, '中点分隔 ' + stats.keyword,
+      if (stats.samples) counts.push('缩短 ' + stats.shorter, '扩写 ' + stats.longer, '关键词分隔 ' + stats.keyword,
         '动作开头 ' + stats.action, '提问 ' + stats.question);
       summary.textContent = counts.join(' · ') + (stats.samples < 3 ? '。至少 3 个会话后可生成建议。' : suggestions.length ? '' : '。暂无新的调整建议。');
       clearPreferences.disabled = !stats.samples;

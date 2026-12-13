@@ -219,6 +219,7 @@ async function publishStatus(job, cfg, proposedCore, status, extra = {}) {
       ...(preserve && core !== latest.lastWrittenCore ? { aliasOriginal: undefined } : {}),
       attentionReason: extra.attentionReason || attentionReason(detail, job.assistantMessage),
       progress, desktopTitles: latest.desktopTurn ? desktopTitles(core, cfg, progress) : undefined,
+      ...(latest.desktopTurn ? { desktopTurn: latest.desktopTurn } : {}),
     }, job.eventId, history);
     if (!saved) return { skipped: true };
   } else {
@@ -304,7 +305,8 @@ export async function getDesktopSync(sessionId) {
   const options = cfg.agents.codex;
   if (!cfg.enabled || !options.enabled || !options.statusPrefix || !options.desktopSync || cfg.protectionMode === 'manual' || cfg.prefixStyle === 'off') return;
   const record = getSessionRecord('codex', sessionId);
-  if (record?.fullyLocked || !record?.desktopTurn || !record.lastWrittenCore || !['running', 'waiting'].includes(record.status)) return;
+  if (record?.fullyLocked || !record?.desktopTurn || !record.lastWrittenCore ||
+      !['running', 'waiting', 'done', 'review', 'error', 'interrupted'].includes(record.status)) return;
   const live = await readLiveTitle(getAdapter('codex'), sessionId);
   if (live.needsSync || live.rawTitle !== record.lastWrittenTitle) return;
   const titles = record.desktopTitles || desktopTitles(record.lastWrittenCore, cfg, record.progress);

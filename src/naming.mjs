@@ -1,5 +1,6 @@
 import { DSH_TITLE_BYTES, forAgent, getPreferenceStats, projectKey } from './config.mjs';
-import { composeTitle, isKeywordTitle, selectDisplayTitle } from './title-utils.mjs';
+import { resolveKeywordSeparator } from './keyword-separators.mjs';
+import { composeTitle, parseKeywordTitle, selectDisplayTitle } from './title-utils.mjs';
 
 function matchingDirectory(config, cwd) {
   const directory = projectKey(cwd);
@@ -25,16 +26,20 @@ export function applyProjectAliases(titles, config, cwd = '') {
     .sort((left, right) => right.project.length - left.project.length);
   const folder = directory?.key.split('/').at(-1);
   if (folder) rules.unshift({ project: folder, alias: directory.alias });
+  const selectedSeparator = resolveKeywordSeparator(config.keywordSeparator);
   function replace(text) {
     if (typeof text !== 'string' || !text) return text;
-    const structured = isKeywordTitle(text);
-    const [label, summary] = structured ? text.split(' · ') : [text];
-    if (structured && directory) return `${directory.alias} · ${summary}`;
+    const parsed = parseKeywordTitle(text);
+    const structured = Boolean(parsed);
+    const label = parsed?.keyword || text;
+    const summary = parsed?.summary;
+    const separator = config.titleStyle === 'keywords' ? selectedSeparator : parsed?.separator || '·';
+    if (structured && directory) return `${directory.alias} ${separator} ${summary}`;
     for (const { project, alias } of rules) {
       const match = containsProject(label, project);
       if (!match) continue;
       const renamed = label.slice(0, match.index) + alias + label.slice(match.index + match[0].length);
-      return structured ? `${renamed} · ${summary}` : renamed;
+      return structured ? `${renamed} ${separator} ${summary}` : renamed;
     }
     return text;
   }
@@ -60,8 +65,8 @@ export function modelCurrentTitle(record, core) {
   if (record.aliasOriginal) return record.aliasOriginal;
   const candidates = Object.values(record.titles || {}).filter(value => typeof value === 'string' && value);
   if (candidates.includes(core)) return core;
-  const summary = isKeywordTitle(core) && core.slice(core.indexOf(' · '));
-  return candidates.find(title => summary && title.endsWith(summary)) || record.titles?.standard || candidates[0] || core;
+  const parsed = parseKeywordTitle(core);
+  return candidates.find(title => parsed && parseKeywordTitle(title)?.summary === parsed.summary) || record.titles?.standard || candidates[0] || core;
 }
 
 export function preferenceSummary(config, stats = getPreferenceStats()) {
@@ -75,11 +80,15 @@ export function preferenceSummary(config, stats = getPreferenceStats()) {
     suggestions.push({ field, value, reason: `${stats.samples} 个会话中有 ${stats[key]} 个${reason}` });
   }
   propose('titleLength', [['shorter', 'short', '缩短了至少 3 字'], ['longer', 'detailed', '增加了至少 3 字']]);
-  propose('titleStyle', [['keyword', 'keywords', '使用了中点分隔'], ['question', 'question', '采用问句'], ['action', 'action', '以动作开头']]);
+  propose('titleStyle', [['keyword', 'keywords', '使用了关键词分隔符'], ['question', 'question', '采用问句'], ['action', 'action', '以动作开头']]);
   return { stats, suggestions };
 }
 
-const normalized = text => String(text || '').normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
+const normalized = text => {
+  const value = String(text || '').normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
+  const parsed = parseKeywordTitle(value);
+  return parsed ? `${parsed.keyword}\0${parsed.summary}` : value;
+};
 
 export function markDuplicates(rows, config, sessions, savedCandidates) {
   const projects = new Map();

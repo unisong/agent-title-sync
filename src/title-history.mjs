@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { KEYWORD_SEPARATOR_PATTERN } from './keyword-separators.mjs';
 
 const sources = new Set(['manual', 'model', 'fallback', 'restore', 'rollback', 'restyle', 'duplicate', 'status', 'lock',
   'automatic', 'external', 'unknown', 'tool']);
@@ -57,7 +58,7 @@ export function recordTitleChange(db, key, previous, next, history) {
     const hash = createHash('sha256').update(JSON.stringify([key, variant])).digest('hex');
     const delta = Array.from(graphemes.segment(after)).length - Array.from(graphemes.segment(before)).length;
     db.prepare('INSERT OR REPLACE INTO preference_samples VALUES (?, ?, ?, ?, ?, ?)')
-      .run(hash, Number(delta <= -3), Number(delta >= 3), Number(after.includes('·')), Number(actionStart.test(after)), Number(/[?？]$/u.test(after)));
+      .run(hash, Number(delta <= -3), Number(delta >= 3), Number(KEYWORD_SEPARATOR_PATTERN.test(after)), Number(actionStart.test(after)), Number(/[?？]$/u.test(after)));
   }
 }
 

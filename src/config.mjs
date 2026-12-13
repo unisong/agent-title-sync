@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { initializeTitleHistory, recordTitleChange, readTitleHistory, readPreferenceStats } from './title-history.mjs';
+import { DEFAULT_KEYWORD_SEPARATOR, KEYWORD_SEPARATORS, KEYWORD_SEPARATOR_PATTERN, resolveKeywordSeparator } from './keyword-separators.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -48,6 +49,7 @@ export const MIN_TITLE_CHARS = 8;
 export const MAX_TITLE_CHARS = 80;
 export const DSH_TITLE_BYTES = 80;
 export const LEGACY_TITLE_DEFAULTS = [22, 28];
+export { KEYWORD_SEPARATORS };
 
 export const PREFIX_PRESETS = {
   emoji: {
@@ -73,6 +75,7 @@ export const STYLE_OPTIONS = {
   progressMode: ['basic', 'stage', 'detailed'],
   titleLength: ['short', 'standard', 'detailed'],
   titleStyle: ['topic', 'action', 'question', 'result', 'natural', 'keywords', 'project'],
+  keywordSeparator: KEYWORD_SEPARATORS,
   prefixStyle: [...Object.keys(PREFIX_PRESETS), 'custom'],
   prefixPosition: ['prefix', 'suffix'],
   protectionMode: ['strict', 'smart', 'status-only', 'manual'],
@@ -104,6 +107,7 @@ export function defaultConfig() {
     learnPreferences: false,
     titleLength: 'standard',
     titleStyle: 'topic',
+    keywordSeparator: DEFAULT_KEYWORD_SEPARATOR,
     protectionMode: 'strict',
     prefixPosition: 'prefix',
     prefixStyle: 'emoji',
@@ -181,8 +185,8 @@ export function validateProjectAliases(entries) {
     if (seen.has(key)) throw new Error(`第 ${index + 1} 条项目名或目录重复`);
     seen.add(key);
     if (typeof entry.alias !== 'string' || !entry.alias.trim() || Array.from(entry.alias.trim()).length > 32 ||
-        /[\p{Cc}\u2028\u2029·/\\]/u.test(entry.alias)) {
-      throw new Error(`第 ${index + 1} 条简称限 1–32 字，不能包含换行、斜杠、反斜杠或中点`);
+        /[\p{Cc}\u2028\u2029/\\]/u.test(entry.alias) || KEYWORD_SEPARATOR_PATTERN.test(entry.alias)) {
+      throw new Error(`第 ${index + 1} 条简称限 1–32 字，不能包含换行、斜杠、反斜杠或标题分隔符`);
     }
     return { project: entry.project.trim(), alias: entry.alias.trim() };
   });
@@ -212,6 +216,12 @@ export function loadConfig() {
     const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
     const merged = deepMerge(base, raw);
     merged.learnPreferences = merged.learnPreferences === true;
+    merged.keywordSeparator = resolveKeywordSeparator(merged.keywordSeparator);
+    for (const options of Object.values(merged.agents || {})) {
+      if (options?.keywordSeparator == null) continue;
+      if (options.keywordSeparator === '▸') options.keywordSeparator = '›';
+      else if (!KEYWORD_SEPARATORS.includes(options.keywordSeparator)) delete options.keywordSeparator;
+    }
     try { merged.projectAliases = validateProjectAliases(merged.projectAliases); } catch { merged.projectAliases = []; }
     const limit = Number(merged.llm.maxTitleChars);
     const legacyDefault = (raw.version ?? 1) < 2 && LEGACY_TITLE_DEFAULTS.includes(limit);

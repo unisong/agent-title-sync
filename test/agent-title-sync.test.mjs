@@ -351,21 +351,21 @@ test('DSH live callbacks preserve locked text through detailed progress, approva
       await new Promise(resolve => setImmediate(resolve));
       assert.ok(!sent.includes(alias) && !sent.includes('C:/Work'));
       const label = alias === '本机简称' ? alias : 'Atlas';
-      assert.equal(title, '⏳ ' + label + ' · ' + summaries.standard);
-      for (const [level, summary] of Object.entries(summaries)) assert.equal(record().titles[level], 'Atlas · ' + summary);
-      assert.equal(history()[0].coreTitle, label + ' · ' + summaries.standard);
+      assert.equal(title, '⏳ ' + label + ' • ' + summaries.standard);
+      for (const [level, summary] of Object.entries(summaries)) assert.equal(record().titles[level], 'Atlas • ' + summary);
+      assert.equal(history()[0].coreTitle, label + ' • ' + summaries.standard);
       sent = '';
       emit('user/message', { source: { kind: 'user' }, content: '继续排查连接池' });
       emit('user/message', { source: { kind: 'user' }, content: '再检查一次' });
       await new Promise(resolve => setImmediate(resolve));
-      assert.ok(sent.includes('Atlas · ' + summaries.standard));
+      assert.ok(sent.includes('Atlas • ' + summaries.standard));
       assert.ok(!sent.includes(alias));
       assert.equal(history().length, 2);
     }
     assert.equal(getPreferenceStats().samples, 0);
   }
   execFileSync(process.execPath, ['--no-warnings', '--input-type=module', '--eval', `await (${exercise.toString()})()`], {
-    cwd: REPO_ROOT, env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 5000, windowsHide: true,
+    cwd: REPO_ROOT, env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 15000, windowsHide: true,
   });
 });
 

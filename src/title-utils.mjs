@@ -1,4 +1,5 @@
 import { DEFAULT_TITLE_CHARS, DSH_TITLE_BYTES, MAX_TITLE_CHARS, PREFIX_PRESETS } from './config.mjs';
+import { KEYWORD_SEPARATOR_PATTERN, resolveKeywordSeparator } from './keyword-separators.mjs';
 import { PHASES, planCount } from './progress.mjs';
 
 const ALL_PREFIX_PATTERNS = [
@@ -108,10 +109,27 @@ export function titleWidths(config) {
 }
 
 export function isKeywordTitle(title) {
-  if (typeof title !== 'string' || /[•|｜、\r\n]/u.test(title)) return false;
-  const parts = title.split(' · ');
-  return parts.length === 2 && !/[,，;；]/u.test(parts[0]) && parts[0].toLowerCase() !== parts[1].toLowerCase() &&
-    parts.every(part => !part.includes('·') && part.trim() === part && /[\p{L}\p{N}]/u.test(part));
+  return Boolean(parseKeywordTitle(title));
+}
+
+export function parseKeywordTitle(title) {
+  if (typeof title !== 'string' || /[|｜、\r\n]/u.test(title)) return null;
+  const match = KEYWORD_SEPARATOR_PATTERN.exec(title);
+  if (!match) return null;
+  const keyword = title.slice(0, match.index).trim();
+  const summary = title.slice(match.index + match[0].length).trim();
+  if (!keyword || !summary || KEYWORD_SEPARATOR_PATTERN.test(summary) || /[,，;；]/u.test(keyword) || keyword.toLowerCase() === summary.toLowerCase() ||
+      [keyword, summary].some(part => !/[\p{L}\p{N}]/u.test(part))) return null;
+  return { keyword, summary, separator: match[0] };
+}
+
+export function normalizeKeywordTitles(titles, separator) {
+  if (!titles || typeof titles !== 'object') return titles;
+  const selected = resolveKeywordSeparator(separator);
+  return Object.fromEntries(Object.entries(titles).map(([length, title]) => {
+    const parsed = parseKeywordTitle(title);
+    return [length, parsed ? `${parsed.keyword} ${selected} ${parsed.summary}` : title];
+  }));
 }
 
 function keywordSummary(label, text) {
@@ -125,25 +143,26 @@ function keywordSummary(label, text) {
   return summary.replace(/(\p{Script=Han}) +(?=\p{Script=Han})/gu, '$1').trim();
 }
 
-export function formatKeywordTitles(keyword, summaries, widths) {
+export function formatKeywordTitles(keyword, summaries, widths, separator) {
   if ((keyword != null && typeof keyword !== 'string') || !summaries) return null;
+  const selected = resolveKeywordSeparator(separator);
   const candidates = {};
   const labels = new Set();
   for (const length of Object.keys(widths)) {
     const raw = summaries[length];
     if (typeof raw !== 'string' || /[\r\n]/.test(raw)) continue;
-    const parts = raw.split('·').map(part => part.trim());
+    const parts = raw.split(KEYWORD_SEPARATOR_PATTERN).map(part => part.trim());
     const text = parts.pop();
     const label = keyword?.trim() || parts[0];
     if (!label || parts.some(part => part.toLowerCase() !== label.toLowerCase())) continue;
     const summary = keywordSummary(label, text);
-    if (!isKeywordTitle(`${label} · ${summary}`)) continue;
+    if (!isKeywordTitle(`${label} ${selected} ${summary}`)) continue;
     if ([label, summary].some(part => parseTitlePrefix(part).status || /(?:…|\.{3}|[-:：])$/u.test(part))) continue;
     if (/^["'“”‘’`#*>-]/u.test(label) || /["'“”‘’`]$/u.test(summary)) continue;
     labels.add(label.toLowerCase());
     const compact = summary.replace(/([A-Za-z][\w.-]*[\d.-][\w.-]*) (?:模型|版本|软件|工具)$/u, '$1');
-    candidates[length] = [`${label} · ${summary}`];
-    if (compact !== summary && isKeywordTitle(`${label} · ${compact}`)) candidates[length].push(`${label} · ${compact}`);
+    candidates[length] = [`${label} ${selected} ${summary}`];
+    if (compact !== summary && isKeywordTitle(`${label} ${selected} ${compact}`)) candidates[length].push(`${label} ${selected} ${compact}`);
   }
   if (labels.size !== 1) return null;
   const titles = {};
@@ -182,8 +201,9 @@ const titlePreference = {
 export function selectDisplayTitle(titles, config, status, usePrefix = true, byteLimit = Infinity) {
   const order = titlePreference[config?.titleLength] || titlePreference.standard;
   const limit = titleWidths(config).standard;
+  const candidates = config?.titleStyle === 'keywords' ? normalizeKeywordTitles(titles, config.keywordSeparator) : titles;
   for (const key of order) {
-    const value = titles?.[key];
+    const value = candidates?.[key];
     if (typeof value !== 'string' || !value.trim() || /[\r\n]/u.test(value)) continue;
     if (config?.titleStyle === 'keywords' && !isKeywordTitle(value)) continue;
     const displayed = composeTitle(status, value, config, usePrefix, true);

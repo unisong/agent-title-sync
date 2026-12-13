@@ -158,6 +158,7 @@ test('preferences sample opted-in manual edits once per session and clear indepe
 });
 
 test('aliases validate names, absolute directories and duplicates without changing unrelated settings', () => {
+  assert.equal(config.defaultConfig().keywordSeparator, '•');
   const settings = config.saveConfig({ llm: { apiKey: '', enabled: false } });
   assert.equal(settings.learnPreferences, false);
   assert.deepEqual(settings.projectAliases, []);
@@ -170,11 +171,30 @@ test('aliases validate names, absolute directories and duplicates without changi
   for (const project of ['example', 'c:/demo/', './relative', '', 'abc\nxyz']) {
     assert.throws(() => config.updateConfig({ projectAliases: [...aliases, { project, alias: '项目' }] }));
   }
-  for (const alias of ['', 2, '项目·标签', 'a/b', '字'.repeat(33)]) {
+  for (const alias of ['', 2, '项目·标签', '项目‧简称', '项目•简称', '项目●简称', '项目▪简称', '项目›简称', '项目│简称', '项目▸简称', 'a/b', '字'.repeat(33)]) {
     assert.throws(() => config.updateConfig({ projectAliases: [{ project: 'valid', alias }] }));
   }
   assert.throws(() => config.updateConfig({ learnPreferences: 'false' }));
   assert.equal(config.loadConfig().projectAliases.length, 2);
   assert.equal(config.updateConfig({ projectAliases: [] }).learnPreferences, true);
   assert.deepEqual(config.loadConfig().projectAliases, []);
+});
+
+test('saved separators survive reload and only the retired arrow changes', context => {
+  const previous = config.loadConfig();
+  context.after(() => config.saveConfig(previous));
+  const old = { ...previous, version: 2, keywordSeparator: '●', agents: {
+    ...previous.agents, codex: { ...previous.agents.codex, keywordSeparator: '▸' },
+  } };
+  config.atomicWriteJson(config.CONFIG_PATH, old);
+  const migrated = config.loadConfig();
+  assert.equal(migrated.keywordSeparator, '●');
+  assert.equal(migrated.agents.codex.keywordSeparator, '›');
+  for (const keywordSeparator of ['·', '‧', '•', '●', '▪', '›', '│']) {
+    config.updateConfig({ keywordSeparator });
+    assert.equal(config.loadConfig().keywordSeparator, keywordSeparator);
+  }
+  assert.throws(() => config.updateConfig({ keywordSeparator: '▸' }), /keywordSeparator/);
+  config.atomicWriteJson(config.CONFIG_PATH, { keywordSeparator: '▸', agents: { codex: { keywordSeparator: 'invalid' } } });
+  assert.equal(config.forAgent(config.loadConfig(), 'codex').keywordSeparator, '›');
 });
