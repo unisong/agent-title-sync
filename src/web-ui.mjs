@@ -10,11 +10,15 @@ import {
   publicConfig,
   updateConfig,
   readEventLogs,
+  clearPreferenceStats,
   atomicWriteJson,
   ensureDataDirs,
 } from './config.mjs';
 import {
   listSessionPage,
+  getSessionHistory,
+  restoreSessionTitle,
+  applyDuplicateSuggestion,
   renameSession,
   lockSession,
   regenerateSingleSession,
@@ -32,6 +36,8 @@ import { getVerifiedHooksStatus, installHooks, uninstallHooks } from './hooks-in
 import { testLlmConnection } from './llm.mjs';
 import { pingEndpoint as pingAgy } from './adapters/antigravity.mjs';
 import { settingsForm, mountSettings, previewStyle } from './web-settings.mjs';
+import { preferenceSummary } from './naming.mjs';
+import { titleDialog, mountTitleDialog } from './web-history.mjs';
 import { openTitlePreviews, previewKey, writable } from './web-previews.mjs';
 import { PACKAGE_VERSION, readLocalVersion } from './version.mjs';
 
@@ -273,6 +279,23 @@ const renderPage = pageVersion => `<!doctype html>
   .task-detail { margin-top: 3px; font-size: 12.5px; overflow-wrap: anywhere; }
   .task-phase { color: #9cc5ff; }
   .sessions-table .mono { white-space: nowrap; }
+  .duplicate-detail button { margin-left: 6px; }
+  .duplicate-detail .title-main { color: #b3d1ff; }
+  #titleDialog { width: min(600px, calc(100% - 24px)); max-height: 90dvh; border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; background: var(--surface); color: var(--text); }
+  #titleDialog[open] { display: flex; flex-direction: column; gap: 10px; }
+  #titleDialog::backdrop { background: rgb(0 0 0 / 55%); }
+  #titleDialog .toolbar { margin: 4px 0 0; justify-content: flex-end; gap: 8px; }
+  #titleDialog .check { margin-right: auto; font-size: 13px; }
+  #titleContext { margin-top: -6px; max-height: 3.2em; overflow-y: auto; }
+  .title-comparison { padding: 10px 12px; background: var(--bg); border-radius: 8px; max-height: 20dvh; overflow-y: auto; }
+  #historyPanel { overflow-y: auto; overscroll-behavior: contain; min-height: min(100px, 24dvh); }
+  .history-entry { padding: 10px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 10px; }
+  .history-entry .title-main { display: block; margin-top: 2px; }
+  .history-entry input { margin: 0; flex: none; }
+  .history-entry:has(:enabled) { cursor: pointer; }
+  .history-entry:has(:enabled):hover { background: var(--surface-2); }
+  .history-entry:has(:checked) { background: #1f3553; }
+  #historyMore { display: block; margin: 12px auto 0; }
   .pager { display: flex; align-items: center; gap: 10px; margin-top: 14px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
   #pageSummary { flex: 1; }
   #bfContainer { max-height: 54vh; overflow: auto; }
@@ -313,6 +336,11 @@ const renderPage = pageVersion => `<!doctype html>
   .empty { text-align: center; padding: 36px; color: var(--muted); }
   .switch-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
   .check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  @media (min-width: 960px) and (min-height: 640px) {
+    #settingsForm > .toolbar { position: sticky; top: 0; z-index: 2; padding: 10px 0; background: var(--bg); border-bottom: 1px solid var(--border); }
+    #settingsForm .preview-pane { top: 76px; }
+    #settingsForm :is(input, select, textarea, button) { scroll-margin-top: 84px; }
+  }
   @media (max-width: 900px) {
     .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
     .preview-pane { position: static; }
@@ -329,6 +357,8 @@ const renderPage = pageVersion => `<!doctype html>
     .card { padding: 14px; }
     .toast { left: 12px; right: 12px; bottom: 12px; }
     .form-row { grid-template-columns: 1fr; gap: 4px; }
+    #titleDialog { padding: 12px; }
+    #titleDialog .check { width: 100%; }
     #customFields { grid-template-columns: minmax(0, 1fr); }
   }
 </style>
@@ -384,6 +414,7 @@ const renderPage = pageVersion => `<!doctype html>
         </select>
         <input id="fQuery" type="text" aria-label="搜索标题、目录或会话 ID" placeholder="搜索标题、目录或会话 ID" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadSessions(0)" />
         <label class="check"><input id="includeInternal" type="checkbox" onchange="loadSessions(0)">显示子任务</label>
+        <label class="check" title="按当前客户端和搜索范围统计，不受状态筛选影响"><input id="onlyDuplicates" type="checkbox" onchange="loadSessions(0)">仅看同名 <span id="duplicateCount">–</span></label>
         <button class="primary" onclick="loadSessions(0)">查询</button>
         <button onclick="checkMissing()">检查 Codex 遗漏</button>
       </div>
@@ -487,6 +518,7 @@ const renderPage = pageVersion => `<!doctype html>
     </div>
   </section>
 </div>
+${titleDialog}
 <div id="toast" class="toast" role="status"></div>
 
 <script>
@@ -494,6 +526,7 @@ const AGENT_NAMES = ${JSON.stringify(AGENT_LABELS)};
 const ATTENTION_LABELS = ${JSON.stringify(attentionLabels)};
 const STATUS_LABELS = { running:'⏳ 进行中', waiting:'⏸️ 待确认', permission:'🔐 待授权', review:'📋 待验收', done:'✅ 已完成', error:'❌ 异常', interrupted:'⏹️ 已中断', unknown:'⚪ 未知状态', none:'无标记' };
 const get = id => document.getElementById(id);
+const openTitleDialog = (${mountTitleDialog})({ get, esc, api, toast, reload: () => loadSessions(pageOffset, false, true), rename: promptRename });
 const { loadConfigUI, hasUnsavedSettings } = (${mountSettings})({api, toast, updateGlobalBadge, previewExisting, onSaved: invalidateTitlePreview, agents:AGENT_NAMES, presets:${JSON.stringify(PREFIX_PRESETS)}});
 let pageOffset = 0;
 let requestVersion = 0;
@@ -603,15 +636,25 @@ function taskDetail(session) {
     (explanation ? '<div class="task-detail ' + color + '">' + esc(explanation) + '</div>' : '');
 }
 
+function duplicateDetail(session) {
+  if (!(session.duplicateSize >= 2)) return '';
+  const available = session.duplicateSuggestion && !session.locked && !session.fullyLocked && !session.offline && !session.internal;
+  const label = esc(String(session.duplicateSize)) + ' 条同名';
+  const detail = available
+    ? '<button class="sm" data-action="duplicate" aria-haspopup="dialog">区分同名</button><div class="title-main">建议 · ' + esc(session.duplicateSuggestion) + '</div>'
+    : session.duplicateReason ? ' · ' + esc(session.duplicateReason) : '';
+  return '<div class="task-detail duplicate-detail">' + label + detail + '</div>';
+}
+
 function sessionQuery() {
   return new URLSearchParams({ agent: get('fAgent').value, status: attention ? 'all' : get('fStatus').value,
     attention, query: get('fQuery').value, limit: pageLimit(), offset: pageOffset,
-    includeInternal: get('includeInternal').checked }).toString();
+    includeInternal: get('includeInternal').checked, duplicates: get('onlyDuplicates').checked }).toString();
 }
 
 function canRefreshSessions() {
   return !document.hidden && get('tab-sessions')?.classList.contains('active') && !sessionsEditing && !pendingPreview &&
-    !get('btnPreviewBf').disabled && !get('sessionsBody').querySelector('select:focus,button:focus') &&
+    !get('titleDialog').open && !get('btnPreviewBf').disabled && !get('sessionsBody').querySelector('select:focus,button:focus,summary:focus') &&
     window.getSelection()?.isCollapsed !== false && sessionQuery() === lastSessionQuery;
 }
 
@@ -619,7 +662,7 @@ function refreshSessionsIfIdle() {
   if (!sessionsLoading && Date.now() - lastSessionRefresh >= 15000 && canRefreshSessions()) loadSessions(pageOffset, true);
 }
 
-async function loadSessions(offset = pageOffset, quiet = false) {
+async function loadSessions(offset = pageOffset, quiet = false, preserve = quiet) {
   if (!get('tab-sessions')?.classList.contains('active')) return;
   const revision = ++requestVersion;
   sessionsLoading = true;
@@ -627,7 +670,7 @@ async function loadSessions(offset = pageOffset, quiet = false) {
   const tbody = get('sessionsBody');
   const refreshState = get('sessionRefreshState');
   lastSessionQuery = sessionQuery();
-  if (!quiet) {
+  if (!preserve) {
     get('prevPage').disabled = true;
     get('nextPage').disabled = true;
     get('pageSummary').textContent = '';
@@ -637,10 +680,11 @@ async function loadSessions(offset = pageOffset, quiet = false) {
   try {
     const data = await api('/api/sessions?' + lastSessionQuery + (quiet ? '&auto=true' : ''), { signal: AbortSignal.timeout(30000) });
     if (revision !== requestVersion || (quiet && !canRefreshSessions())) return;
-    if (!data.sessions.length && pageOffset > 0) return loadSessions(0, quiet);
+    if (!data.sessions.length && pageOffset > 0) return loadSessions(0, quiet, preserve);
     lastSessionRefresh = Date.now();
     refreshState.textContent = '更新于 ' + new Date(lastSessionRefresh).toLocaleTimeString('zh-CN', { hour12: false });
     refreshState.title = '总览可见时每 20 秒自动更新';
+    get('duplicateCount').textContent = data.duplicateCount ?? 0;
     for (const button of get('attentionFilters').querySelectorAll('button')) {
       button.querySelector('span').textContent = data.counts[button.dataset.attention] ?? 0;
     }
@@ -660,12 +704,12 @@ async function loadSessions(offset = pageOffset, quiet = false) {
       banner.style.display = 'none';
     }
     if (!data.sessions.length) {
-      const empty = attention ? '当前范围没有' + ATTENTION_LABELS[attention] + '的会话' : '没有匹配的会话记录';
+      const empty = get('onlyDuplicates').checked ? '当前筛选范围没有同名会话' : attention ? '当前范围没有' + ATTENTION_LABELS[attention] + '的会话' : '没有匹配的会话记录';
       tbody.innerHTML = '<tr><td colspan="5" class="empty">' + empty + '</td></tr>';
       return;
     }
     const expanded = new Set([...tbody.querySelectorAll('details[open]')].map(block => block.closest('tr').dataset.key));
-    const anchor = quiet && window.scrollY > 0 && [...tbody.rows].find(row => row.getBoundingClientRect().bottom > 0);
+    const anchor = preserve && window.scrollY > 0 && [...tbody.rows].find(row => row.getBoundingClientRect().bottom > 0);
     const anchorTop = anchor && anchor.getBoundingClientRect().top;
     tbody.innerHTML = data.sessions.map((s, index) => {
       const key = JSON.stringify([s.agent, s.id, s.variant]);
@@ -681,6 +725,7 @@ async function loadSessions(offset = pageOffset, quiet = false) {
           <div class="title-main">\${esc(s.title || '(无标题)')}</div>
           <div class="title-sub" title="\${esc([s.cwd, s.id].filter(Boolean).join(' · '))}">\${esc(s.cwd || sidShort)}</div>
           \${taskDetail(s)}
+          \${duplicateDetail(s)}
           \${lengths.length && !s.locked ? '<details class="note"' + (expanded.has(key) ? ' open' : '') + '><summary>标题候选</summary>' + lengths.map(esc).join('<br>') + '</details>' : ''}
           \${s.lastWriteError ? '<div class="issue">' + esc(s.lastWriteError) + '</div>' : ''}
         </td>
@@ -693,6 +738,7 @@ async function loadSessions(offset = pageOffset, quiet = false) {
         <td>
           <div class="actions-cell">
             <button class="sm" data-action="rename" \${blocked?'disabled':''}>改名</button>
+            <button class="sm" data-action="history" aria-haspopup="dialog">历史</button>
             <button class="sm" data-action="regenerate" \${s.locked || blocked?'disabled title="请先解锁标题并确认客户端在线"':''}>AI 重算</button>
             <select data-action="lock" aria-label="名称保护" title="\${esc(reason + (s.lockReason ? ' · ' + s.lockReason : ''))}" \${s.offline?'disabled':''}>
               <option value="unlocked" \${!s.locked && !s.fullyLocked?'selected':''}>未锁定</option>
@@ -714,17 +760,18 @@ async function loadSessions(offset = pageOffset, quiet = false) {
       const item = data.sessions[control.closest('tr').dataset.index];
       sessionsEditing++;
       try {
-        if (control.dataset.action === 'status') await quickStatus(item.agent, item.id, control.value);
-        if (control.dataset.action === 'lock') await toggleLock(item.agent, item.id, control.value);
-        if (control.dataset.action === 'rename') await promptRename(item.agent, item.id, item.coreTitle || item.title || '');
-        if (control.dataset.action === 'regenerate') await regenOne(item.agent, item.id, control);
+        if (control.dataset.action === 'history' || control.dataset.action === 'duplicate') await openTitleDialog(item, control.dataset.action === 'history');
+        if (control.dataset.action === 'status') await quickStatus(item.agent, item.id, control.value, item.variant);
+        if (control.dataset.action === 'lock') await toggleLock(item.agent, item.id, control.value, item.variant);
+        if (control.dataset.action === 'rename') await promptRename(item.agent, item.id, item.coreTitle || item.title || '', item.variant);
+        if (control.dataset.action === 'regenerate') await regenOne(item.agent, item.id, control, item.variant);
       } finally { sessionsEditing--; }
     };
   } catch (e) {
     if (revision !== requestVersion) return;
     refreshState.textContent = '更新失败，稍后重试';
     refreshState.title = e.message;
-    if (quiet) return;
+    if (preserve) return;
     lastSessionRows = '';
     get('prevPage').disabled = !pageOffset;
     tbody.innerHTML = \`<tr><td colspan="5" class="empty">加载失败：\${esc(e.message)}</td></tr>\`;
@@ -733,37 +780,37 @@ async function loadSessions(offset = pageOffset, quiet = false) {
   }
 }
 
-async function promptRename(agent, id, currentCore) {
+async function promptRename(agent, id, currentCore, variant) {
   const next = prompt('输入新名称。保存后将锁定文字，只更新状态图标。', currentCore);
   if (next === null || !next.trim()) return;
   try {
-    const res = await api('/api/sessions/rename', { method: 'POST', body: { agent, sessionId: id, title: next.trim(), lock: true } });
+    const res = await api('/api/sessions/rename', { method: 'POST', body: { agent, sessionId: id, variant, title: next.trim(), lock: true } });
     toast(res.ok ? ('已更新：' + res.title) : ('写入失败：' + res.error));
-    loadSessions();
+    await loadSessions(pageOffset, false, true);
   } catch (e) { toast('失败：' + e.message); }
 }
 
-async function quickStatus(agent, id, status) {
+async function quickStatus(agent, id, status, variant) {
   try {
-    const res = await api('/api/sessions/rename', { method: 'POST', body: { agent, sessionId: id, status } });
+    const res = await api('/api/sessions/rename', { method: 'POST', body: { agent, sessionId: id, variant, status } });
     toast(res.ok ? ('状态已切换：' + res.title) : ('切换失败：' + res.error));
   } catch (e) { toast('失败：' + e.message); }
   finally { loadSessions(); }
 }
 
-async function toggleLock(agent, id, value) {
+async function toggleLock(agent, id, value, variant) {
   try {
-    const result = await api('/api/sessions/lock', { method: 'POST', body: { agent, sessionId: id, locked: value !== 'unlocked', fullyLocked: value === 'full' } });
+    const result = await api('/api/sessions/lock', { method: 'POST', body: { agent, sessionId: id, variant, locked: value !== 'unlocked', fullyLocked: value === 'full' } });
     if (!result.ok) throw new Error(result.error || '锁定失败');
     toast({ unlocked: '已解除锁定', text: '已锁定正文，仍会同步进度', full: '已锁定正文和进度' }[value]);
   } catch (e) { toast('失败：' + e.message); }
   finally { loadSessions(); }
 }
 
-async function regenOne(agent, id, btn) {
+async function regenOne(agent, id, btn, variant) {
   btn.disabled = true; btn.textContent = '生成中…';
   try {
-    const res = await api('/api/sessions/regenerate', { method: 'POST', body: { agent, sessionId: id } });
+    const res = await api('/api/sessions/regenerate', { method: 'POST', body: { agent, sessionId: id, variant } });
     toast(res.ok ? ('已重算：' + res.newTitle) : ('重算失败：' + res.error));
     loadSessions();
   } catch (e) { toast('失败：' + e.message); }
@@ -1398,6 +1445,18 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
         const { config, agent } = await readJsonBody(req);
         return sendJson(res, 200, previewStyle(config, agent));
       }
+      if (req.method === 'GET' && pathname === '/api/preferences') {
+        return sendJson(res, 200, preferenceSummary(loadConfig()));
+      }
+      if (req.method === 'POST' && pathname === '/api/preferences/clear') {
+        const { confirm, value } = await readJsonBody(req);
+        if (confirm !== true) return sendJson(res, 400, { error: '请先确认清空学习数据' });
+        if (value !== undefined && !preferenceSummary(loadConfig()).suggestions.some(item => item.value === value)) {
+          return sendJson(res, 409, { error: '该建议已变化，请刷新后重试' });
+        }
+        clearPreferenceStats(value);
+        return sendJson(res, 200, preferenceSummary(loadConfig()));
+      }
       if (req.method === 'GET' && pathname === '/api/status') {
         const [hooks, agy, syncHealth] = await Promise.all([
           getVerifiedHooksStatus('all'),
@@ -1428,6 +1487,7 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
         const page = await listSessionPage({
           agent: u.searchParams.get('agent') || 'all',
           status: u.searchParams.get('status') || 'all',
+          duplicates: u.searchParams.get('duplicates') === 'true',
           attention,
           query: u.searchParams.get('query') || '',
           includeInternal: u.searchParams.get('includeInternal') === 'true',
@@ -1436,19 +1496,31 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
         });
         return sendJson(res, 200, page);
       }
+      if (req.method === 'POST' && pathname === '/api/history') {
+        const { agent, sessionId, variant, beforeId } = await readJsonBody(req);
+        return sendJson(res, 200, await getSessionHistory(agent, sessionId, { variant, beforeId }));
+      }
+      if (req.method === 'POST' && pathname === '/api/history/restore') {
+        const { agent, sessionId, variant, id, expectedTitle, eventId, lock } = await readJsonBody(req);
+        return sendJson(res, 200, await restoreSessionTitle(agent, sessionId, { variant, id, expectedTitle, eventId, lock }));
+      }
+      if (req.method === 'POST' && pathname === '/api/duplicates/apply') {
+        const { agent, sessionId, variant, scope, expectedTitle, eventId, coreTitle } = await readJsonBody(req);
+        return sendJson(res, 200, await applyDuplicateSuggestion(agent, sessionId, { variant, scope, expectedTitle, eventId, coreTitle }));
+      }
       if (req.method === 'POST' && pathname === '/api/sessions/rename') {
         const b = await readJsonBody(req);
-        const r = await renameSession(b.agent, b.sessionId, b.title, { status: b.status, lock: b.lock, expectedTitle: b.expectedTitle });
+        const r = await renameSession(b.agent, b.sessionId, b.title, { status: b.status, lock: b.lock, expectedTitle: b.expectedTitle, variant: b.variant });
         return sendJson(res, 200, r);
       }
       if (req.method === 'POST' && pathname === '/api/sessions/lock') {
         const b = await readJsonBody(req);
-        const r = await lockSession(b.agent, b.sessionId, b.locked, Boolean(b.fullyLocked));
+        const r = await lockSession(b.agent, b.sessionId, b.locked, Boolean(b.fullyLocked), b.variant);
         return sendJson(res, 200, r);
       }
       if (req.method === 'POST' && pathname === '/api/sessions/regenerate') {
         const b = await readJsonBody(req);
-        const r = await regenerateSingleSession(b.agent, b.sessionId, { apply: true });
+        const r = await regenerateSingleSession(b.agent, b.sessionId, { apply: true, variant: b.variant });
         return sendJson(res, 200, r);
       }
       if (req.method === 'POST' && pathname === '/api/outdated') {

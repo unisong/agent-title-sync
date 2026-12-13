@@ -22,7 +22,8 @@ const config = await import('../src/config.mjs');
 assert.equal(config.DATA_DIR, path.join(home, '.agent-title-sync'));
 const { ADAPTERS } = await import('../src/adapters/index.mjs');
 const { handleHookEvent, runAsyncWorker, renameSession, lockSession, regenerateSingleSession, backfillSessions, getDesktopSync,
-  restyleSessions, scanOutdatedTitles, applyBackfillPreview, restoreSnapshot, listAllSessions } = await import('../src/engine.mjs');
+  restyleSessions, scanOutdatedTitles, applyBackfillPreview, restoreSnapshot, listAllSessions, getSessionHistory,
+  restoreSessionTitle } = await import('../src/engine.mjs');
 const { parseTitlePrefix } = await import('../src/title-utils.mjs');
 config.saveConfig({ llm: { enabled: true, baseUrl: 'https://mock.invalid', apiKey: '' } });
 
@@ -97,6 +98,79 @@ test('an external rename during model generation wins over the pending response'
   assert.equal(parseTitlePrefix(thread.title).coreTitle, 'Atlas!');
 });
 
+test('history restores a selected body under the current marker and rejects stale, foreign and fully locked versions', async context => {
+  const thread = mockThread(context, '外部改名');
+  seedWorker(thread);
+  const id = thread.id;
+  const original = '✅ 原文  #A · 带标记的手动标题！';
+  await renameSession('codex', id, original, { status: 'done' });
+  await renameSession('codex', id, '', { status: 'waiting' });
+  await renameSession('codex', id, '现在的名称');
+  const history = await getSessionHistory('codex', id);
+  assert.deepEqual(history.items.map(item => item.coreTitle), ['现在的名称', original, '外部改名', '旧标题']);
+  assert.equal(history.items[0].restorable, false);
+  const request = { id: history.items[1].id, expectedTitle: history.currentTitle, eventId: history.eventId };
+  assert.equal((await restoreSessionTitle('codex', 'different', request)).ok, false);
+  assert.equal((await restoreSessionTitle('codex', id, { ...request, eventId: 'stale' })).ok, false);
+  thread.title = '临时手改';
+  assert.equal((await restoreSessionTitle('codex', id, request)).ok, false);
+  assert.equal(thread.title, '临时手改');
+  thread.title = request.expectedTitle;
+  const applied = await restoreSessionTitle('codex', id, request);
+  assert.equal(applied.title, `⏸️ ${original}`);
+  assert.equal(applied.locked, true);
+  assert.equal(config.listTitleHistory('codex', id)[0].source, 'restore');
+  await lockSession('codex', id, true, true);
+  const locked = await getSessionHistory('codex', id);
+  assert.ok(locked.items.every(item => !item.restorable));
+  assert.equal((await restoreSessionTitle('codex', id, { id: history.items[0].id, eventId: locked.eventId, expectedTitle: locked.currentTitle })).ok, false);
+  assert.equal(thread.title, `⏸️ ${original}`);
+  assert.equal(globalThis.fetch.mock.callCount(), 0);
+});
+
+test('older log entries require successful writes and the original session, and merge progress changes', async context => {
+  const thread = mockThread(context, '⏳ 旧标题');
+  seedWorker(thread);
+  for (const [title, ok] of [['✅ 可恢复', true], ['⏳ 可恢复', true], ['❌ 失败', false]]) {
+    config.appendEventLog({ ts: '2024-01-01T00:00:00.000Z', agent: 'codex', sessionId: thread.id, action: 'llm', ok, title });
+  }
+  const history = await getSessionHistory('codex', thread.id);
+  assert.deepEqual(history.items.map(item => item.coreTitle), ['旧标题', '可恢复']);
+  const request = { id: history.items[1].id, eventId: history.eventId, expectedTitle: history.currentTitle, lock: false };
+  assert.match(request.id, /^legacy-/);
+  assert.equal((await restoreSessionTitle('codex', 'other-thread', request)).ok, false);
+  assert.equal((await restoreSessionTitle('codex', thread.id, request)).locked, false);
+  assert.equal(thread.title, '⏳ 可恢复');
+  assert.equal((await getSessionHistory('codex', thread.id)).items[0].source, 'restore');
+});
+
+test('directory aliases can be changed or removed without a model, including old titles without cached variants', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  const coreTitle = '原名 · 更新原名文档';
+  const thread = mockThread(context, `✅ ${coreTitle}`);
+  thread.cwd = 'F:\\Projects\\Toolkit\\src';
+  config.upsertSessionRecord('codex', thread.id, { coreTitle, lastWrittenCore: coreTitle, lastWrittenTitle: thread.title,
+    status: 'done', llmTitledTurn: 1, titleRule: 'older', locked: false });
+  config.updateConfig({ titleStyle: 'keywords', projectAliases: [
+    { project: 'F:/projects', alias: '父目录' }, { project: '原名', alias: '按名称' }, { project: 'F:/Projects/Toolkit/', alias: '工具' },
+  ] });
+  const preview = await restyleSessions({ agent: 'codex' });
+  assert.equal(preview.items[0].newTitle, '✅ 工具 · 更新原名文档');
+  config.updateConfig({ projectAliases: [{ project: '原名', alias: '新简称' }] });
+  assert.equal((await applyBackfillPreview(preview.items)).skipped, 1);
+  assert.equal((await restyleSessions({ agent: 'codex', apply: true })).succeeded, 1);
+  assert.equal(thread.title, '✅ 新简称 · 更新原名文档');
+  assert.equal((await listAllSessions({ agent: 'codex', query: '原名 · 更新' })).length, 1);
+  config.updateConfig({ projectAliases: [] });
+  await restyleSessions({ agent: 'codex', apply: true });
+  assert.equal(thread.title, `✅ ${coreTitle}`);
+  await renameSession('codex', thread.id, coreTitle);
+  config.updateConfig({ projectAliases: [{ project: '原名', alias: '另一简称' }] });
+  assert.equal((await restyleSessions({ agent: 'codex', apply: true })).processed, 0);
+  assert.equal(globalThis.fetch.mock.callCount(), 0);
+});
+
 test('a second-turn side question cannot trigger a new title even after an earlier fallback', async context => {
   const thread = mockThread(context, '⏳ 旧标题');
   await runAsyncWorker(seedWorker(thread));
@@ -150,6 +224,7 @@ test('restyle reuses cached variants and rollback checks the batch, active name 
   assert.equal(thread.title, '简略 ✅');
   assert.equal((await restoreSnapshot(batch.snapshotPath)).restored, 1);
   assert.equal(thread.title, '✅ 原始标题');
+  assert.deepEqual(config.listTitleHistory('codex', thread.id).map(item => item.source), ['rollback', 'restyle', 'tool']);
   assert.equal(config.getSessionRecord('codex', thread.id).locked, false);
   await lockSession('codex', thread.id, true);
   const locked = await restyleSessions({ agent: 'codex', apply: true });
@@ -385,3 +460,61 @@ test('opt-in Desktop sync binds titles to this turn and refuses stale or edited 
   assert.equal(adapter.readTitle(sessionId).rawTitle, '✅ 💬 手工名称！');
   assert.equal(config.getSessionRecord('codex', sessionId).locked, true);
 });
+
+async function aliasPreview(context, projectAliases) {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleStyle: 'keywords', projectAliases, llm: { maxTitleChars: 18 } });
+  const thread = await legacyThread(context);
+  thread.cwd = 'F:/Work';
+  ADAPTERS.codex.readContext = async () => ({ rawTitle: thread.title, cwd: thread.cwd, userMessages: ['优化 Atlas 重试'] });
+  const content = JSON.stringify({ keyword: 'Atlas', state: 'done', keepTitle: false,
+    summaries: { short: '重试', standard: '优化重试', detailed: '优化超时重试' } });
+  globalThis.fetch.mock.mockImplementation(async () => Response.json({ choices: [{ message: { content } }] }));
+  const { items } = await backfillSessions({ agent: 'codex', outdatedOnly: true });
+  return { thread, items };
+}
+
+test('alias changes preserve search, outdated scans and the original title across style changes', async context => {
+  const { thread, items } = await aliasPreview(context, [{ project: 'Atlas', alias: '阿特拉斯' }]);
+  assert.equal((await applyBackfillPreview(items)).succeeded, 1);
+  assert.equal(thread.title, '✅ 阿特拉斯 · 优化重试');
+  config.updateConfig({ projectAliases: [{ project: 'Atlas', alias: '地图' }], llm: { customInstruction: '保留版本号' } });
+  assert.equal((await scanOutdatedTitles({ agent: 'codex' })).total, 1);
+  assert.equal((await listAllSessions({ agent: 'codex', query: '地图' })).length, 1);
+  await restyleSessions({ agent: 'codex', apply: true });
+  assert.equal(thread.title, '✅ 地图 · 优化重试');
+  config.updateConfig({ projectAliases: [], titleStyle: 'action' });
+  await restyleSessions({ agent: 'codex', apply: true });
+  assert.equal(thread.title, '✅ Atlas · 优化重试');
+  assert.equal(globalThis.fetch.mock.callCount(), 1);
+});
+
+test('a preview using a directory alias cannot follow a session into another project', async context => {
+  const { thread, items } = await aliasPreview(context, [{ project: 'F:/Work', alias: '甲项目' }, { project: 'F:/Other', alias: '乙项目' }]);
+  assert.equal(items[0].newTitle, '✅ 甲项目 · 优化重试');
+  const original = thread.title;
+  thread.cwd = 'F:/Other';
+  assert.equal((await applyBackfillPreview(items)).skipped, 1);
+  assert.equal(thread.title, original);
+});
+
+for (const [alias, label, outcome] of [
+  ['地图', '地图', 'retain searchable originals after acceptance'],
+  ['长'.repeat(24), 'Atlas', 'fall back when aliases exceed the limit'],
+]) {
+  test(`duplicate suggestions ${outcome}`, async context => {
+    const { applyDuplicateSuggestion } = await import('../src/engine.mjs');
+    const { thread, items } = await aliasPreview(context, [{ project: 'Atlas', alias }]);
+    assert.equal((await applyBackfillPreview(items)).succeeded, 1);
+    const sibling = { ...thread, id: 'manual-sibling', title: `${label} · 优化重试` };
+    ADAPTERS.codex.listSessions = async () => [{ ...thread }, sibling];
+    const rows = await listAllSessions({ agent: 'codex', duplicates: true });
+    const target = rows.find(row => row.id === thread.id);
+    assert.equal(target.duplicateSuggestion, `${label} · 优化超时重试`);
+    const change = { scope: 'codex', expectedTitle: thread.title, eventId: target.eventId, coreTitle: target.duplicateSuggestion };
+    assert.equal((await applyDuplicateSuggestion('codex', thread.id, change)).locked, true);
+    assert.equal((await listAllSessions({ agent: 'codex', query: 'Atlas · 优化超时重试' })).length, 1);
+    assert.equal(globalThis.fetch.mock.callCount(), 1);
+  });
+}

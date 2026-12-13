@@ -1,5 +1,6 @@
-import { forAgent, DEFAULT_TITLE_CHARS, MIN_TITLE_CHARS, MAX_TITLE_CHARS, DSH_TITLE_BYTES } from './config.mjs';
-import { selectDisplayTitle, composeTitle, runningTitle } from './title-utils.mjs';
+import { forAgent, validateProjectAliases, DEFAULT_TITLE_CHARS, MIN_TITLE_CHARS, MAX_TITLE_CHARS, DSH_TITLE_BYTES } from './config.mjs';
+import { composeTitle, runningTitle } from './title-utils.mjs';
+import { generatedDisplay } from './naming.mjs';
 
 const samples = {
   topic: ['连接池超时', '数据库连接池超时与重连', '数据库连接池高峰期超时与断线重连策略'],
@@ -13,6 +14,20 @@ const samples = {
 
 export function previewStyle(config, agent) {
   const scoped = forAgent(config, agent);
+  if (!scoped.agents?.[agent]) scoped.agents = { ...scoped.agents, [agent]: {} };
+  let aliasError = '';
+  try { scoped.projectAliases = validateProjectAliases(config.projectAliases ?? []); }
+  catch (error) {
+    aliasError = error.message;
+    scoped.projectAliases = [];
+  }
+  const aliasExamples = scoped.projectAliases.map(({ project }) => {
+    const name = project.split(/[\\/]/).filter(Boolean).at(-1) || '项目';
+    const example = `${name} · 修复连接池超时`;
+    const result = generatedDisplay({ standard: example }, scoped, agent, 'running', project);
+    if (!result.coreTitle) return '示例超出长度限制，请缩短简称。';
+    return example === result.coreTitle ? `示例沿用原名 ${example}` : `${example} → ${result.coreTitle}`;
+  });
   const unsupported = !['all', 'codex', 'claude', 'dsh'].includes(agent) ? '此客户端仅支持基础状态。'
     : agent === 'codex' && !config.agents.codex.reconcile ? '开启自动补齐遗漏状态后，Codex 才能在侧栏更新阶段。'
       : !config.enabled || config.agents?.[agent]?.enabled === false || scoped.protectionMode === 'manual'
@@ -25,14 +40,14 @@ export function previewStyle(config, agent) {
   const byteLimit = agent === 'dsh' ? DSH_TITLE_BYTES : Infinity;
   const statuses = ['running', 'waiting', 'permission', 'review', 'done', 'error', 'interrupted', 'unknown'];
   const rows = statuses.map(status => {
-    const title = selectDisplayTitle(titles, scoped, status, visible, byteLimit) ||
-      selectDisplayTitle(compact, scoped, status, visible, byteLimit);
+    const title = generatedDisplay(titles, scoped, agent, status).coreTitle ||
+      generatedDisplay(compact, scoped, agent, status).coreTitle || '';
     if (status === 'running' && visible) return { status, title: runningTitle(title, scoped, progress, byteLimit) };
     return { status, title: composeTitle(status, title, scoped, visible, true) };
   });
   rows.push({ status: 'locked', title: composeTitle('waiting', '【Atlas】  v2.3  联调记录', scoped, visible, true) });
   rows.push({ status: 'fullyLocked', title: 'FPGA · 验收！' });
-  return { rows, unsupported };
+  return { rows, unsupported, aliasExamples, aliasError };
 }
 
 export const settingsForm = `
@@ -97,6 +112,38 @@ export const settingsForm = `
         </section>
         <section class="card">
           <div class="toolbar between">
+            <h2>项目简称</h2>
+            <button type="button" id="addProjectAlias">添加简称</button>
+          </div>
+          <p class="note">所有客户端共用。填写项目名或绝对目录（含子目录），例如将 agent-title-sync 简写为「标题同步」。手动名称保持原样。</p>
+          <div id="projectAliases"></div>
+          <template id="projectAliasRow">
+            <div class="alias-row">
+              <div class="toolbar" style="margin-bottom:4px">
+                <input type="text" data-key="project" required aria-label="项目名或绝对目录" placeholder="项目名或绝对目录" autocomplete="off" spellcheck="false" style="flex:2 1 170px">
+                <input type="text" data-key="alias" required aria-label="项目简称" placeholder="简称" autocomplete="off" spellcheck="false" style="flex:1 1 90px">
+                <button type="button" class="sm">移除</button>
+              </div>
+              <div class="note" style="margin-bottom:12px"></div>
+            </div>
+          </template>
+          <div id="aliasError" class="issue" role="status"></div>
+          <p class="note" id="aliasHint" hidden>保存后可点「预览标题重排」，确认要更新的旧标题。原项目名仍可搜索。</p>
+        </section>
+        <section class="card">
+          <div class="toolbar between">
+            <h2>命名偏好</h2>
+            <label class="check"><input type="checkbox" id="cfgLearnPreferences">在本机学习手动改名</label>
+          </div>
+          <p class="note">开启后，每个会话只统计最近一次手动改名的长度变化和写法。关闭后保留统计。采用建议后可以调整，保存配置后生效。</p>
+          <div class="toolbar between">
+            <span id="preferenceStats" class="note" role="status"></span>
+            <button type="button" class="sm danger" id="clearPreferences" disabled>清空学习数据</button>
+          </div>
+          <div id="preferenceSuggestions"></div>
+        </section>
+        <section class="card">
+          <div class="toolbar between">
             <h2>全局摘要模型</h2>
             <label class="check"><input type="checkbox" id="cfgLlmEnabled" /> 启用 AI 摘要</label>
           </div>
@@ -138,6 +185,8 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
   const agentSelect = get('styleAgent');
   const maxChars = get('cfgMaxChars');
   const stallMinutes = get('cfgStallMinutes');
+  const aliases = get('projectAliases');
+  const clearPreferences = get('clearPreferences');
   for (const [key, label] of Object.entries({ all: '全局默认', ...agents })) agentSelect.add(new Option(label, key));
   const customKeys = Object.keys(labels).slice(0, 8);
   for (const key of customKeys) {
@@ -153,14 +202,19 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
   let saving = false;
   let savedMaxChars;
   let otherChanges = false;
+  let aliasError = '';
+  let hadAliases = false;
+  let preferenceRevision = 0;
+  let clearingPreferences = false;
+  let suggestions = [];
   let version = 0;
   let timer;
   const scope = () => agentSelect.value === 'all' ? draft : draft.agents[agentSelect.value];
   function updateSaveButton() {
-    const valid = maxChars.validity.valid && stallMinutes.validity.valid;
+    const valid = maxChars.validity.valid && stallMinutes.validity.valid && !aliasError;
     get('saveConfig').disabled = saving || !valid;
     get('settingsState').textContent = !stallMinutes.validity.valid ? '停滞提醒请填 5–1440 分钟或 0'
-      : !maxChars.validity.valid ? '请检查标题总字数上限' : dirty ? '尚未保存' : '';
+      : !maxChars.validity.valid ? '请检查标题总字数上限' : aliasError ? '请检查项目简称' : dirty ? '尚未保存' : '';
   }
   const setDirty = value => {
     dirty = value;
@@ -169,6 +223,121 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
       get(id).disabled = dirty;
       get(id).title = dirty ? '请先保存当前配置' : id === 'outdatedConfig' ? '先扫描旧标题，不调用模型' : '';
     }
+  };
+
+  function showAliasExamples(examples = [], error = '') {
+    aliasError = error;
+    get('aliasError').textContent = error;
+    get('addProjectAlias').disabled = draft.projectAliases.length >= 100;
+    get('aliasHint').hidden = !draft.projectAliases.length && !hadAliases;
+    [...aliases.children].forEach((row, index) => {
+      row.querySelector('.note').textContent = examples[index] || '';
+    });
+    updateSaveButton();
+  }
+
+  function aliasesChanged() {
+    otherChanges = true;
+    setDirty(true);
+    const incomplete = draft.projectAliases.some(rule => !rule.project.trim() || !rule.alias.trim());
+    showAliasExamples([], incomplete ? '请填写项目和简称，或移除未完成的规则。' : '');
+    preview();
+  }
+
+  function appendAliasRow(rule) {
+    const row = get('projectAliasRow').content.firstElementChild.cloneNode(true);
+    for (const input of row.querySelectorAll('input')) {
+      input.value = rule[input.dataset.key];
+      input.oninput = () => {
+        rule[input.dataset.key] = input.value;
+        aliasesChanged();
+      };
+    }
+    row.querySelector('button').onclick = () => {
+      draft.projectAliases.splice(draft.projectAliases.indexOf(rule), 1);
+      row.remove();
+      aliasesChanged();
+    };
+    aliases.append(row);
+    return row;
+  }
+
+  get('addProjectAlias').onclick = () => {
+    const rule = { project: '', alias: '' };
+    draft.projectAliases.push(rule);
+    appendAliasRow(rule).querySelector('input').focus();
+    aliasesChanged();
+  };
+
+  function showSuggestions() {
+    const container = get('preferenceSuggestions');
+    container.replaceChildren();
+    for (const { field, value, reason } of suggestions) {
+      if (!['titleLength', 'titleStyle'].includes(field) || !Object.hasOwn(choices[field][1], value)) continue;
+      const setting = field === 'titleLength' ? '表达详略' : '命名风格';
+      const label = setting + ' · ' + choices[field][1][value];
+      const line = document.createElement('div');
+      line.className = 'toolbar between';
+      const explanation = document.createElement('span');
+      explanation.className = 'note';
+      explanation.textContent = reason;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.disabled = draft[field] === value;
+      button.textContent = (button.disabled ? '已选' : '采用') + '「' + label + '」';
+      button.onclick = () => {
+        draft[field] = value;
+        otherChanges = true;
+        setDirty(true);
+        agentSelect.value = 'all';
+        renderScope();
+        showSuggestions();
+        toast('已填入全局默认的「' + label + '」，可继续修改，保存配置后生效。');
+      };
+      const forget = document.createElement('button');
+      forget.type = 'button';
+      forget.className = 'sm';
+      forget.textContent = '忘记此偏好';
+      forget.setAttribute('aria-label', '忘记「' + label + '」偏好');
+      forget.onclick = () => {
+        if (confirm('删除「' + label + '」这项偏好统计？其他统计、标题和设置都会保留。')) loadPreferences(true, value);
+      };
+      line.append(explanation, button, forget);
+      container.append(line);
+    }
+  }
+
+  async function loadPreferences(clear = false, value) {
+    if (clearingPreferences) return;
+    clearingPreferences = clear;
+    const request = ++preferenceRevision;
+    const summary = get('preferenceStats');
+    clearPreferences.disabled = true;
+    suggestions = [];
+    showSuggestions();
+    try {
+      const result = clear ? await api('/api/preferences/clear', { method: 'POST', body: { confirm: true, value } }) : await api('/api/preferences');
+      if (request !== preferenceRevision || !get('settingsForm')) return;
+      const stats = result.stats;
+      suggestions = result.suggestions;
+      const counts = ['已统计 ' + stats.samples + ' 个会话'];
+      if (stats.samples) counts.push('缩短 ' + stats.shorter, '扩写 ' + stats.longer, '中点分隔 ' + stats.keyword,
+        '动作开头 ' + stats.action, '提问 ' + stats.question);
+      summary.textContent = counts.join(' · ') + (stats.samples < 3 ? '。至少 3 个会话后可生成建议。' : suggestions.length ? '' : '。暂无新的调整建议。');
+      clearPreferences.disabled = !stats.samples;
+      showSuggestions();
+      if (clear) toast(value ? '已删除这项偏好统计。' : '已清空学习数据，命名设置和标题历史未变。');
+    } catch (error) {
+      if (request !== preferenceRevision || !get('settingsForm')) return;
+      summary.textContent = (clear ? '清空学习数据失败，' : '读取学习数据失败，') + error.message;
+      clearPreferences.disabled = !clear;
+    } finally {
+      if (clear) clearingPreferences = false;
+    }
+  }
+
+  clearPreferences.onclick = () => {
+    if (confirm('立即清空本机的命名偏好统计？此操作无法撤销。标题历史、当前设置和学习开关都将保留。')) loadPreferences(true);
   };
 
   function resizePreview() {
@@ -206,7 +375,8 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     timer = setTimeout(async () => {
       try {
         const result = await api('/api/style-preview', { method: 'POST', body: { config: draft, agent } });
-        if (revision !== version) return;
+        if (revision !== version || !get('settingsForm')) return;
+        showAliasExamples(result.aliasExamples, result.aliasError);
         if (result.unsupported && !hidden && !silentRunning) {
           get('cfgProgressMode').disabled = true;
           get('progressHint').textContent = result.unsupported;
@@ -234,7 +404,7 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
         if (result.rows.some(row => !row.title)) notes.push('部分示例放不下，可缩短进度标记或调高标题总字数上限。');
         get('previewNote').textContent = notes.join('') || '中文示例，不会修改真实会话。';
       } catch (error) {
-        if (revision === version) get('previewNote').textContent = '预览失败，' + error.message;
+        if (revision === version && get('previewNote')) get('previewNote').textContent = '预览失败，' + error.message;
       }
     }, 100);
   }
@@ -266,6 +436,11 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
 
   function populate(config) {
     draft = config;
+    draft.projectAliases ??= [];
+    hadAliases = draft.projectAliases.length > 0;
+    aliases.replaceChildren();
+    draft.projectAliases.forEach(appendAliasRow);
+    get('cfgLearnPreferences').checked = draft.learnPreferences === true;
     get('cfgEnabled').checked = draft.enabled;
     get('cfgLlmEnabled').checked = draft.llm.enabled;
     get('cfgLanguage').value = draft.llm.language;
@@ -279,6 +454,8 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     get('cfgCustomInstr').value = draft.llm.customInstruction;
     otherChanges = false;
     setDirty(false);
+    showAliasExamples();
+    loadPreferences();
     resizePreview();
     renderScope();
     form.hidden = false;
@@ -288,6 +465,7 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
 
   form.addEventListener('input', event => {
     const input = event.target;
+    if (aliases.contains(input)) return;
     if (input === agentSelect) return renderScope();
     if (input.id === 'previewWidth') return resizePreview();
     if (input === maxChars || input === stallMinutes) {
@@ -301,6 +479,10 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
       return preview();
     }
     otherChanges = true;
+    if (input.id === 'cfgLearnPreferences') {
+      draft.learnPreferences = input.checked;
+      return setDirty(true);
+    }
     const target = scope();
     if (target !== draft) {
       for (const [key, id] of Object.entries(toggles)) {
@@ -318,18 +500,21 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
     draft.enabled = get('cfgEnabled').checked;
     draft.llm.enabled = get('cfgLlmEnabled').checked;
     draft.llm.language = get('cfgLanguage').value;
+    if (input.id === 'cfgTitleStyle' || input.id === 'cfgTitleLength') showSuggestions();
     setDirty(true);
     preview();
   });
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
+    if (saving || aliasError) return;
     const turns = get('cfgRetitleTurns').value.trim().split(/[,，\s]+/).map(Number);
     if (!turns.every(turn => Number.isInteger(turn) && turn > 0)) return toast('请用逗号分隔正整数轮次，例如 1, 3。');
     const llm = { ...draft.llm, baseUrl: get('cfgBaseUrl').value.trim(), model: get('cfgModel').value.trim(),
       retitleOnTurns: turns, customInstruction: get('cfgCustomInstr').value.trim() };
     if (!llm.baseUrl || !llm.model) return toast('请填写接口地址与模型名称。');
-    const patch = { enabled: draft.enabled, agents: draft.agents, llm, prefixes: draft.prefixes, stallMinutes: stallMinutes.valueAsNumber };
+    const patch = { enabled: draft.enabled, agents: draft.agents, llm, prefixes: draft.prefixes, stallMinutes: stallMinutes.valueAsNumber,
+      projectAliases: draft.projectAliases, learnPreferences: draft.learnPreferences === true };
     for (const key of Object.keys(choices)) patch[key] = draft[key];
     saving = true;
     updateSaveButton();
@@ -345,7 +530,7 @@ export function mountSettings({ api, toast, updateGlobalBadge, previewExisting, 
   get('regenerateConfig').onclick = () => previewExisting(agentSelect.value, 'backfill');
   get('outdatedConfig').onclick = () => previewExisting(agentSelect.value, 'outdated');
   async function loadConfigUI() {
-    if (dirty) return;
+    if (dirty) return loadPreferences();
     try {
       const data = await api('/api/config');
       if (!dirty) populate(data.config);

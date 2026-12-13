@@ -7,7 +7,7 @@
 [![Node.js >= 22.5](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-0ea5e9)](#key-features)
 [![Agents 8+ Built-in](https://img.shields.io/badge/Agents-8%2B%20Built--in%20%7C%2015%2B%20Compatible-8b5cf6)](#supported-agents-matrix)
-[![MCP Ready](https://img.shields.io/badge/MCP-8%20Tools-10b981)](#mcp-integration-8-tools)
+[![MCP Ready](https://img.shields.io/badge/MCP-9%20Tools-10b981)](#mcp-integration-9-tools)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](./LICENSE)
 
 [简体中文](./README.md) | **English**
@@ -29,7 +29,22 @@ When running multiple local AI coding agents side by side (**Claude Code, OpenAI
 3. **Zero task-status visibility**: With 10+ sessions open across tools, you cannot tell at a glance which session is still running (`⏳`), waiting for your approval/answer (`⏸️`), finished (`✅`), or errored (`❌`).
 4. **Pure MCP cannot fire deterministically**: MCP tools rely on the LLM remembering to call them; they cannot react automatically on prompt submit, permission prompts, or unexpected interruptions.
 
-**Agent Title Sync** combines lifecycle hooks and native plugins with a conversation summarizer, a standard MCP server (8 tools), and an on-demand Web Console. Each client controls when its sidebar refreshes.
+**Agent Title Sync** combines lifecycle hooks and native plugins with a conversation summarizer, a standard MCP server (9 tools), and an on-demand Web Console. Each client controls when its sidebar refreshes.
+
+## Title history and naming preferences in 1.4
+
+### Restore a title or distinguish duplicate sessions
+
+- In **Session overview**, select **History** (历史) next to a session. Compare the current name with the text, time, source and lock state of earlier versions. Choose one and select **Confirm restore** (确认恢复). This restores the title text for that session and keeps its current task progress. **Lock text after restore** is checked by default. Offline and fully locked sessions are read-only.
+- The tool records changes to title text and locks in `~/.agent-title-sync/state.sqlite` on this device. A progress change alone creates no version. For titles from before the upgrade, the tool can recover only verified names from the last 500 log entries. Earlier history may be incomplete. To undo a whole batch, use its snapshot in **Batch repair and logs**.
+- Select **Duplicates only** (仅看同名) to see matching titles in the same working directory. Matching ignores progress markers, letter case and extra whitespace. The tool first checks the session's cached title candidates, then valid saved previews. Select **Distinguish duplicates** (区分同名) to compare the original and suggested text. You can accept the suggestion, keep the original or rename manually. Accepting a suggestion locks the text and still allows progress updates. With no suitable candidate, the original stays in place. Checking for duplicates never calls the model or renames a session automatically.
+
+### Set project aliases and preferences in Rules and model
+
+- Under **Project aliases** (项目简称), select **Add alias** (添加简称), enter a project name or absolute directory and its alias, then save the settings. An alias of `Sync` for `agent-title-sync` turns `agent-title-sync · Fix title overwrites` into `Sync · Fix title overwrites`. The original project name remains searchable.
+- All clients share aliases. Directory rules cover subdirectories, and the longest matching path wins. The keyword + project summary style replaces only the left side. Other titles match a project name as a whole word. Manual names stay intact. To update existing generated titles, select **Preview title restyling** (预览标题重排), review the changes and select which ones to apply.
+- **Learn from manual renames on this device** (在本机学习手动改名) is off by default. Once enabled and saved, it counts only manual renames made through this tool. Each session contributes its latest change. A suggestion for title detail or naming style requires at least three sessions with at least two thirds showing the same trend. Select **Adopt** (采用) to fill in the global default. You can edit the choice before saving it. Changes take effect only after saving.
+- Turning learning off keeps the existing statistics. **Forget this preference** (忘记此偏好) clears the data for one suggestion. **Clear learning data** (清空学习数据) removes all local preference statistics. Both actions leave title history, settings and the learning switch unchanged.
 
 ## Task progress and actions in 1.3
 
@@ -137,6 +152,8 @@ Choose global or per-agent settings in the Web Console and preview the sample si
 | `progressMode` | `basic` (default), `stage` or `detailed`, with per-client overrides. Disabling markers or leaving the running marker blank hides stages and counts in the sidebar. |
 | `stallMinutes` | Global inactivity threshold in minutes. Defaults to 30. Use an integer from 5 to 1440, or `0` to turn reminders off. |
 | `protectionMode` | `strict` (default) prioritizes preserving changed names. `smart` gives more weight to client-reported automatic names. `status-only` limits automatic updates to progress. `manual` disables automatic changes. |
+| `projectAliases` | Up to 100 shared rules. Each alias must have 1–32 characters and cannot contain a middle dot, line break, slash or backslash. |
+| `learnPreferences` | Off by default. Learn from title length and style changes locally. Suggestions require your approval and a settings save. |
 
 When loading a v1 configuration, the tool treats the old defaults of 22 and 28 as 60 and preserves other valid custom values. DeepSeek Harness also enforces a client limit of 80 UTF-8 bytes by default. For example, `⏸️` counts as one grapheme cluster and takes six bytes.
 
@@ -149,6 +166,8 @@ agent-title-sync config --max-title-chars 60
 agent-title-sync config --progress-mode detailed --stall-minutes 30
 agent-title-sync list --attention attention
 agent-title-sync list --attention stalled
+agent-title-sync list --duplicates [--agent AGENT]
+agent-title-sync history <agent> <sessionId> [--variant VARIANT] [--before-id ID]
 agent-title-sync config --agent codex --length short --title-style action --style plain --position suffix --protection strict
 agent-title-sync config --agent codex --length inherit
 agent-title-sync lock <agent> <sessionId> <true|false|full>
@@ -182,7 +201,7 @@ Batch writes save a snapshot under `~/.agent-title-sync/backups/`. Use the conso
 
 ---
 
-## MCP Integration (8 Tools)
+## MCP Integration (9 Tools)
 
 Register the stdio MCP server in your client config (or via `magpie library mcp add agent-titles --local -- node --no-warnings ~/.agent-title-sync/run.mjs mcp`):
 
@@ -200,10 +219,11 @@ Register the stdio MCP server in your client config (or via `magpie library mcp 
 | Tool | Usage |
 | :--- | :--- |
 | `title_status` | Inspect public configuration, hook health and `syncHealth`. Optional `testLlm` and `includeLogs`. |
-| `title_list` | Filter with `agent`, `status` and `query`. The `attention` field overrides `status`. Set it to `attention` for all outstanding tasks, or `permission`, `waiting`, `review`, `error` or `stalled` for one category. Use `limit` and `offset` for pagination or `includeInternal` to show subtasks. |
+| `title_list` | Filter with `agent`, `status` and `query`. Set `duplicates=true` to see only duplicate titles. The `attention` field overrides `status`. Set it to `attention` for all outstanding tasks, or `permission`, `waiting`, `review`, `error` or `stalled` for one category. Use `limit` and `offset` for pagination or `includeInternal` to show subtasks. |
+| `title_history` | Read a session's title history with `agent` and `sessionId`. For WorkBuddy, pass the `variant` from `title_list`. If more results are available, use the last item's `id` as `beforeId`. Confirm individual restores in the Web Console. |
 | `title_rename` | Change the title or progress manually, or use `regenerate: true` for AI regeneration. |
 | `title_lock` | Set `locked: true` to lock the text. Add `fullyLocked: true` to freeze progress too. Set `locked: false` to unlock. |
-| `title_config` | Read or update settings, including global `stallMinutes`. Specify `agent` for `progressMode`, style and protection overrides or use `inherit` to reset them. Codex also accepts `desktopSync` and `reconcile`. |
+| `title_config` | Read or update global `stallMinutes`, `projectAliases` and `learnPreferences`. Sending `projectAliases` replaces all aliases with the supplied list of `project` and `alias` pairs. An empty list clears them. Preference learning defaults to off. Specify `agent` for `progressMode`, style and protection overrides or use `inherit` to reset them. Codex also accepts `desktopSync` and `reconcile`. |
 | `title_hooks` | Check, install or uninstall a client's hooks. |
 | `title_backfill` | Choose `backfill` (default), `outdated` (eligible outdated titles only), `restyle` or `reconcile` in `mode`. Preview by default. Apply to selected sessions with a `sessionIds` array and `dryRun: false`. |
 | `title_open_ui` | Launch the local Web Console. |

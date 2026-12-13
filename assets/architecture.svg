@@ -79,7 +79,7 @@
   <text x="692" y="104" class="mono" fill="#a78bfa" font-size="10">zh-CN / ja / ko / en 多语言</text>
 
   <rect x="676" y="130" width="224" height="86" rx="10" fill="#0f241c" stroke="#15803d" stroke-width="1"/>
-  <text x="692" y="154" class="font" fill="#bbf7d0" font-size="12.5" font-weight="700">标准 MCP Server (8 Tools)</text>
+  <text x="692" y="154" class="font" fill="#bbf7d0" font-size="12.5" font-weight="700">标准 MCP Server (9 Tools)</text>
   <text x="692" y="174" class="font" fill="#cbd5e1" font-size="11">接入 Magpie Library / 各客户端</text>
   <text x="692" y="194" class="font" fill="#86efac" font-size="10.5">在任意对话里动口查状态、改名、清洗</text>
 

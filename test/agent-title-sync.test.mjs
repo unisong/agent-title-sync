@@ -236,13 +236,14 @@ test('DSH live callbacks preserve locked text through detailed progress, approva
   async function exercise() {
     const { default: assert } = await import('node:assert/strict');
     const { default: path } = await import('node:path');
-    const { DATA_DIR, saveConfig, updateConfig, getSessionRecord } = await import('./src/config.mjs');
+    const { DATA_DIR, saveConfig, updateConfig, getSessionRecord, listTitleHistory, getPreferenceStats } = await import('./src/config.mjs');
     const { PROGRESS_INTERVAL } = await import('./src/progress.mjs');
     const { apply } = await import('./dsh-plugin/index.mjs');
     assert.equal(path.dirname(DATA_DIR), process.env.USERPROFILE);
     let calls = 0;
     globalThis.fetch = async () => { calls++; throw new Error('Unexpected model call'); };
-    saveConfig({ agents: { dsh: { progressMode: 'detailed' } }, llm: { enabled: true, baseUrl: 'https://mock.invalid', apiKey: '' } });
+    saveConfig({ agents: { dsh: { progressMode: 'detailed' } }, learnPreferences: true,
+      llm: { enabled: true, baseUrl: 'https://mock.invalid', apiKey: '' } });
     const log = [];
     let logReads = 0;
     const session = { id: 'live-test', get log() { logReads++; return log; } };
@@ -261,6 +262,7 @@ test('DSH live callbacks preserve locked text through detailed progress, approva
       on(name, listener) { assert.equal(name, 'session/event'); callback = listener; },
     });
     const record = () => getSessionRecord('dsh', session.id);
+    const history = () => listTitleHistory('dsh', session.id);
     const emit = (type, data) => {
       const event = { seq: log.length, time: now, type, data };
       log.push(event);
@@ -300,6 +302,13 @@ test('DSH live callbacks preserve locked text through detailed progress, approva
     assert.equal(record().coreTitle, core);
     assert.equal(record().progress, undefined);
     assert.equal(calls, 0);
+    assert.deepEqual(history().map(entry => [entry.source, entry.coreTitle]), [['lock', core], ['manual', core]]);
+    title = '用户改名  ' + '长'.repeat(28);
+    emit('user/message', { source: { kind: 'user' }, content: '继续执行测试' });
+    assert.equal(history()[0].source, 'external');
+    assert.equal(history()[0].coreTitle, title);
+    assert.equal(record().locked, true);
+    assert.equal(calls, 0);
     updateConfig({ llm: { maxTitleChars: 60 } });
     globalThis.fetch = async () => {
       calls++;
@@ -321,6 +330,39 @@ test('DSH live callbacks preserve locked text through detailed progress, approva
     assert.equal(record().statusDetail, 'permission');
     emit('approval/decided', { id: 'approve' });
     assert.equal(title, '⏳ 集成测试');
+    assert.equal(history()[0].source, 'model');
+    assert.equal(history().length, 2);
+    session.header = { cwd: 'C:/Work/Atlas/sub' };
+    let sent;
+    const summaries = { short: '查超时', standard: '修复请求超时', detailed: '修复请求超时和断线重试' };
+    globalThis.fetch = async (url, options) => {
+      sent = options.body;
+      const content = JSON.stringify({ keyword: 'Atlas', summaries, state: 'done', keepTitle: false });
+      return Response.json({ choices: [{ message: { content } }] });
+    };
+    for (const alias of ['本机简称', '超过字节限制'.repeat(5)]) {
+      updateConfig({ titleStyle: 'keywords', projectAliases: [{ project: 'c:/work/atlas', alias }] });
+      sessions.clear();
+      log.length = 0;
+      title = '';
+      session.id = 'alias-' + alias.length;
+      sessions.set(session.id, session);
+      emit('user/message', { source: { kind: 'user' }, content: '修复 Atlas 超时' });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(!sent.includes(alias) && !sent.includes('C:/Work'));
+      const label = alias === '本机简称' ? alias : 'Atlas';
+      assert.equal(title, '⏳ ' + label + ' · ' + summaries.standard);
+      for (const [level, summary] of Object.entries(summaries)) assert.equal(record().titles[level], 'Atlas · ' + summary);
+      assert.equal(history()[0].coreTitle, label + ' · ' + summaries.standard);
+      sent = '';
+      emit('user/message', { source: { kind: 'user' }, content: '继续排查连接池' });
+      emit('user/message', { source: { kind: 'user' }, content: '再检查一次' });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(sent.includes('Atlas · ' + summaries.standard));
+      assert.ok(!sent.includes(alias));
+      assert.equal(history().length, 2);
+    }
+    assert.equal(getPreferenceStats().samples, 0);
   }
   execFileSync(process.execPath, ['--no-warnings', '--input-type=module', '--eval', `await (${exercise.toString()})()`], {
     cwd: REPO_ROOT, env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 5000, windowsHide: true,

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { initializeTitleHistory, recordTitleChange, readTitleHistory, readPreferenceStats } from './title-history.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -99,6 +100,8 @@ export function defaultConfig() {
     enabled: true,
     progressMode: 'basic',
     stallMinutes: 30,
+    projectAliases: [],
+    learnPreferences: false,
     titleLength: 'standard',
     titleStyle: 'topic',
     protectionMode: 'strict',
@@ -155,6 +158,36 @@ export function normalizeModelId(model, aliases = null) {
   return trimmed;
 }
 
+export function projectKey(value) {
+  if (typeof value !== 'string' || /[\p{Cc}\u2028\u2029]/u.test(value)) return '';
+  const project = value.trim().replaceAll('\\', '/').replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\/(?=[a-z]:\/)/i, '');
+  if (!project || project === '.' || project === '..') return '';
+  if (/^[a-z]:\//i.test(project) || /^\/\/[^/]+\/[^/]+/.test(project)) {
+    const normalized = path.win32.normalize(project).replaceAll('\\', '/').toLowerCase();
+    return /^[a-z]:\/$/.test(normalized) ? normalized : normalized.replace(/\/$/, '');
+  }
+  if (value.trim().startsWith('/') && !project.startsWith('//')) return path.posix.normalize(project).replace(/\/$/, '') || '/';
+  return /[/:]/.test(project) ? '' : project.toLowerCase();
+}
+
+export function validateProjectAliases(entries) {
+  if (!Array.isArray(entries) || entries.length > 100) throw new Error('项目简称应为列表，最多 100 条');
+  const seen = new Set();
+  return entries.map((entry, index) => {
+    const key = projectKey(entry?.project);
+    if (!key || Array.from(entry.project.trim()).length > 512) {
+      throw new Error(`第 ${index + 1} 条请填写项目名或绝对目录，最多 512 字`);
+    }
+    if (seen.has(key)) throw new Error(`第 ${index + 1} 条项目名或目录重复`);
+    seen.add(key);
+    if (typeof entry.alias !== 'string' || !entry.alias.trim() || Array.from(entry.alias.trim()).length > 32 ||
+        /[\p{Cc}\u2028\u2029·/\\]/u.test(entry.alias)) {
+      throw new Error(`第 ${index + 1} 条简称限 1–32 字，不能包含换行、斜杠、反斜杠或中点`);
+    }
+    return { project: entry.project.trim(), alias: entry.alias.trim() };
+  });
+}
+
 function deepMerge(base, patch) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return base;
   const out = { ...base };
@@ -178,6 +211,8 @@ export function loadConfig() {
   try {
     const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
     const merged = deepMerge(base, raw);
+    merged.learnPreferences = merged.learnPreferences === true;
+    try { merged.projectAliases = validateProjectAliases(merged.projectAliases); } catch { merged.projectAliases = []; }
     const limit = Number(merged.llm.maxTitleChars);
     const legacyDefault = (raw.version ?? 1) < 2 && LEGACY_TITLE_DEFAULTS.includes(limit);
     merged.llm.maxTitleChars = legacyDefault || !Number.isInteger(limit) || limit < MIN_TITLE_CHARS || limit > MAX_TITLE_CHARS
@@ -199,6 +234,8 @@ export function saveConfig(cfg) {
   const base = defaultConfig();
   const merged = deepMerge(base, cfg);
   merged.version = base.version;
+  if (typeof merged.learnPreferences !== 'boolean') throw new Error('命名偏好学习开关须为布尔值');
+  merged.projectAliases = validateProjectAliases(merged.projectAliases);
   if (!Number.isInteger(merged.stallMinutes) || (merged.stallMinutes !== 0 && (merged.stallMinutes < 5 || merged.stallMinutes > 1440))) {
     throw new Error('疑似停滞时间须为 5–1440 之间的整数，设为 0 可关闭');
   }
@@ -243,7 +280,7 @@ function withState(operation, write = false) {
   const db = new DatabaseSync(STATE_DB_PATH);
   try {
     db.exec('PRAGMA busy_timeout = 3500');
-    const initialize = !db.prepare('PRAGMA user_version').get().user_version;
+    const initialize = db.prepare('PRAGMA user_version').get().user_version < 2;
     if (initialize || write) db.exec('BEGIN IMMEDIATE');
     if (initialize && !db.prepare('PRAGMA user_version').get().user_version) {
       db.exec('CREATE TABLE IF NOT EXISTS sessions (key TEXT PRIMARY KEY, record TEXT NOT NULL)');
@@ -253,7 +290,10 @@ function withState(operation, write = false) {
         const insert = db.prepare('INSERT OR IGNORE INTO sessions VALUES (?, ?)');
         for (const [key, record] of Object.entries(legacy.sessions)) insert.run(key, JSON.stringify(record));
       }
-      db.exec('PRAGMA user_version = 1');
+    }
+    if (initialize && db.prepare('PRAGMA user_version').get().user_version < 2) {
+      initializeTitleHistory(db);
+      db.exec('PRAGMA user_version = 2');
     }
     const result = operation(db);
     if (initialize || write) db.exec('COMMIT');
@@ -283,7 +323,7 @@ export function getSessionRecord(agent, sessionId) {
   return withState(db => JSON.parse(db.prepare('SELECT record FROM sessions WHERE key = ?').get(sessionKey(agent, sessionId))?.record ?? 'null'));
 }
 
-export function upsertSessionRecord(agent, sessionId, patch, expectedEventId, { replace = false } = {}) {
+export function upsertSessionRecord(agent, sessionId, patch, expectedEventId, { replace = false, history } = {}) {
   return withState(db => {
     const key = sessionKey(agent, sessionId);
     const record = db.prepare('SELECT record FROM sessions WHERE key = ?').get(key);
@@ -293,8 +333,30 @@ export function upsertSessionRecord(agent, sessionId, patch, expectedEventId, { 
     if (expectedEventId !== undefined && (previous.eventId ?? null) !== expectedEventId) return null;
     const next = { ...(replace ? {} : previous), ...patch, agent, sessionId, updatedAt: Date.now() };
     db.prepare('INSERT OR REPLACE INTO sessions VALUES (?, ?)').run(key, JSON.stringify(next));
+    if (history) recordTitleChange(db, key, previous, next, history);
     return next;
   }, true);
+}
+
+export function listTitleHistory(agent, sessionId, { limit = 50, beforeId, variant, oldest } = {}) {
+  return withState(db => readTitleHistory(db, sessionKey(agent, sessionId), { limit, beforeId, variant, oldest }));
+}
+
+export function getTitleHistoryEntry(agent, sessionId, id, { variant } = {}) {
+  if (!Number.isSafeInteger(id) || id < 1) return null;
+  return withState(db => readTitleHistory(db, sessionKey(agent, sessionId), { id, variant })[0] ?? null);
+}
+
+export function getPreferenceStats() {
+  return withState(readPreferenceStats);
+}
+
+export function clearPreferenceStats(value) {
+  if (value === undefined) return withState(db => db.prepare('DELETE FROM preference_samples').run().changes, true);
+  const fields = { short: 'shorter', detailed: 'longer', keywords: 'keyword', action: 'action', question: 'question' };
+  if (typeof value !== 'string' || !Object.hasOwn(fields, value)) throw new Error('无效的偏好类型');
+  const field = fields[value];
+  return withState(db => db.prepare(`UPDATE preference_samples SET ${field} = 0 WHERE ${field} = 1`).run().changes, true);
 }
 
 export function claimReconciliation(now, interval) {

@@ -12,6 +12,7 @@ import {
 } from './config.mjs';
 import {
   listAllSessions,
+  getSessionHistory,
   getDesktopSync,
   renameSession,
   lockSession,
@@ -65,10 +66,30 @@ const TOOLS = [
           description: '按任务状态筛选，默认 all',
         },
         attention: { type: 'string', enum: ['attention', ...ATTENTION_TYPES], description: '只看需要处理的会话，按原因精确筛选，优先于 status' },
+        duplicates: { type: 'boolean', description: '只看同一工作目录内的同名会话，默认 false' },
         query: { type: 'string', description: '按标题关键词、目录路径或会话 ID 过滤' },
         limit: { type: 'integer', minimum: 1, maximum: 100, description: '返回最大条数，默认 25' },
         offset: { type: 'integer', minimum: 0, description: '跳过的匹配条数，默认 0' },
         includeInternal: { type: 'boolean', description: '包含内部会话，默认 false' },
+      },
+    },
+  },
+  {
+    name: 'title_history',
+    description: '只读查看指定会话的标题历史、来源和锁定状态。恢复标题请在 Web 管理台确认。',
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: 'object',
+      required: ['agent', 'sessionId'],
+      additionalProperties: false,
+      properties: {
+        agent: { type: 'string', enum: SUPPORTED_AGENTS },
+        sessionId: { type: 'string', minLength: 1 },
+        variant: { type: 'string', description: 'WorkBuddy 系列客户端使用 title_list 返回的 variant' },
+        beforeId: {
+          oneOf: [{ type: 'integer', minimum: 1 }, { type: 'string', pattern: '^legacy-[a-f0-9]{24}$' }],
+          description: 'hasMore 为 true 时传入上一页最后一条记录的 id',
+        },
       },
     },
   },
@@ -126,6 +147,17 @@ const TOOLS = [
         llmEnabled: { type: 'boolean', description: '是否启用 LLM 总结' },
         maxTitleChars: { type: 'integer', minimum: MIN_TITLE_CHARS, maximum: MAX_TITLE_CHARS, description: '全局标题总字数上限，包含进度标记和空格' },
         stallMinutes: { type: 'integer', minimum: 0, maximum: 1440, description: '疑似停滞提醒，5–1440 分钟，0 关闭' },
+        projectAliases: {
+          type: 'array', maxItems: 100, description: '替换全局项目简称列表，传空数组可清空。支持项目名或绝对目录。',
+          items: {
+            type: 'object', required: ['project', 'alias'], additionalProperties: false,
+            properties: {
+              project: { type: 'string', minLength: 1, maxLength: 512 },
+              alias: { type: 'string', minLength: 1, maxLength: 32 },
+            },
+          },
+        },
+        learnPreferences: { type: 'boolean', description: '在本地统计手动改名偏好，默认关闭，仅在用户同意时启用' },
         customInstruction: { type: 'string', description: '追加到标题总结的系统偏好' },
         agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '配合 agentEnabled/autoRename/statusPrefix 单独配置某个 Agent' },
         agentEnabled: { type: 'boolean' },
@@ -200,6 +232,7 @@ async function executeTool(name, args = {}) {
         agent: args.agent || 'all',
         status: args.status || 'all',
         attention: args.attention,
+        duplicates: args.duplicates === true,
         query: args.query || '',
         limit: Number(args.limit || 25),
         offset: Number(args.offset || 0),
@@ -208,6 +241,12 @@ async function executeTool(name, args = {}) {
       const desktopSync = args.agent === 'codex' && sessions.some(session => session.id === args.query)
         ? await getDesktopSync(args.query) : undefined;
       return { count: sessions.length, sessions, desktopSync };
+    }
+    case 'title_history': {
+      if (Object.keys(args).some(field => !['agent', 'sessionId', 'variant', 'beforeId'].includes(field))) {
+        throw new Error('title_history 仅供查询，恢复标题请在 Web 管理台确认');
+      }
+      return await getSessionHistory(args.agent, args.sessionId, { variant: args.variant, beforeId: args.beforeId });
     }
     case 'title_rename': {
       if (args.regenerate) {
@@ -227,6 +266,8 @@ async function executeTool(name, args = {}) {
       const patch = {};
       if (args.enabled !== undefined) patch.enabled = Boolean(args.enabled);
       if (args.stallMinutes !== undefined) patch.stallMinutes = args.stallMinutes;
+      if (args.projectAliases !== undefined) patch.projectAliases = args.projectAliases;
+      if (args.learnPreferences !== undefined) patch.learnPreferences = args.learnPreferences;
       const options = {};
       for (const field of Object.keys(STYLE_OPTIONS)) {
         if (args[field] !== undefined) options[field] = args.agent && args[field] === 'inherit' ? null : args[field];

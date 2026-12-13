@@ -2,11 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { RUNTIME_DIR, atomicWriteJson, forAgent, loadConfig } from './config.mjs';
-import { generatedDisplay } from './engine.mjs';
+import { generatedDisplay } from './naming.mjs';
 import { compatiblePreviewRule } from './llm.mjs';
 
 const file = path.join(RUNTIME_DIR, 'title-previews.json');
-const fields = ['agent', 'sessionId', 'variant', 'oldTitle', 'expectedTitle', 'eventId', 'status', 'statusDetail',
+const fields = ['agent', 'sessionId', 'variant', 'oldTitle', 'expectedTitle', 'eventId', 'status', 'statusDetail', 'promptFallback',
   'titleRule', 'titleLimit', 'titleLanguage', 'titleStyle', 'titleSource', 'titles', 'coreTitle', 'newTitle', 'source', 'ok', 'skipped', 'error', 'lastError'];
 
 export function previewKey(item) {
@@ -31,6 +31,20 @@ function readStore() {
   return data;
 }
 
+export function matchingPreviewCandidates() {
+  let saved;
+  return (row, cfg) => {
+    if (!saved) {
+      try { saved = new Map(readStore().items.map(item => [previewKey(item), item])); }
+      catch { saved = new Map(); }
+    }
+    const latest = saved.get(previewKey({ ...row, sessionId: row.id }));
+    const item = latest?.priorSuccess && compatiblePreviewRule(latest.priorSuccess, cfg) ? latest.priorSuccess : latest;
+    if (writable(item) && item.oldTitle === row.title && item.eventId === row.eventId &&
+        compatiblePreviewRule(item, cfg)) return item.titles;
+  };
+}
+
 function reconcileCandidate(row, entry, config) {
   if (!entry) return { ...row, pending: true };
   const scoped = forAgent(config, row.agent);
@@ -41,9 +55,9 @@ function reconcileCandidate(row, entry, config) {
   if (!same) {
     return { ...row, candidateId: saved.candidateId, newTitle: saved.newTitle, skipped: true, stale: true, error: '名称、状态或规则已变，需重新生成' };
   }
-  const item = { ...saved, titleRule: row.titleRule, titleLimit: row.titleLimit, transcriptPath: row.transcriptPath };
+  const item = { ...saved, titleRule: row.titleRule, titleLimit: row.titleLimit, transcriptPath: row.transcriptPath, cwd: row.cwd };
   if (!writable(saved)) return item;
-  const display = generatedDisplay(saved.titles, scoped, saved.agent, saved.statusDetail || saved.status);
+  const display = generatedDisplay(saved.titles, scoped, saved.agent, saved.statusDetail || saved.status, row.cwd);
   if (display.error) return { ...item, ok: false, error: display.error };
   return { ...item, ...display };
 }
@@ -83,7 +97,8 @@ export function openTitlePreviews() {
     current.set(key, result);
     dirty = true;
     const { priorSuccess, ...visible } = retained || result;
-    return { ...visible, transcriptPath: item.transcriptPath ?? row.transcriptPath };
+    return { ...visible, aliasOriginal: retained ? retained.aliasOriginal : item.aliasOriginal,
+      transcriptPath: item.transcriptPath ?? row.transcriptPath, cwd: item.cwd ?? row.cwd };
   }
   function unchanged(items) {
     return items.every(item => current.get(previewKey(item))?.candidateId === item.candidateId);

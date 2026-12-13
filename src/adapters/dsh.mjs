@@ -172,11 +172,14 @@ export function parseDshSessionFile(filePath, { activityIds } = {}) {
     }
   }
 
+  const promptTitle = userMessages[0]?.slice(0, 60) || '';
+  const rawTitle = latestTitle?.title || promptTitle;
   return {
     sessionId,
     cwd,
-    rawTitle: latestTitle?.title || (userMessages[0] ? userMessages[0].slice(0, 60) : ''),
+    rawTitle,
     titleSource: dshTitleSource(latestTitle),
+    promptFallback: Boolean(rawTitle && (rawTitle === promptTitle || rawTitle === userMessages[0])),
     maxSeq,
     lastTurnEvent,
     lastTurnReason,
@@ -226,6 +229,7 @@ export async function listSessions({ limit = 30, activityIds } = {}) {
         id: parsed.sessionId,
         title: parsed.rawTitle,
         titleSource: parsed.titleSource,
+        promptFallback: parsed.promptFallback,
         coreTitle,
         status,
         cwd: parsed.cwd,
@@ -258,6 +262,7 @@ export async function readContext(sessionId, hint = {}) {
     sessionId: parsed.sessionId,
     rawTitle: parsed.rawTitle,
     titleSource: parsed.titleSource,
+    promptFallback: parsed.promptFallback,
     userMessages,
     assistantMessage: parsed.lastAssistant,
     turnError: Boolean(parsed.lastTurnEvent === 'turn/end' && /error|abort|cancel|fail|max/i.test(parsed.lastTurnReason || '')),

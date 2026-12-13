@@ -46,13 +46,22 @@ function transcript(name, entries) {
 }
 
 test('Codex protects a title-only legacy row and supports index-only lookups', async () => {
-  database.exec(`CREATE TABLE threads (id TEXT, title TEXT, updated_at INTEGER, first_user_message TEXT);
-    INSERT INTO threads VALUES ('legacy', 'Project Atlas', 123, 'first prompt'), ('echo', 'query', 122, 'query')`);
+  database.exec(`CREATE TABLE threads (id TEXT, title TEXT, updated_at INTEGER, first_user_message TEXT, cwd TEXT);
+    INSERT INTO threads VALUES ('legacy', 'Project Atlas', 123, 'first prompt', '\\\\?\\C:\\Atlas'), ('echo', 'query', 122, 'query', '')`);
   const live = codex.readTitle('legacy');
+  assert.equal(live.cwd, 'C:\\Atlas');
   assert.equal(live.titleSource, 'unknown');
+  assert.equal(live.promptFallback, false);
   assert.equal(resolveTitleProtection(null, live).locked, true);
   assert.equal((await codex.readContext('legacy')).rawTitle, 'Project Atlas');
-  assert.equal((await codex.listSessions({ id: 'echo', limit: 1 }))[0].titleSource, 'automatic');
+  const [echo] = await codex.listSessions({ id: 'echo', limit: 1 });
+  assert.equal(echo.titleSource, 'automatic');
+  assert.equal(echo.promptFallback, true);
+  assert.equal(codex.readTitle('echo').promptFallback, true);
+  assert.equal((await codex.readContext('echo')).promptFallback, true);
+  assert.equal((await codex.writeTitle('echo', 'query')).ok, true);
+  assert.equal(codex.readTitle('echo').titleSource, 'prompt');
+  assert.equal(codex.readTitle('echo').promptFallback, true);
   assert.equal((await codex.listSessions({ limit: 0 })).length, 2);
   assert.equal((await codex.writeTitle('index-only', 'Only index')).ok, true);
   assert.equal(codex.readTitle('index-only').rawTitle, 'Only index');

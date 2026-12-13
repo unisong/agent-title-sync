@@ -44,6 +44,59 @@ test('version endpoint reports the running build and the current local sources',
   assert.deepEqual(disk, running);
 });
 
+test('same-project duplicates use saved candidates across pages and recheck before applying or restoring', async context => {
+  const settings = config.loadConfig();
+  const adapter = ADAPTERS.codex;
+  context.after(() => { ADAPTERS.codex = adapter; config.saveConfig(settings); });
+  const { openTitlePreviews } = await import('../src/web-previews.mjs');
+  const { titleRuleId } = await import('../src/llm.mjs');
+  const cwd = 'F:/Project';
+  const rows = [
+    { id: 'dupe-first', cwd, title: '✅ Atlas' }, { id: 'dupe-manual', cwd: 'f:\\project\\', title: '⏸️ ATLAS' },
+    { id: 'dupe-other', cwd: 'F:/Other', title: '✅ Atlas' }, { id: 'dupe-taken', cwd, title: '暂未占用' },
+  ].map((row, index) => ({ agent: 'codex', updatedAt: 10 - index, ...row }));
+  for (const row of rows.slice(0, 3)) {
+    const coreTitle = row.title.split(' ')[1];
+    config.upsertSessionRecord('codex', row.id, { lastWrittenTitle: row.title, lastWrittenCore: coreTitle,
+      coreTitle, status: row.id === 'dupe-manual' ? 'waiting' : 'done', eventId: row.id, locked: row.id === 'dupe-manual' });
+  }
+  const target = { agent: 'codex', sessionId: rows[0].id };
+  const original = rows[0].title;
+  const suggestion = 'Atlas 处理库存更新';
+  const cache = openTitlePreviews();
+  cache.save(target, { ...target, ok: true, eventId: target.sessionId, oldTitle: original, titleRule: titleRuleId(settings),
+    titles: { standard: suggestion }, newTitle: '✅ ' + suggestion });
+  cache.flush();
+  let offline = false;
+  ADAPTERS.codex = {
+    listSessions: async () => rows,
+    readTitle: async id => ({ offline, rawTitle: rows.find(row => row.id === id).title }),
+    writeTitle: async (id, title) => { rows.find(row => row.id === id).title = title; return { ok: true }; },
+  };
+  const first = await api('sessions?agent=codex&duplicates=true&limit=1');
+  assert.equal(first.duplicateCount, 2);
+  assert.equal(first.sessions[0].duplicateSuggestion, suggestion);
+  const last = await api('sessions?agent=codex&duplicates=true&offset=1');
+  assert.equal(last.sessions.length, 1);
+  assert.equal(last.sessions[0].duplicateSuggestion, undefined);
+  const change = { ...target, scope: 'codex', expectedTitle: original, eventId: target.sessionId, coreTitle: suggestion };
+  assert.equal((await api('duplicates/apply', { ...change, coreTitle: '伪造' })).ok, false);
+  rows[3].title = suggestion;
+  assert.equal((await api('duplicates/apply', change)).ok, false);
+  rows[3].title = '未占用';
+  assert.equal((await api('duplicates/apply', change)).locked, true);
+  assert.equal((await api('sessions?agent=codex&duplicates=true')).duplicateCount, 0);
+  const history = await api('history', target);
+  assert.deepEqual(history.items.map(item => item.source), ['duplicate', 'tool']);
+  const restore = { ...target, id: history.items[1].id, eventId: history.eventId, expectedTitle: history.currentTitle };
+  offline = true;
+  assert.ok((await api('history', target)).items.every(item => !item.restorable));
+  offline = false;
+  assert.equal((await api('history/restore', restore)).title, original);
+  assert.equal((await api('history/restore', restore)).ok, false);
+  assert.equal(rows[1].title, '⏸️ ATLAS');
+});
+
 test('only legacy default title limits migrate to 60 and explicit settings survive a reload', async context => {
   const original = config.loadConfig();
   context.after(() => config.saveConfig(original));
@@ -506,4 +559,54 @@ test('outdated apply never generates pending rows beside cached previews and pre
   assert.equal(names.get('pending'), '✅ 新会话');
   assert.deepEqual((await scan()).items.map(row => row.sessionId), ['pending']);
   assert.equal(model.calls, 2);
+});
+
+test('project alias previews validate rules and fall back to the original when an alias is too long', async context => {
+  const original = config.loadConfig();
+  context.after(() => config.saveConfig(original));
+  const settings = config.defaultConfig();
+  settings.titleStyle = 'keywords';
+  const aliases = [{ project: '数据库', alias: 'DB' }, { project: 'F:/AI/atlas', alias: '商城' }];
+  const preview = projectAliases => api('style-preview', { config: { ...settings, projectAliases }, agent: 'all' });
+  const valid = await preview(aliases);
+  assert.match(valid.rows[0].title, /DB · 修复连接池超时/);
+  assert.match(valid.aliasExamples[1], /商城 · 修复连接池超时/);
+  assert.match((await preview([...aliases, { project: 'f:\\ai\\ATLAS', alias: '重复' }])).aliasError, /重复/);
+  assert.match((await preview([{ project: './app', alias: '示例' }])).aliasError, /绝对目录/);
+  settings.llm.maxTitleChars = 18;
+  assert.equal((await preview([{ project: '数据库', alias: '字'.repeat(24) }])).rows[0].title, (await preview([])).rows[0].title);
+  assert.deepEqual(config.loadConfig(), original);
+  assert.deepEqual((await api('config', { projectAliases: aliases })).config.projectAliases, aliases);
+  assert.deepEqual((await api('config', { projectAliases: [] })).config.projectAliases, []);
+});
+
+test('preferences need opt-in and three manual renames, and clearing statistics leaves history and settings intact', async context => {
+  const ids = ['prefs-off', 'prefs-one', 'prefs-two', 'prefs-three'];
+  const { model } = mockOutdated(context, ids.map(id => [id, '✅ 研究部署和配置自动同步工具的详细过程']));
+  const rename = sessionId => api('sessions/rename', { agent: 'codex', sessionId, title: '修复同步' });
+  await api('config', { learnPreferences: false, titleLength: 'standard', titleStyle: 'topic' });
+  assert.ok((await rename(ids[0])).ok);
+  assert.equal((await api('preferences')).stats.samples, 0);
+  const enabled = await api('config', { learnPreferences: true });
+  for (const id of ids.slice(1, 3)) assert.ok((await rename(id)).ok);
+  assert.deepEqual((await api('preferences')).suggestions, []);
+  assert.ok((await rename(ids[3])).ok);
+  const result = await api('preferences');
+  assert.equal(result.stats.samples, 3);
+  assert.deepEqual(result.suggestions.map(item => item.value), ['short', 'action']);
+  const history = config.listTitleHistory('codex', ids[3]);
+  assert.equal(history[0].coreTitle, '修复同步');
+  await api('preferences/clear', {}, 400);
+  assert.deepEqual(await api('preferences'), result);
+  await api('preferences/clear', { confirm: true, value: 'other' }, 409);
+  const remaining = await api('preferences/clear', { confirm: true, value: 'short' });
+  assert.deepEqual(remaining.suggestions.map(item => item.value), ['action']);
+  assert.equal(remaining.stats.samples, 3);
+  assert.equal(remaining.stats.shorter, 0);
+  assert.equal(remaining.stats.action, 3);
+  assert.equal((await api('preferences/clear', { confirm: true })).stats.samples, 0);
+  assert.deepEqual((await api('preferences')).suggestions, []);
+  assert.deepEqual(config.listTitleHistory('codex', ids[3]), history);
+  assert.deepEqual(await api('config'), enabled);
+  assert.equal(model.calls, 0);
 });

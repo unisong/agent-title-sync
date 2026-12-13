@@ -14,6 +14,7 @@ import {
   handleHookEvent,
   runAsyncWorker,
   listAllSessions,
+  getSessionHistory,
   renameSession,
   lockSession,
   backfillSessions,
@@ -249,12 +250,26 @@ async function main() {
       agent: flags.agent || pos[0] || 'all',
       status: flags.status || 'all',
       attention: flags.attention === true ? 'attention' : flags.attention,
+      duplicates: flags.duplicates === true || flags.duplicates === 'true',
       query: flags.query || '',
       limit: Number(flags.limit || 20),
       offset: Number(flags.offset || 0),
       includeInternal: flags['include-internal'] === true || flags['include-internal'] === 'true',
     });
     console.log(JSON.stringify(list, null, 2));
+    return;
+  }
+
+  if (cmd === 'history') {
+    const [agent, sessionId] = pos;
+    if (!SUPPORTED_AGENTS.includes(agent) || !sessionId?.trim()) throw new Error('请指定 Agent 和会话 ID');
+    if (Object.keys(flags).some(flag => !['variant', 'before-id'].includes(flag))) {
+      throw new Error('history 仅支持 --variant 和 --before-id，恢复标题请在 Web 管理台确认');
+    }
+    const cursor = flags['before-id'];
+    const beforeId = /^\d+$/.test(cursor) ? Number(cursor) : cursor;
+    const history = await getSessionHistory(agent, sessionId, { variant: flags.variant, beforeId });
+    console.log(JSON.stringify(history, null, 2));
     return;
   }
 
@@ -353,8 +368,9 @@ async function main() {
   status [--test-llm]                       查看全局状态、各 Agent 钩子健康度与连通性
   test-llm                                  测试摘要模型连通性与防跑偏效果
   hooks <status|install|uninstall> [agent]  安全查看/挂载/卸载钩子（不触碰其他已有钩子）
-  list [--agent <ag>] [--status <st>] [--limit N] [--offset N] [--include-internal]
+  list [--agent <ag>] [--status <st>] [--query TEXT] [--limit N] [--offset N] [--include-internal] [--duplicates]
        [--attention [attention|permission|waiting|review|error|stalled]]
+  history <agent> <id> [--variant VARIANT] [--before-id ID]  查看标题历史，恢复请在 Web 管理台确认
   rename <agent> <id> <title> [--status running|waiting|done|error|none]
   lock <agent> <id> <true|false|full>       仅锁文字、解锁或完全锁定（含状态）
   reconcile [--limit N] [--ids id1,id2] [--apply]   核对 Codex 会话状态，默认预览

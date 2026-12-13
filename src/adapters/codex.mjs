@@ -61,10 +61,10 @@ export function parseRollout(filePath, sessionId = '') {
 function titleInfo(row, indexedName) {
   const name = row?.name || indexedName;
   const rawTitle = name || row?.title || row?.first_user_message || '';
-  const prompt = rawTitle && rawTitle.trim() === row?.first_user_message?.trim();
+  const promptFallback = Boolean(rawTitle && rawTitle.trim() === row?.first_user_message?.trim());
   const needsSync = Boolean(name && (indexedName !== name || (row && !row.name)));
-  const titleSource = !rawTitle || (!name && prompt) ? 'automatic' : prompt ? 'prompt' : 'unknown';
-  return { rawTitle, titleSource, needsSync };
+  const titleSource = !rawTitle || (!name && promptFallback) ? 'automatic' : promptFallback ? 'prompt' : 'unknown';
+  return { rawTitle, titleSource, promptFallback, needsSync };
 }
 
 function internalThread(row, transcriptPath) {
@@ -101,7 +101,8 @@ export function readTitle(sessionId, hint = {}) {
   try {
     const row = db?.prepare('SELECT * FROM threads WHERE id = ?').get(sessionId);
     const info = titleInfo(row, readIndexMap().get(sessionId));
-    return { ...info, createdAt: row?.created_at_ms || row?.created_at * 1000 || 0,
+    return { ...info, cwd: stripWinLongPrefix(row?.cwd), createdAt: row?.created_at_ms || row?.created_at * 1000 || 0,
+      ...(hint.history && row?.first_user_message ? { promptTitle: row.first_user_message.trim() } : {}),
       internal: internalThread(row, hint.transcriptPath || stripWinLongPrefix(row?.rollout_path)) };
   } finally {
     db?.close();
@@ -142,9 +143,9 @@ function recentThreads({ limit, id, includeInternal = false, since = 0, lifecycl
 export async function listSessions({ limit = 30, id, sessionId, includeInternal = false } = {}) {
   const indexMap = readIndexMap();
   return recentThreads({ limit, id: id || sessionId, includeInternal }).map(row => {
-    const { rawTitle, titleSource } = titleInfo(row, indexMap.get(row.id));
+    const { rawTitle, titleSource, promptFallback } = titleInfo(row, indexMap.get(row.id));
     return {
-      agent: 'codex', id: row.id, title: rawTitle, titleSource, ...parseTitlePrefix(rawTitle),
+      agent: 'codex', id: row.id, title: rawTitle, titleSource, promptFallback, ...parseTitlePrefix(rawTitle),
       cwd: stripWinLongPrefix(row.cwd), updatedAt: Number(row.updatedMs) || 0,
       transcriptPath: row.transcriptPath, internal: row.internal,
     };
@@ -160,9 +161,9 @@ export function listLifecycle({ limit = 80, since = 0 } = {}) {
     try {
       const recent = readLifecycle(row.transcriptPath, since);
       if (!recent) continue;
-      const { rawTitle, titleSource } = titleInfo(row, indexMap.get(row.id));
+      const { rawTitle, titleSource, promptFallback } = titleInfo(row, indexMap.get(row.id));
       if (!recent.prompt && recent.firstStartedAt === recent.at) recent.prompt = cleanCodexUserText(row.first_user_message).slice(0, 500);
-      result.push({ sessionId: row.id, ...recent, rawTitle, titleSource, internal: row.internal,
+      result.push({ sessionId: row.id, ...recent, rawTitle, titleSource, promptFallback, internal: row.internal,
         transcriptPath: row.transcriptPath, cwd: stripWinLongPrefix(row.cwd) });
     } catch {}
   }

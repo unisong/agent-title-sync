@@ -13,7 +13,6 @@ import {
   runningTitle,
   extractFallbackCoreTitle,
   isGreeting,
-  selectDisplayTitle,
   titleBudget,
   statusDetail,
   heuristicInferFinalState,
@@ -21,6 +20,7 @@ import {
 import { dshActivity, dshTitleSource } from '../src/adapters/dsh.mjs';
 import { PROGRESS_INTERVAL, attentionReason, stageFields } from '../src/progress.mjs';
 import { generatedTitleFields, summarizeTitleAndState, titleRuleId } from '../src/llm.mjs';
+import { generatedDisplay, modelCurrentTitle } from '../src/naming.mjs';
 
 export const name = 'dsh-agent-title-sync';
 export const inject = ['sessions', 'sessionTitle'];
@@ -67,7 +67,11 @@ export function apply(ctx) {
     const titleSource = changed && (cfg.protectionMode === 'strict' || statusOnly) ? 'unknown' : source;
     const protection = resolveTitleProtection(record, { rawTitle, titleSource });
     if (statusOnly && source === 'automatic') protection.locked = Boolean(record.locked);
-    return { rawTitle, ...protection, preserve: protection.locked || statusOnly };
+    const own = rawTitle === record.lastWrittenTitle;
+    const external = changed && titleSource !== 'automatic';
+    const beforeCore = own ? record.lastWrittenCore : external ? protection.coreTitle : rawTitle;
+    const beforeSource = own ? 'tool' : external ? 'external' : source;
+    return { rawTitle, beforeCore, beforeSource, ...protection, preserve: protection.locked || statusOnly };
   }
 
   function displayTitle(current, core, cfg, patch) {
@@ -80,21 +84,28 @@ export function apply(ctx) {
   }
 
   function writeTitle(session, current, core, cfg, record, patch) {
-    const title = displayTitle(current, core, cfg, patch);
+    let title = displayTitle(current, core, cfg, patch);
     if (!title || ctx.sessions.get(session.id) !== session) return;
     if ((ctx.sessionTitle.get(session)?.title || '') !== current.rawTitle) return;
-    if (Buffer.byteLength(title) > byteLimit()) return;
+    if (Buffer.byteLength(title) > byteLimit()) {
+      if (!current.preserve || current.rawTitle !== core) return;
+      title = current.rawTitle;
+    }
     if (current.rawTitle !== title) ctx.sessionTitle.rename(session, title);
+    const source = patch.titles ? 'model' : current.locked && !record.locked ? 'lock'
+      : record.lastWrittenCore === core ? 'status' : 'fallback';
     return upsertSessionRecord('dsh', session.id, {
       ...patch,
       coreTitle: core,
       lastWrittenCore: core,
       lastWrittenTitle: title,
       locked: current.locked,
+      ...(patch.titles ? { aliasOriginal: patch.aliasOriginal } : current.locked && core !== record.lastWrittenCore ? { aliasOriginal: undefined } : {}),
       ...(current.locked ? { titles: undefined, titleRule: null } : {}),
       unlockedCore: undefined,
+      lastWriteAt: Date.now(),
       lastWriteError: '',
-    }, record.eventId);
+    }, record.eventId, { history: { source, beforeCore: current.beforeCore, beforeSource: current.beforeSource } });
   }
 
   async function refineInBackground(session, eventKind, record, cfg, messages) {
@@ -103,7 +114,7 @@ export function apply(ctx) {
       const llmRes = await summarizeTitleAndState({
         userMessages: messages.userMessages,
         assistantMessage: messages.lastAssistant,
-        currentTitle: record.coreTitle,
+        currentTitle: modelCurrentTitle(record, record.coreTitle),
         forceRetitle: !record.llmTitledTurn,
         eventHint: eventKind,
         titleBudget: titleBudget(cfg, 'dsh', record.statusDetail, byteLimit()),
@@ -116,8 +127,8 @@ export function apply(ctx) {
       const eligible = !current.preserve && active.llm.enabled && llmRes.source === 'llm' && titleRuleId(cfg) === titleRuleId(active);
       const status = eventKind === 'stop' && eligible ? llmRes.state : latest.status;
       const detail = latest.waitingForTool ? latest.statusDetail : statusDetail(status, messages.lastAssistant);
-      const candidate = eligible && !llmRes.keepTitle
-        ? selectDisplayTitle(llmRes.titles, active, detail, active.agents.dsh.statusPrefix !== false, byteLimit()) : '';
+      const display = eligible && !llmRes.keepTitle ? generatedDisplay(llmRes.titles, active, 'dsh', detail, latest.cwd, byteLimit()) : {};
+      const candidate = display.coreTitle;
       const accepted = eligible && (llmRes.keepTitle || Boolean(candidate));
       const core = accepted && candidate ? candidate : current.coreTitle;
       const saved = writeTitle(session, current, core, active, latest, {
@@ -125,7 +136,7 @@ export function apply(ctx) {
         progress: status === 'running' ? latest.progress : undefined,
         attentionReason: attentionReason(detail, messages.lastAssistant),
         ...(accepted ? { llmTitledTurn: latest.turnCount } : {}),
-        ...(accepted && !llmRes.keepTitle ? generatedTitleFields(llmRes, cfg) : {}),
+        ...(accepted && !llmRes.keepTitle ? { ...generatedTitleFields(llmRes, cfg), aliasOriginal: display.aliasOriginal } : {}),
       });
       appendEventLog({
         agent: 'dsh',

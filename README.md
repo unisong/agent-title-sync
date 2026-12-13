@@ -7,7 +7,7 @@
 [![Node.js >= 22.5](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-0ea5e9)](#核心特性)
 [![Agents 8+ Built-in](https://img.shields.io/badge/Agents-8%2B%20Built--in%20%7C%2015%2B%20Compatible-8b5cf6)](#支持的主流-agent-矩阵)
-[![MCP Ready](https://img.shields.io/badge/MCP-8%20Tools-10b981)](#mcp-工具与-magpie-统一接入)
+[![MCP Ready](https://img.shields.io/badge/MCP-9%20Tools-10b981)](#mcp-工具与-magpie-统一接入)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](./LICENSE)
 
 **简体中文** | [English](./README.en.md)
@@ -35,7 +35,22 @@
 4. **纯 MCP 无法全自动，重型看板壳又不回写原生侧边栏**
    - MCP 是被动工具，无法在你刚按下回车、弹出审批框或 Agent 报错中断的那一刻自动触发；外部终端看板又只管自己的界面，切回原生客户端侧边栏依然一团乱。
 
-**Agent Title Sync** 用生命周期 Hooks 或原生插件更新进度标记，后台根据对话主线调用 OpenAI 兼容模型生成标题。通过同一个本地程序提供 **MCP Server（8 工具）** 与 **按需打开的 Web 管理台**。侧栏刷新时机取决于客户端。
+**Agent Title Sync** 用生命周期 Hooks 或原生插件更新进度标记，后台根据对话主线调用 OpenAI 兼容模型生成标题。通过同一个本地程序提供 **MCP Server（9 工具）** 与 **按需打开的 Web 管理台**。侧栏刷新时机取决于客户端。
+
+## 1.4 的标题历史与命名偏好
+
+### 在「会话总览」找回旧标题、区分同名会话
+
+- 点击会话右侧的「历史」，对照当前名称和各版本的正文、时间、来源、锁定状态。选中旧标题，点「确认恢复」。只恢复这一条会话的正文，保留当前进度。「恢复后锁定正文」默认勾选，可在确认前取消。离线或完全锁定时只能查看。
+- 新版本在本机 `~/.agent-title-sync/state.sqlite` 记录正文和锁定变化。单纯切换进度不会增加版本。升级前的标题仅能从最近 500 条事件日志中找回来源可核实的部分，无法重建完整历史。要撤销整批写入，请使用「批量修复与日志」中的批次快照。
+- 勾选「仅看同名」，查看同一工作目录下正文相同的会话。比较时忽略进度标记、大小写和多余空白。工具先查本会话已有的标题候选，再查仍有效的已保存预览。点击「区分同名」对照原名和建议，选择「采用建议」「保留原名」或「手动改名」。采用建议会锁定正文，进度仍可更新。没有合适的候选时保留原名。查找同名会话不调用模型，不自动改名。
+
+### 在「规则与模型」设置简称和偏好
+
+- 在「项目简称」点「添加简称」，填写项目名或绝对目录及其简称，再点「保存配置」。例如将 `agent-title-sync` 简写为 `标题同步`，`agent-title-sync · 修复标题覆盖` 会显示为 `标题同步 · 修复标题覆盖`。原项目名仍可搜索。
+- 简称由所有客户端共用。目录规则包含子目录，多个目录匹配时优先采用最长路径。「关键词＋项目摘要」只替换左侧，其他标题按独立词匹配项目名。手动名称保持原样。更新已有自动标题时，点「预览标题重排」，核对并勾选后再写入。
+- 「命名偏好 → 在本机学习手动改名」默认关闭。启用并保存后，只统计通过本工具手动改名的变化，每个会话只计最近一次。至少 3 个会话中有三分之二呈现相同倾向时，才会建议调整「表达详略」或「命名风格」。点「采用」可先检查并编辑全局默认，点「保存配置」后才生效。
+- 关闭学习会保留已有统计。点「忘记此偏好」可删除某一条建议对应的统计，其他统计保留。点「清空学习数据」可删除全部本机偏好统计，保留标题历史、设置和学习开关。
 
 ## 1.3 的任务进度与待处理视图
 
@@ -161,19 +176,21 @@ node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
 
 | 选项 | 可选值及效果 |
 | :--- | :--- |
-| 表达详略 `titleLength` | 简短 `short`、标准 `standard`（默认）、详细 `detailed` 决定优先保留多少信息，各档没有单独的硬性字数限制。 |
+| 表达详略 `titleLength` | 简洁 `short`、标准 `standard`（默认）、详细 `detailed` 决定优先保留多少信息，各档没有单独的硬性字数限制。 |
 | 标题总字数上限 `llm.maxTitleChars` | 在「规则与模型」→「标题与进度」设置，所有客户端和三档共用。默认 60 字，可设 8–80 字。自动标题按可见字符（字素）计数，包含进度标记、分隔符和空格。手动名称保留原文。 |
 | 命名风格 `titleStyle` | 主题 `topic`、动作 `action`、提问 `question`、结果 `result`、自然表达 `natural`、关键词＋项目摘要 `keywords`、项目名 `project`。 |
-| 进度 `prefixStyle`、`prefixPosition` | 表情 `emoji`、简洁符号 `plain`、中文标签 `bracket`、专注 `focus`（完成后隐藏状态标记）、隐藏 `off` 或自定义 `custom`（单项留空可隐藏）。位置为标题前 `prefix` 或标题后 `suffix`。 |
+| 进度样式 `prefixStyle`、进度位置 `prefixPosition` | 表情符号 `emoji`、简洁符号 `plain`、中文标签 `bracket`、专注模式 `focus`（完成后隐藏状态标记）、隐藏进度 `off` 或自定义 `custom`（单项留空可隐藏）。位置为标题前 `prefix` 或标题后 `suffix`。 |
 | 进度详略 `progressMode` | 基础 `basic`（默认）、阶段 `stage` 或详细 `detailed`。可按客户端覆盖。隐藏进度或将进行中标记留空时，侧栏不显示阶段和步数。 |
 | 疑似停滞提醒 `stallMinutes` | 全局设置，默认 30 分钟。可设为 5–1440 的整数，填 `0` 关闭提醒。 |
-| 名称保护 `protectionMode` | 严格 `strict`（默认）优先保留已有改名。智能 `smart` 更信任客户端标明的自动名称。`status-only` 只自动更新进度，`manual` 停止自动修改。 |
+| 名称保护 `protectionMode` | 严格保护 `strict`（默认）优先保留已有改名。智能识别 `smart` 更信任客户端标明的自动名称。只更新进度 `status-only` 保留正文，仅手动修改 `manual` 停止自动修改。 |
+| 项目简称 `projectAliases` | 全局共用，最多 100 条。简称限 1–32 字，不能包含中点、换行、斜杠或反斜杠。 |
+| 在本机学习手动改名 `learnPreferences` | 默认关闭。开启后收集表达详略和写法统计，建议须确认并保存。 |
 
 读取 v1 配置时，旧版内置的 22 和 28 会按 60 处理，其他有效的自定义值保留。可用 `agent-title-sync config --max-title-chars 60` 设置全局上限。DeepSeek Harness 还受客户端的 UTF-8 字节上限约束，默认 80 字节。例如 `⏸️` 算 1 个字素，占 6 字节。
 
 「关键词＋项目摘要」左侧只放一个可辨识的项目名、产品名或主题，右侧简述具体动作，如 `Magpie · 配置 gemini-4-neon1`。工具在本地拼接简短、标准和详细三档标题。模型返回的内容不符合格式时，不写入新标题。
 
-在「会话总览」可单独设为「锁定正文」（仍更新进度）或「完全锁定」（连进度也保持不变）。通过工具手动改名默认锁定正文。AI 重算和批量重命名会跳过锁定的名称。需要恢复时先解锁。
+在「会话总览」可单独设为「锁定正文」（仍更新进度）或「完全锁定」（连进度也保持不变）。通过工具手动改名默认锁定正文。AI 重算和批量重命名会跳过锁定的名称，需要自动改名时先解锁。
 
 ### 4. 预览、勾选与撤销
 
@@ -236,15 +253,16 @@ magpie library mcp add agent-titles --local -- node --no-warnings ~/.agent-title
 }
 ```
 
-接入后，你可以在任意对话中直接动口操控 8 个 MCP 工具：
+接入后可在对话中使用以下 9 个 MCP 工具。
 
 | MCP 工具名 | 功能说明 |
 | :--- | :--- |
 | `title_status` | 查看公开配置、钩子健康度和 `syncHealth`，可选 `testLlm`、`includeLogs` |
-| `title_list` | 按 `agent`、`status`、`query` 筛选。`attention` 优先于 `status`，传 `attention` 看待处理项，或传 `permission`、`waiting`、`review`、`error`、`stalled` 精确筛选。支持 `limit`、`offset` 分页和 `includeInternal` 显示子任务 |
+| `title_list` | 按 `agent`、`status`、`query` 筛选，传 `duplicates=true` 仅看同名会话。`attention` 优先于 `status`，传 `attention` 看待处理项，或传 `permission`、`waiting`、`review`、`error`、`stalled` 精确筛选。支持 `limit`、`offset` 分页和 `includeInternal` 显示子任务 |
+| `title_history` | 用 `agent` 和 `sessionId` 查看标题历史。WorkBuddy 可传列表返回的 `variant`。有下一页时将最后一条记录的 `id` 作为 `beforeId` 传入。恢复单条标题请在 Web 管理台确认 |
 | `title_rename` | 手动改名、切换进度，或传 `regenerate: true` 让 AI 重算 |
 | `title_lock` | `locked: true` 锁定正文，同时传 `fullyLocked: true` 完全锁定。`locked: false` 解锁 |
-| `title_config` | 读取或更新规则，包括全局 `stallMinutes`。指定 `agent` 可覆盖 `progressMode`、样式和保护选项，传 `inherit` 恢复继承。Codex 支持 `desktopSync`、`reconcile` |
+| `title_config` | 读取或更新全局 `stallMinutes`、`projectAliases` 和 `learnPreferences`。传入 `projectAliases` 会用 `project`、`alias` 对象列表替换全部简称，传 `[]` 清空。偏好学习默认关闭。指定 `agent` 可覆盖 `progressMode`、样式和保护选项，传 `inherit` 恢复继承。Codex 支持 `desktopSync`、`reconcile` |
 | `title_hooks` | 查看、安全安装/修复或彻底卸载单个/全部 Agent 的 Hooks |
 | `title_backfill` | `mode` 选 `backfill`（默认）、`outdated`（仅更新旧版标题）、`restyle` 或 `reconcile`。默认只预览，传 `sessionIds` 数组和 `dryRun: false` 写回指定会话 |
 | `title_open_ui` | 一句话唤起本地 Web 管理面板 |
@@ -257,6 +275,8 @@ agent-title-sync status [--test-llm]
 agent-title-sync hooks <status|install|uninstall> [agent|all]
 agent-title-sync list [--agent AGENT] [--status running|waiting|done|error|untagged] [--query TEXT] [--limit 20] [--offset 0] [--include-internal]
 agent-title-sync list --attention [attention|permission|waiting|review|error|stalled]
+agent-title-sync list --duplicates [--agent AGENT]
+agent-title-sync history <agent> <sessionId> [--variant VARIANT] [--before-id ID]
 agent-title-sync rename <agent> <sessionId> <title> [--status done] [--lock true]
 agent-title-sync lock <agent> <sessionId> <true|false|full>
 agent-title-sync backfill [--agent AGENT] [--limit 10] [--all] [--ids id1,id2] [--outdated-only] [--apply]
