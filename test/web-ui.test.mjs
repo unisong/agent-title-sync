@@ -12,11 +12,12 @@ const previous = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE 
 Object.assign(process.env, { HOME: home, USERPROFILE: home });
 const config = await import('../src/config.mjs');
 assert.equal(path.dirname(config.DATA_DIR), home);
-config.saveConfig({ agents: { codex: { reconcile: false } } });
+assert.equal(config.defaultConfig().ui.idleShutdownMinutes, 45);
+config.saveConfig({ ui: { idleShutdownMinutes: 0 }, agents: { codex: { reconcile: false } } });
 const { ADAPTERS } = await import('../src/adapters/index.mjs');
-const { startWebUi } = await import('../src/web-ui.mjs');
+const { findRunningUi, startWebUi } = await import('../src/web-ui.mjs');
 const { previewStyle } = await import('../src/web-settings.mjs');
-const { url, server } = await startWebUi({ port: '0', openBrowser: false });
+const { url, server } = await startWebUi({ port: '0', openBrowser: false, idleCheckIntervalMs: 10 });
 
 test.after(async () => {
   await new Promise(resolve => server.close(resolve));
@@ -42,6 +43,24 @@ test('version endpoint reports the running build and the current local sources',
   assert.equal(running.version, manifest.version);
   assert.match(running.fingerprint, /^[a-f0-9]{10}$/);
   assert.deepEqual(disk, running);
+});
+
+test('UI idle timeout is configurable, zero disables shutdown, and stale runtime metadata is rejected', async () => {
+  const page = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /id="cfgUiIdleMinutes"/);
+
+  const saved = await api('config', { ui: { idleShutdownMinutes: 5 } });
+  assert.equal(saved.config.ui.idleShutdownMinutes, 5);
+  await api('config', { ui: { idleShutdownMinutes: 0 } });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(await api('ping'), { ok: true, pid: process.pid });
+  await api('config', { ui: { idleShutdownMinutes: 4 } }, 500);
+
+  const info = JSON.parse(fs.readFileSync(config.UI_INFO_PATH, 'utf8'));
+  config.atomicWriteJson(config.UI_INFO_PATH, { ...info, pid: -1 });
+  assert.equal(await findRunningUi(), null);
+  config.atomicWriteJson(config.UI_INFO_PATH, info);
 });
 
 test('model list uses saved credentials, reads all pages and only publishes names and IDs', async context => {

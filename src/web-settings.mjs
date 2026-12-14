@@ -178,6 +178,14 @@ export const settingsForm = `
             <p class="note">仅用于“关键词＋项目摘要”格式，默认使用中等圆点 •。选择后，旧标题可通过“仅调整标题样式”重排。</p>
           </section>
           <section class="settings-group">
+            <h3>管理台运行时间</h3>
+            <div class="form-row">
+              <label for="cfgUiIdleMinutes">无活动自动退出</label>
+              <div class="switch-row"><input type="number" required id="cfgUiIdleMinutes" min="0" max="1440" step="1" value="45" aria-describedby="uiIdleHint" style="width:88px" /><span class="note">分钟，填 0 始终运行</span></div>
+            </div>
+            <p class="note" id="uiIdleHint">默认 45 分钟。更改保存后生效；退出按钮仍可随时手动关闭管理台。</p>
+          </section>
+          <section class="settings-group">
             <h3>项目简称</h3>
             <p class="note">所有客户端共用。按项目名或目录设置简称，只影响之后生成的标题。</p>
             <div class="toolbar"><button type="button" id="addProjectAlias">添加简称</button></div>
@@ -251,6 +259,7 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
   const previewAgent = get('previewAgent');
   const maxChars = get('cfgMaxChars');
   const stallMinutes = get('cfgStallMinutes');
+  const uiIdleMinutes = get('cfgUiIdleMinutes');
   const aliases = get('projectAliases');
   const clearPreferences = get('clearPreferences');
   for (const [key, label] of Object.entries({ all: '全局默认', ...agents })) agentSelect.add(new Option(label, key));
@@ -349,9 +358,10 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
 
   function updateSaveButton() {
     const modelReady = !get('cfgLlmEnabled').checked || Boolean(get('cfgBaseUrl').value.trim() && get('cfgModel').value.trim());
-    const valid = maxChars.validity.valid && stallMinutes.validity.valid && !aliasError && modelReady;
+    const valid = maxChars.validity.valid && stallMinutes.validity.valid && uiIdleMinutes.validity.valid && !aliasError && modelReady;
     get('saveConfig').disabled = saving || !valid;
-    get('settingsState').textContent = !stallMinutes.validity.valid ? '停滞提醒请填 5–1440 分钟或 0'
+    get('settingsState').textContent = !uiIdleMinutes.validity.valid ? '管理台空闲退出时间请填 5–1440 分钟或 0'
+      : !stallMinutes.validity.valid ? '停滞提醒请填 5–1440 分钟或 0'
       : !maxChars.validity.valid ? '请检查标题总字数上限' : aliasError ? '请检查项目简称' : dirty ? '尚未保存' : '';
     if (!modelReady && !saving) get('settingsState').textContent = '启用 AI 摘要时，请填写接口地址和模型名称。';
     else if (!dirty && !saving && valid) get('settingsState').textContent = '保存后仅影响后续标题；已有标题不会改变。';
@@ -606,6 +616,8 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
     maxChars.value = savedMaxChars;
     stallMinutes.value = draft.stallMinutes ?? Number(stallMinutes.defaultValue);
     stallMinutes.setCustomValidity('');
+    uiIdleMinutes.value = draft.ui?.idleShutdownMinutes ?? Number(uiIdleMinutes.defaultValue);
+    uiIdleMinutes.setCustomValidity('');
     get('cfgRetitleTurns').value = draft.llm.retitleOnTurns.join(', ');
     get('cfgCustomInstr').value = draft.llm.customInstruction;
     otherChanges = false;
@@ -712,12 +724,15 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
     }
     if (input.id === 'previewAgent' || input.id === 'modelSearch' || input.id === 'availableModels') return;
     if (input.id === 'previewWidth') return resizePreview();
-    if (input === maxChars || input === stallMinutes) {
+    if (input === maxChars || input === stallMinutes || input === uiIdleMinutes) {
       const minutes = stallMinutes.valueAsNumber;
+      const idleMinutes = uiIdleMinutes.valueAsNumber;
       stallMinutes.setCustomValidity(minutes > 0 && minutes < 5 ? '请输入 5–1440 分钟，或输入 0 关闭。' : '');
+      uiIdleMinutes.setCustomValidity(idleMinutes > 0 && idleMinutes < 5 ? '请输入 5–1440 分钟，或输入 0 始终运行。' : '');
       setDirty(otherChanges || !maxChars.validity.valid || maxChars.valueAsNumber !== savedMaxChars ||
-        !stallMinutes.validity.valid || minutes !== draft.stallMinutes);
-      if (input === stallMinutes) return;
+        !stallMinutes.validity.valid || minutes !== draft.stallMinutes ||
+        !uiIdleMinutes.validity.valid || idleMinutes !== draft.ui?.idleShutdownMinutes);
+      if (input === stallMinutes || input === uiIdleMinutes) return;
       if (!input.validity.valid) return;
       draft.llm.maxTitleChars = input.valueAsNumber;
       return preview();
@@ -762,6 +777,7 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
       retitleOnTurns: turns, customInstruction: get('cfgCustomInstr').value.trim() };
     if (llm.enabled && (!get('cfgBaseUrl').value.trim() || !get('cfgModel').value.trim())) return toast('启用 AI 摘要时，请填写接口地址与模型名称。');
     const patch = { enabled: draft.enabled, agents: draft.agents, llm, prefixes: draft.prefixes, stallMinutes: stallMinutes.valueAsNumber,
+      ui: { ...draft.ui, idleShutdownMinutes: uiIdleMinutes.valueAsNumber },
       projectAliases: draft.projectAliases, learnPreferences: draft.learnPreferences === true };
     for (const key of Object.keys(choices)) patch[key] = draft[key];
     saving = true;

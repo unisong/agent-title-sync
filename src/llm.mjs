@@ -343,7 +343,10 @@ export async function summarizeTitleAndState(context, config) {
         latencyMs: Date.now() - startedAt,
       };
     }
-    const data = await resp.json().catch(() => null);
+    const data = await resp.json().catch(error => {
+      if (error instanceof SyntaxError && !controller.signal.aborted) return null;
+      throw error;
+    });
     const parsed = parseJsonResponse(data?.choices?.[0], widths, structured, nameOnly, keywordSeparator, context);
     const candidate = parsed?.titles && selectTitle(parsed.titles, config);
     if (!candidate) {

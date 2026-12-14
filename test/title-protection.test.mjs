@@ -96,6 +96,8 @@ test('an external rename during model generation wins over the pending response'
   await runAsyncWorker(worker);
   assert.equal(globalThis.fetch.mock.callCount(), 1);
   assert.equal(parseTitlePrefix(thread.title).coreTitle, 'Atlas!');
+  assert.equal(config.getSessionRecord('codex', thread.id).llmTitledTurn, 0);
+  assert.equal(config.listTitleHistory('codex', thread.id).some(item => item.source === 'model'), false);
 });
 
 test('history restores a selected body under the current marker and rejects stale, foreign and fully locked versions', async context => {
@@ -191,6 +193,39 @@ test('style-only restyling changes legacy keyword separators without calling the
   assert.equal(globalThis.fetch.mock.callCount(), 0);
 });
 
+test('a transient first Codex title failure retries once without changing the saved timeout', async context => {
+  const thread = mockThread(context, '⏳ 旧标题');
+  const worker = seedWorker(thread);
+  const timeout = config.loadConfig().llm.timeoutMs;
+  config.upsertSessionRecord('codex', thread.id, { turnCount: 1, eventId: 'first' });
+  globalThis.fetch.mock.mockImplementationOnce(async () => ({
+    ok: true, json: async () => { throw new DOMException('response interrupted', 'AbortError'); },
+  }));
+  await runAsyncWorker({ ...worker, eventId: 'first' });
+  assert.equal(globalThis.fetch.mock.callCount(), 2);
+  assert.equal(thread.title, '✅ 问候交流');
+  assert.equal(config.getSessionRecord('codex', thread.id).llmTitledTurn, 1);
+  assert.equal(config.loadConfig().llm.timeoutMs, timeout);
+});
+
+for (const change of ['repeated failure', 'manual rename', 'new turn']) {
+  test(`first Codex title retry stops after ${change}`, async context => {
+    const thread = mockThread(context, '⏳ 旧标题');
+    const worker = seedWorker(thread);
+    config.upsertSessionRecord('codex', thread.id, { turnCount: 1, eventId: 'first' });
+    globalThis.fetch.mock.mockImplementation(async () => {
+      if (change === 'manual rename') thread.title = '我的名字';
+      if (change === 'new turn') config.upsertSessionRecord('codex', thread.id, { turnCount: 2, eventId: 'next' });
+      return new Response(null, { status: 503 });
+    });
+    await runAsyncWorker({ ...worker, eventId: 'first' });
+    assert.equal(globalThis.fetch.mock.callCount(), change === 'repeated failure' ? 2 : 1);
+    assert.equal(config.getSessionRecord('codex', thread.id).llmTitledTurn, 0);
+    if (change === 'manual rename') assert.equal(thread.title, '✅ 我的名字');
+    if (change === 'new turn') assert.equal(thread.title, '⏳ 旧标题');
+  });
+}
+
 test('a second-turn side question cannot trigger a new title even after an earlier fallback', async context => {
   const thread = mockThread(context, '⏳ 旧标题');
   await runAsyncWorker(seedWorker(thread));
@@ -228,6 +263,130 @@ test('greetings postpone the first real task, duplicate starts and delayed permi
   assert.equal(thread.title, '📋 修复登录异常');
   assert.equal((await listAllSessions({ agent: 'codex', status: 'review' })).length, 1);
   assert.equal(config.getSessionRecord('codex', thread.id).turnCount, 1);
+});
+
+function mockInitialAntigravity(context, { userMessages = ['修复首轮标题格式'], duringGeneration = () => {} } = {}) {
+  const session = {
+    id: `agy-${context.name}`,
+    title: 'Antigravity 自动标题',
+    titleSource: 'unknown',
+    createdAt: Date.now() - 1000,
+    userMessages,
+  };
+  const original = ADAPTERS.antigravity;
+  context.after(() => { ADAPTERS.antigravity = original; });
+  ADAPTERS.antigravity = {
+    listSessions: async () => [{ agent: 'antigravity', id: session.id, title: session.title }],
+    readTitle: async () => ({ rawTitle: session.title, titleSource: session.titleSource, createdAt: session.createdAt }),
+    readContext: async () => ({
+      sessionId: session.id,
+      rawTitle: session.title,
+      titleSource: session.titleSource,
+      createdAt: session.createdAt,
+      userMessages: [...session.userMessages],
+      assistantMessage: '正在处理',
+      runState: 'RUN_STATE_RUNNING',
+      cwd: 'F:/Project',
+      transcriptPath: '',
+    }),
+    writeTitle: async (id, next, hint = {}) => {
+      assert.equal(id, session.id);
+      if (hint.expectedTitle !== undefined && session.title !== hint.expectedTitle) {
+        return { ok: false, titleChanged: true, error: 'Title changed before write' };
+      }
+      session.title = next;
+      return { ok: true };
+    },
+  };
+  context.mock.method(globalThis, 'fetch', async () => {
+    duringGeneration(session);
+    return Response.json({ choices: [{ message: { content: JSON.stringify({
+      keyword: 'Agent Title Sync',
+      summaries: { short: '修复标题格式', standard: '修复 Antigravity 首轮标题格式', detailed: '修复 Antigravity 首轮标题格式并验证手动改名保护' },
+      keepTitle: false,
+      state: 'done',
+    }) } }] });
+  });
+  return session;
+}
+
+test('first Antigravity automatic title follows the selected keyword format', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleStyle: 'keywords', protectionMode: 'strict', keywordSeparator: '•' });
+  const session = mockInitialAntigravity(context);
+  const jobs = [];
+  await handleHookEvent('antigravity', 'PreInvocation', {
+    conversationId: session.id, invocationNum: 0, prompt: session.userMessages[0],
+  }, job => jobs.push(job));
+  assert.equal(jobs.length, 1);
+  await runAsyncWorker(jobs[0]);
+  assert.equal(session.title, '⏳ Agent Title Sync • 修复 Antigravity 首轮标题格式');
+  const record = config.getSessionRecord('antigravity', session.id);
+  assert.equal(record.locked, false);
+  assert.equal(record.initialTitlePending, false);
+  assert.equal(record.titleStyle, 'keywords');
+});
+
+test('first Antigravity title generation preserves a manual rename made while the model runs', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleStyle: 'keywords', protectionMode: 'strict', keywordSeparator: '•' });
+  const manualTitle = '我手动设置的名称';
+  const session = mockInitialAntigravity(context, { duringGeneration: live => { live.title = manualTitle; } });
+  const jobs = [];
+  await handleHookEvent('antigravity', 'PreInvocation', {
+    conversationId: session.id, invocationNum: 0, prompt: session.userMessages[0],
+  }, job => jobs.push(job));
+  await runAsyncWorker(jobs[0]);
+  assert.equal(parseTitlePrefix(session.title).coreTitle, manualTitle);
+  assert.equal(config.getSessionRecord('antigravity', session.id).locked, true);
+});
+
+test('Antigravity keeps an unknown title locked when the first event already contains multiple user messages', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleStyle: 'keywords', protectionMode: 'strict', keywordSeparator: '•' });
+  const session = mockInitialAntigravity(context, { userMessages: ['第一条消息', '第二条消息'] });
+  const jobs = [];
+  await handleHookEvent('antigravity', 'PreInvocation', {
+    conversationId: session.id, invocationNum: 0, prompt: '第二条消息',
+  }, job => jobs.push(job));
+  await runAsyncWorker(jobs[0]);
+  assert.equal(parseTitlePrefix(session.title).coreTitle, 'Antigravity 自动标题');
+  assert.equal(config.getSessionRecord('antigravity', session.id).locked, true);
+  assert.equal(globalThis.fetch.mock.callCount(), 0);
+});
+
+test('Antigravity keeps an unknown title locked when the hook prompt does not match the first message', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleStyle: 'keywords', protectionMode: 'strict', keywordSeparator: '•' });
+  const session = mockInitialAntigravity(context);
+  const jobs = [];
+  await handleHookEvent('antigravity', 'PreInvocation', {
+    conversationId: session.id, invocationNum: 0, prompt: '另一个会话的提示',
+  }, job => jobs.push(job));
+  await runAsyncWorker(jobs[0]);
+  assert.equal(parseTitlePrefix(session.title).coreTitle, 'Antigravity 自动标题');
+  assert.equal(config.getSessionRecord('antigravity', session.id).locked, true);
+  assert.equal(globalThis.fetch.mock.callCount(), 0);
+});
+
+test('Antigravity keeps an old unknown title locked', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleStyle: 'keywords', protectionMode: 'strict', keywordSeparator: '•' });
+  const session = mockInitialAntigravity(context);
+  session.createdAt = Date.now() - 60 * 1000;
+  const jobs = [];
+  await handleHookEvent('antigravity', 'PreInvocation', {
+    conversationId: session.id, invocationNum: 0, prompt: session.userMessages[0],
+  }, job => jobs.push(job));
+  await runAsyncWorker(jobs[0]);
+  assert.equal(parseTitlePrefix(session.title).coreTitle, 'Antigravity 自动标题');
+  assert.equal(config.getSessionRecord('antigravity', session.id).locked, true);
+  assert.equal(globalThis.fetch.mock.callCount(), 0);
 });
 
 test('restyle reuses cached variants and rollback checks the batch, active name and prior lock', async context => {

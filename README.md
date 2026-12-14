@@ -161,9 +161,14 @@ node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
 ```
 
 - **Codex**：首次安装或命令变更后，在 Codex CLI 的 `/hooks` 中审核并信任包含 `agent-title-sync` 的 4 个钩子。旧版 Windows 用户先运行 `node --no-warnings ./bin/agent-title-sync.mjs hooks install codex` 修复 PowerShell 命令。用 `hooks status codex` 复查：`untrusted` 表示仍待审核，`unverified` 表示未能调用本机 Codex 的 `hooks/list`，需手动检查。工具不会代替用户授权。
-- **Antigravity**：重启后若原地址失效，工具会从 `~/.gemini/antigravity/daemon/hub_*.json` 查找正在运行的本地实例，验证成功后更新缓存。客户端关闭时只能显示缓存标题，重新启动后刷新即可。
+- **Antigravity**：新会话在首次 `PreInvocation(invocationNum=0)` 时尝试生成标题。客户端不提供标题来源字段，因此仅对最近 30 秒创建、首次调用、只有一条用户消息且它与钩子提示一致的标题按当前规则重排。较早或来源不明的标题仍受保护，可在会话页解锁后用「AI 重算」处理。若管理台 RPC 地址失效，工具会从 `~/.gemini/antigravity/daemon/hub_*.json` 查找正在运行的实例并验证后更新缓存；客户端关闭时仅显示缓存标题。
+- **标题来源未知的客户端**：Gemini CLI、Cursor 和 OpenCode 未提供可区分自动标题与手动命名的可靠来源记录。严格保护会保留来源未知的现名，避免覆盖手动名称；确认是自动标题后，可在会话页解锁并用「AI 重算」更新。
 
 ### Codex 标题或进度没变化时
+
+Codex 的钩子会在发送消息和结束对话轮次时按需启动。关闭 Web 管理台后，自动命名仍可运行。使用本地模型网关时，请保持网关可用。首轮摘要遇到网络中断、超时或 HTTP 408、429、5xx 时，后台任务会核对当前会话、标题和设置，再重试一次。重试的超时上限为原设置的两倍，最长 60 秒。
+
+Windows 版 Codex Desktop 有时会在首轮写入自己的标题。工具会在本机核对新会话的标题索引、桌面端自动生成及改名日志和手动命名标记。若记录缺失、多个写入时间重叠或检测到手动改名，工具会保护来源不明或手动命名的标题。
 
 1. 打开「诊断 → Codex 同步诊断」，或查看 `status --test-llm` 返回的 `syncHealth.codex`。对比最近钩子时间和写入时间，查看模型耗时、最近错误和待补数量。钩子已安装不代表本轮实际触发。用 `list --agent codex --query <会话ID>` 核对持久化结果和锁定原因。
 2. 开启 `agents.codex.reconcile`（默认开启）后，运行中的新版 MCP 服务或 Web 管理台会约每 20 秒核对最近 24 小时内最多 80 条 Codex 会话。根据本轮明确的开始、等待、已回答、完成或中断记录校正进度。仅处理已有工具写入记录且现名未变的会话，保留手动名称正文，不生成缺失标题。跳过完全锁定、仅手动或关闭进度的会话。在「诊断 → 检查遗漏状态」可手动预览。
@@ -235,7 +240,7 @@ agent-title-sync backfill --agent codex --limit 15
 
 ### 方式一：按需打开本地 Web 管理面板（推荐）
 
-不常驻后台、不占内存、空闲 45 分钟自动退出（也可在页面右上角随时点「退出面板」）：
+默认不常驻后台、不占内存、空闲 45 分钟自动退出。可在「设置 → 更多设置 → 管理台运行时间」自定义为 5–1440 分钟，或设为 0 始终运行；页面右上角仍可随时手动退出：
 
 ```bash
 node --no-warnings ./bin/agent-title-sync.mjs ui

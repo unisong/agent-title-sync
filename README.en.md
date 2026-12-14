@@ -122,16 +122,23 @@ node --no-warnings ./bin/agent-title-sync.mjs init \
 # Verify model connectivity & hook health
 node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
 
-# Launch on-demand local Web Console (auto-exits when idle)
+# Launch the local Web Console (45-minute idle exit by default)
 node --no-warnings ./bin/agent-title-sync.mjs ui
 ```
 
+Under **Settings → More settings → Console runtime**, set the idle exit to 5–1440 minutes or `0` to keep the console running. The default remains 45 minutes; the in-page exit button always closes it manually.
+
 - **Codex:** After installation or a command change, review and trust the four `agent-title-sync` hooks in the Codex CLI's `/hooks` menu. On Windows, upgrade older commands first with `node --no-warnings ./bin/agent-title-sync.mjs hooks install codex`. Check `hooks status codex`: `untrusted` means approval is pending; `unverified` means the local Codex `hooks/list` check was unavailable. The installer never grants trust.
-- **Antigravity:** If the previous address stops working, the adapter looks for live local instances in `~/.gemini/antigravity/daemon/hub_*.json` and caches a working connection. While the client is closed, only cached titles are available. Start it again and refresh to reconnect.
+- **Antigravity:** New sessions are titled on the first `PreInvocation(invocationNum=0)`. The client does not expose title origin, so the tool treats a title as an initial automatic title only when the conversation was created within the last 30 seconds, this is the first invocation, there is exactly one user message, and it matches the hook prompt. Older or otherwise unknown titles remain protected. Unlock a confirmed automatic title in Session and choose **AI regenerate** to update it. If the local RPC address stops working, the adapter searches `~/.gemini/antigravity/daemon/hub_*.json` for a live instance and refreshes its cached connection.
+- **Clients with unknown title origin:** Gemini CLI, Cursor and OpenCode do not expose reliable metadata that distinguishes automatic titles from manual names. Strict protection preserves titles with unknown origin. After confirming a title is automatic, unlock it in Session and choose **AI regenerate**.
 
 The following commands use `agent-title-sync` as shorthand for `node --no-warnings ./bin/agent-title-sync.mjs`. Hooks read the saved rules from `~/.agent-title-sync/config.json`.
 
 ### Troubleshooting missing Codex titles or progress
+
+Codex runs the naming hooks when you submit a message and when a turn ends. The Web Console can stay closed. Keep your model gateway available. On a network failure, timeout, or HTTP 408, 429 or 5xx, a first-turn worker rechecks the session, title and settings before one retry. The retry uses twice the configured timeout, capped at 60 seconds.
+
+Codex Desktop on Windows can write its own title during the first turn. The tool checks the local title index, Desktop generation and rename logs, and the manual naming marker. It protects manual names and treats missing or ambiguous evidence as an unknown title source.
 
 1. Open **Diagnostics → Codex sync diagnostics** (诊断 → Codex 同步诊断) or check `syncHealth.codex` in `agent-title-sync status --test-llm`. Compare the most recent hook and write times, model latency, recent errors and pending corrections. An installed hook may still have missed this turn. Run `agent-title-sync list --agent codex --query <sessionId>` to check the stored title and lock reason.
 2. With `agents.codex.reconcile` enabled (the default), the updated MCP server or Web Console checks up to 80 recent Codex sessions from the past 24 hours roughly every 20 seconds. It checks for an explicit start, request for input, answer, completion or interruption in the current turn. Corrections affect progress only when the title still matches a previous write. They preserve manual text and skip full locks, manual mode and disabled status display. Missing title text still requires a hook or a manual action. Use **Diagnostics → Check missing status** (诊断 → 检查遗漏状态) to preview corrections.

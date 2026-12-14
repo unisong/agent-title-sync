@@ -69,7 +69,9 @@ export async function findRunningUi() {
     const t = setTimeout(() => ctrl.abort(), 1200);
     try {
       const resp = await fetch(`${info.url}/api/ping`, { signal: ctrl.signal });
-      if (resp.ok) return info;
+      if (!resp.ok) return null;
+      const health = await resp.json();
+      if (health?.ok === true && Number(health.pid) === Number(info.pid)) return info;
     } finally {
       clearTimeout(t);
     }
@@ -1528,12 +1530,11 @@ refreshAll();
 </body>
 </html>`;
 
-export async function startWebUi({ port, openBrowser = true } = {}) {
+export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs = 60 * 1000 } = {}) {
   ensureDataDirs();
   const cfg = loadConfig();
   const host = cfg.ui?.host || '127.0.0.1';
   const desiredPort = Number(port || cfg.ui?.port || 38425);
-  const idleMs = Math.max(5, Number(cfg.ui?.idleShutdownMinutes || 45)) * 60 * 1000;
 
   // Reuse already-running Web UI instance instead of spawning a duplicate server on a random port
   const existing = await findRunningUi();
@@ -1926,12 +1927,13 @@ export async function startWebUi({ port, openBrowser = true } = {}) {
   atomicWriteJson(UI_INFO_PATH, { url, port: actualPort, pid: process.pid, startedAt: new Date().toISOString() });
 
   const idleTimer = setInterval(() => {
-    if (!updating && Date.now() - lastActivity > idleMs) {
+    const idleMinutes = loadConfig().ui?.idleShutdownMinutes ?? 45;
+    if (idleMinutes > 0 && !updating && Date.now() - lastActivity > idleMinutes * 60 * 1000) {
       cleanupInfo();
       clearInterval(idleTimer);
       server.close(() => process.exit(0));
     }
-  }, 60 * 1000);
+  }, idleCheckIntervalMs);
   idleTimer.unref();
 
   process.on('SIGINT', () => { cleanupInfo(); process.exit(0); });

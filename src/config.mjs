@@ -215,6 +215,10 @@ export function loadConfig() {
   try {
     const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
     const merged = deepMerge(base, raw);
+    const idleShutdownMinutes = merged.ui?.idleShutdownMinutes;
+    merged.ui.idleShutdownMinutes = Number.isInteger(idleShutdownMinutes) &&
+      (idleShutdownMinutes === 0 || (idleShutdownMinutes >= 5 && idleShutdownMinutes <= 1440))
+      ? idleShutdownMinutes : base.ui.idleShutdownMinutes;
     merged.learnPreferences = merged.learnPreferences === true;
     merged.keywordSeparator = resolveKeywordSeparator(merged.keywordSeparator);
     for (const options of Object.values(merged.agents || {})) {
@@ -248,6 +252,10 @@ export function saveConfig(cfg) {
   merged.projectAliases = validateProjectAliases(merged.projectAliases);
   if (!Number.isInteger(merged.stallMinutes) || (merged.stallMinutes !== 0 && (merged.stallMinutes < 5 || merged.stallMinutes > 1440))) {
     throw new Error('疑似停滞时间须为 5–1440 之间的整数，设为 0 可关闭');
+  }
+  const idleShutdownMinutes = merged.ui?.idleShutdownMinutes;
+  if (!Number.isInteger(idleShutdownMinutes) || (idleShutdownMinutes !== 0 && (idleShutdownMinutes < 5 || idleShutdownMinutes > 1440))) {
+    throw new Error('管理台空闲退出时间须为 5–1440 之间的整数，设为 0 可始终运行');
   }
   const limit = merged.llm.maxTitleChars;
   if (!Number.isInteger(limit) || limit < MIN_TITLE_CHARS || limit > MAX_TITLE_CHARS) {

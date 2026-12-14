@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getSessionRecord } from '../config.mjs';
 import { parseTitlePrefix } from '../title-utils.mjs';
+import { desktopTitleSource } from './codex-desktop.mjs';
 import { cleanCodexUserText, internalSource, meaningfulMessages, parseMessages, readLifecycle, readSessionMeta } from './codex-rollout.mjs';
 
 export { cleanCodexUserText };
@@ -29,7 +30,7 @@ function readIndexMap() {
       try {
         const o = JSON.parse(line);
         if (o?.id && typeof o.thread_name === 'string') {
-          map.set(o.id, o.thread_name);
+          map.set(o.id, o);
         }
       } catch {}
     }
@@ -58,13 +59,25 @@ export function parseRollout(filePath, sessionId = '') {
   return parseMessages(resolveRolloutPath(filePath, sessionId));
 }
 
-function titleInfo(row, indexedName) {
+function titleInfo(row, indexed, hint) {
+  const indexedName = indexed?.thread_name;
   const name = row?.name || indexedName;
   const rawTitle = name || row?.title || row?.first_user_message || '';
   const promptFallback = Boolean(rawTitle && rawTitle.trim() === row?.first_user_message?.trim());
   const needsSync = Boolean(name && (indexedName !== name || (row && !row.name)));
   const titleSource = !rawTitle || (!name && promptFallback) ? 'automatic' : promptFallback ? 'prompt' : 'unknown';
-  return { rawTitle, titleSource, promptFallback, needsSync };
+  const info = { rawTitle, titleSource, promptFallback, needsSync };
+  if (!hint?.event || !name || needsSync || !row?.id || row.archived || row.name !== indexedName) return info;
+  const indexedAt = Date.parse(indexed.updated_at);
+  const createdAt = row.created_at_ms || row.created_at * 1000;
+  if (!Number.isFinite(indexedAt - createdAt) || indexedAt < createdAt || indexedAt - createdAt > 120000) return info;
+  const record = getSessionRecord('codex', row.id);
+  if (record?.locked || record?.fullyLocked || record?.manualAt || record?.lastWrittenTitle === name ||
+      !isDesktopThread(row.id, hint.transcriptPath || stripWinLongPrefix(row.rollout_path))) return info;
+  const source = desktopTitleSource(CODEX_DIR, row.id, indexedAt);
+  if (source === 'manual') return { ...info, titleSource: 'manual' };
+  if (source === 'automatic') return { ...info, titleSource: 'automatic', nativeTitle: true, indexedAt };
+  return info;
 }
 
 function internalThread(row, transcriptPath) {
@@ -100,7 +113,7 @@ export function readTitle(sessionId, hint = {}) {
   const db = openDb(true, hint.immediate ? 120 : 5000);
   try {
     const row = db?.prepare('SELECT * FROM threads WHERE id = ?').get(sessionId);
-    const info = titleInfo(row, readIndexMap().get(sessionId));
+    const info = titleInfo(row, readIndexMap().get(sessionId), hint);
     return { ...info, cwd: stripWinLongPrefix(row?.cwd), createdAt: row?.created_at_ms || row?.created_at * 1000 || 0,
       ...(hint.history && row?.first_user_message ? { promptTitle: row.first_user_message.trim() } : {}),
       internal: internalThread(row, hint.transcriptPath || stripWinLongPrefix(row?.rollout_path)) };
@@ -191,7 +204,7 @@ export async function readContext(sessionId, hint = {}) {
   if (prompt && userMessages.at(-1) !== prompt) userMessages.push(prompt);
   return {
     sessionId,
-    ...titleInfo(row, indexMap.get(sessionId)),
+    ...titleInfo(row, indexMap.get(sessionId), hint),
     internal: internalThread(row, rolloutPath),
     userMessages: meaningfulMessages(userMessages),
     assistantMessage: lastAssistant,
@@ -208,11 +221,14 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
     db = openDb(false, hint.immediate ? 120 : 5000);
     if (db) db.exec('BEGIN IMMEDIATE');
     const row = db?.prepare('SELECT * FROM threads WHERE id = ?').get(sessionId);
-    const indexedName = readIndexMap().get(sessionId);
-    const { rawTitle } = titleInfo(row, indexedName);
+    const indexed = readIndexMap().get(sessionId);
+    const indexedName = indexed?.thread_name;
+    const { rawTitle } = titleInfo(row, indexed);
     const conflict = row?.name && indexedName && row.name !== indexedName &&
       indexedName !== getSessionRecord('codex', sessionId)?.lastWrittenTitle;
-    if (hint.expectedTitle !== undefined && (rawTitle !== hint.expectedTitle || conflict)) {
+    const changedNative = hint.expectedNativeAt != null && (row?.name !== indexedName || Date.parse(indexed?.updated_at) !== hint.expectedNativeAt ||
+      desktopTitleSource(CODEX_DIR, sessionId, hint.expectedNativeAt) !== 'automatic');
+    if (hint.expectedTitle !== undefined && (rawTitle !== hint.expectedTitle || conflict || changedNative)) {
       return { ok: false, titleChanged: true, error: 'Title changed before write' };
     }
     if (row && Object.hasOwn(row, 'name')) {
