@@ -21,13 +21,13 @@ import {
   getSyncHealth,
   reconcileCodex,
   restyleSessions,
-  startReconciliation,
 } from './engine.mjs';
 import { getVerifiedHooksStatus, installAndVerifyHooks, uninstallHooks } from './hooks-installer.mjs';
 import { testLlmConnection } from './llm.mjs';
 import { pingEndpoint as pingAgy } from './adapters/antigravity.mjs';
 import { launchUiDetached } from './web-ui.mjs';
 import { PACKAGE_VERSION } from './version.mjs';
+import { startReloadableService } from './version-watch.mjs';
 import { ATTENTION_TYPES } from './progress.mjs';
 
 const SERVER_INFO = {
@@ -324,19 +324,40 @@ async function executeTool(name, args = {}) {
   }
 }
 
-export function startMcpServer() {
+export async function handleMcpRequest({ id, method, params }) {
+  if (method === 'initialize') {
+    return { jsonrpc: '2.0', id, result: {
+      protocolVersion: params?.protocolVersion || '2024-11-05',
+      capabilities: { tools: {} },
+      serverInfo: SERVER_INFO,
+    } };
+  }
+  if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
+  if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
+  if (method === 'tools/call') {
+    try {
+      const data = await executeTool(params?.name, params?.arguments || {});
+      return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] } };
+    } catch (error) {
+      return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: String(error?.message || error) }] } };
+    }
+  }
+  return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
+}
+
+export function startMcpServer(options) {
   if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
     saveAgyEndpoint(process.env.ANTIGRAVITY_LS_ADDRESS, process.env.ANTIGRAVITY_CSRF_TOKEN);
   }
 
-  const stop = startReconciliation();
-  process.stdin.once('close', stop);
-  let framingMode = 'newline'; // auto-detects Content-Length if client uses LSP framing
+  const service = startReloadableService(handleMcpRequest, options);
+  process.stdin.once('close', service.stop);
+  process.stdin.once('end', service.stop);
   let buffer = Buffer.alloc(0);
 
-  function sendMessage(msg) {
+  function sendMessage(msg, framed) {
     const json = JSON.stringify(msg);
-    if (framingMode === 'content-length') {
+    if (framed) {
       const byteLen = Buffer.byteLength(json, 'utf8');
       process.stdout.write(`Content-Length: ${byteLen}\r\n\r\n${json}`);
     } else {
@@ -344,66 +365,12 @@ export function startMcpServer() {
     }
   }
 
-  async function handleRequest(req) {
-    if (!req || typeof req !== 'object') return;
-    const { id, method, params } = req;
-
-    // Notifications have no id
-    if (id === undefined || id === null) return;
-
+  async function handleRequest(req, framed = false) {
+    if (req?.id == null) return;
     try {
-      if (method === 'initialize') {
-        const clientVersion = params?.protocolVersion || '2024-11-05';
-        return sendMessage({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            protocolVersion: clientVersion,
-            capabilities: { tools: {} },
-            serverInfo: SERVER_INFO,
-          },
-        });
-      }
-      if (method === 'ping') {
-        return sendMessage({ jsonrpc: '2.0', id, result: {} });
-      }
-      if (method === 'tools/list') {
-        return sendMessage({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
-      }
-      if (method === 'tools/call') {
-        const toolName = params?.name;
-        const toolArgs = params?.arguments || {};
-        try {
-          const data = await executeTool(toolName, toolArgs);
-          return sendMessage({
-            jsonrpc: '2.0',
-            id,
-            result: {
-              content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
-            },
-          });
-        } catch (err) {
-          return sendMessage({
-            jsonrpc: '2.0',
-            id,
-            result: {
-              isError: true,
-              content: [{ type: 'text', text: String(err?.message || err) }],
-            },
-          });
-        }
-      }
-      return sendMessage({
-        jsonrpc: '2.0',
-        id,
-        error: { code: -32601, message: `Method not found: ${method}` },
-      });
+      sendMessage(await service.request(req), framed);
     } catch (err) {
-      return sendMessage({
-        jsonrpc: '2.0',
-        id,
-        error: { code: -32603, message: String(err?.message || err) },
-      });
+      sendMessage({ jsonrpc: '2.0', id: req.id, error: { code: -32603, message: String(err?.message || err) } }, framed);
     }
   }
 
@@ -412,7 +379,6 @@ export function startMcpServer() {
       // Check if Content-Length framed
       const headPreview = buffer.subarray(0, 32).toString('utf8');
       if (/^Content-Length:/i.test(headPreview)) {
-        framingMode = 'content-length';
         const sepIdx = buffer.indexOf('\r\n\r\n');
         if (sepIdx === -1) return;
         const headerText = buffer.subarray(0, sepIdx).toString('utf8');
@@ -426,7 +392,7 @@ export function startMcpServer() {
         if (buffer.length < total) return;
         const bodyStr = buffer.subarray(sepIdx + 4, total).toString('utf8');
         buffer = buffer.subarray(total);
-        try { void handleRequest(JSON.parse(bodyStr)); } catch {}
+        try { void handleRequest(JSON.parse(bodyStr), true); } catch {}
         continue;
       }
 

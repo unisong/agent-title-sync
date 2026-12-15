@@ -17,6 +17,7 @@ config.saveConfig({ ui: { idleShutdownMinutes: 0 }, agents: { codex: { reconcile
 const { ADAPTERS } = await import('../src/adapters/index.mjs');
 const { findRunningUi, startWebUi } = await import('../src/web-ui.mjs');
 const { previewStyle } = await import('../src/web-settings.mjs');
+const { checkRelease } = await import('../src/version.mjs');
 const { url, server } = await startWebUi({ port: '0', openBrowser: false, idleCheckIntervalMs: 10 });
 
 test.after(async () => {
@@ -37,12 +38,66 @@ async function api(route, body, expected = 200) {
   return result;
 }
 
-test('version endpoint reports the running build and the current local sources', async () => {
-  const { running, disk } = await api('version');
+test('local version checks stay offline and only an explicit console POST checks GitHub', async context => {
   const manifest = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const originalFetch = globalThis.fetch;
+  const releases = [];
+  let reply = () => Response.json({ tag_name: 'v' + manifest.version });
+  context.mock.method(globalThis, 'fetch', async (request, options) => {
+    if (String(request).startsWith(url + '/')) return originalFetch(request, options);
+    releases.push(String(request));
+    return reply();
+  });
+
+  const { running, disk, commit } = await api('version');
   assert.equal(running.version, manifest.version);
   assert.match(running.fingerprint, /^[a-f0-9]{10}$/);
   assert.deepEqual(disk, running);
+  if (commit !== null) assert.match(commit, /^[a-f0-9]{7,40}$/);
+  const html = await (await fetch(url + '/', { signal: AbortSignal.timeout(5000) })).text();
+  assert.match(html, /尚未检查 GitHub 正式版/);
+  const script = html.match(/<script>([\s\S]+?)<\/script>/)[1];
+  const checks = [];
+  const refresh = vm.runInNewContext(script.slice(script.indexOf('let versionCheck'), script.indexOf('function refreshCodexSetup')) + '\nrefreshAll;', {
+    AbortSignal, pageVersion: running, get: () => ({ classList: { toggle() {} } }),
+    document: { querySelector: () => null }, loadHooks() {}, loadSessions() {},
+    fetch(route) { checks.push(route); return Response.json({ running, disk, commit }); },
+    api(route) { checks.push(route); },
+  });
+  await refresh();
+  await refresh();
+  assert.deepEqual(checks, ['/api/version', '/api/version']);
+  await api('version/release', null, 404);
+  const post = options => fetch(url + '/api/version/release', {
+    method: 'POST', signal: AbortSignal.timeout(5000), ...options,
+  });
+  assert.equal((await post()).status, 403);
+  assert.equal((await post({ headers: { 'Content-Type': 'application/json', Origin: 'https://foreign.invalid' } })).status, 403);
+  assert.deepEqual(releases, []);
+
+  const headers = { 'Content-Type': 'application/json', Origin: url };
+  const response = await post({ headers });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { latest: manifest.version, status: 'current' });
+  assert.deepEqual(releases, ['https://api.github.com/repos/unisong/agent-title-sync/releases/latest']);
+  reply = () => { throw new TypeError('mock network failure'); };
+  const networkError = await post({ headers });
+  assert.equal(networkError.status, 502);
+  assert.deepEqual(await networkError.json(), { error: '无法连接 GitHub' });
+});
+
+test('GitHub release checks compare numeric versions and reject unstable or malformed metadata', async () => {
+  const check = (release, local = '1.5.9') => checkRelease(local, async () => Response.json(release));
+  const stable = { tag_name: 'v1.5.10' };
+  assert.deepEqual(await check(stable), { latest: '1.5.10', status: 'update' });
+  assert.deepEqual(await check(stable, '1.5.10+build'), { latest: '1.5.10', status: 'current' });
+  assert.deepEqual(await check(stable, '1.5.10-rc.1'), { latest: '1.5.10', status: 'update' });
+  assert.deepEqual(await check(stable, '1.6.0'), { latest: '1.5.10', status: 'ahead' });
+  for (const release of [null, { tag_name: ['v1.5.10'] }, { tag_name: 'v1.5.10-rc.1' },
+    { ...stable, prerelease: true }, { ...stable, draft: true }]) {
+    await assert.rejects(check(release), /无法识别 GitHub 正式版/);
+  }
+  await assert.rejects(checkRelease('1.5.9', async () => new Response(null, { status: 403 })), /GitHub 请求受限/);
 });
 
 test('UI idle timeout is configurable, zero disables shutdown, and stale runtime metadata is rejected', async () => {
@@ -344,12 +399,13 @@ test('the served page guides Codex setup from install to trust to the first actu
   assert.match(get('codexHeading').textContent, /等待 AI 标题/);
   data.syncHealth.codex.lastHookLocked = true;
   render(data);
-  assert.match(get('codexHeading').textContent, /只更新了进度，标题受保护/);
-  assert.match(get('codexHint').textContent, /未锁定.*AI 重算/);
-  assert.match(get('syncHealth').textContent, /仅同步进度/);
+  assert.equal(panel.hidden, true);
+  assert.doesNotMatch(get('syncHealth').textContent, /标题受保护|尚无 AI 标题/);
+  assert.match(html, /标题受保护 · .*s.lockReason/);
   data.syncHealth.codex.lastHookLocked = false;
   data.syncHealth.codex.lastHookModelError = '摘要模型响应超时';
   render(data);
+  assert.equal(panel.hidden, false);
   assert.match(get('codexHeading').textContent, /摘要生成失败/);
   assert.match(get('codexHint').textContent, /摘要模型响应超时/);
   data.syncHealth.codex.lastHookModelError = '';
@@ -362,6 +418,59 @@ test('the served page guides Codex setup from install to trust to the first actu
   get('codexDone').onclick();
   render(data);
   assert.equal(panel.hidden, true);
+  Object.assign(data.syncHealth.codex, {
+    lastSuccessfulSummaryAt: hook.configuredAt + 1500, lastHookAt: hook.configuredAt + 5000,
+    lastHookWriteAt: hook.configuredAt + 5100, lastHookHasSummary: false,
+  });
+  render(data);
+  assert.equal(panel.hidden, true);
+  data.syncHealth.codex.lastHookModelError = '摘要模型响应超时';
+  render(data);
+  assert.equal(panel.hidden, true);
+  assert.match(get('syncHealth').textContent, /摘要生成失败，摘要模型响应超时/);
+  data.syncHealth.codex.otherHookFailureAt = hook.configuredAt + 3000;
+  render(data);
+  assert.equal(panel.hidden, false);
+  assert.match(get('codexHeading').textContent, /摘要生成失败/);
+  data.syncHealth.codex.lastHookModelError = '';
+  render(data);
+  assert.equal(panel.hidden, true);
+  hook.status = 'disabled';
+  render(data);
+  assert.equal(panel.hidden, false);
+  assert.match(get('codexHeading').textContent, /钩子被禁用/);
+  hook.status = 'installed';
+  hook.configuredAt += 6000;
+  render(data);
+  assert.equal(panel.hidden, false);
+  assert.match(get('codexHeading').textContent, /等待首次触发/);
+});
+
+test('Codex setup uses confirmed hook successes across sessions and scopes model errors to their own rows', async context => {
+  const previous = ADAPTERS.codex;
+  context.after(() => { ADAPTERS.codex = previous; });
+  const now = Date.now();
+  const recent = async () => (await api('status?scope=codex')).syncHealth.codex;
+  const save = (id, offset, extra) => config.upsertSessionRecord('codex', id, {
+    lastHookAt: now + offset, lastHookWriteAt: now + offset + 1, lastWrittenTitle: id, lastWrittenCore: id, coreTitle: id, ...extra,
+  });
+  const ids = ['setup-first', 'setup-locked', 'setup-failed'];
+  ADAPTERS.codex = { listSessions: async () => ids.map(id => ({ id, agent: 'codex', title: id })) };
+  save(ids[0], 10, { titles: { standard: ids[0] }, llmTitledTurn: 1 });
+  save(ids[1], 20, { locked: true });
+  const protectedHealth = await recent();
+  assert.equal(protectedHealth.lastHookLocked, true);
+  assert.equal(Date.parse(protectedHealth.lastSuccessfulSummaryAt), now + 11);
+  assert.equal(Date.parse(protectedHealth.lastSuccessfulWriteAt), now + 21);
+  save(ids[2], 30, { lastHookModelError: '超时' });
+  assert.equal((await recent()).otherHookFailureAt, null);
+  const rows = (await api('sessions?agent=codex')).sessions;
+  assert.deepEqual(rows.filter(row => row.lastHookModelError).map(row => row.id), [ids[2]]);
+  config.appendEventLog({ agent: 'codex', sessionId: ids[0], event: 'start', action: 'llm', ok: true, ts: new Date(now + 11).toISOString() });
+  save(ids[0], 40, { lastHookModelError: '超时' });
+  const repeated = await recent();
+  assert.equal(Date.parse(repeated.lastSuccessfulSummaryAt), now + 11);
+  assert.equal(Date.parse(repeated.otherHookFailureAt), now + 30);
 });
 
 test('setup polling checks trust changes and CLI exit, then watches for title writes only after trust', async () => {

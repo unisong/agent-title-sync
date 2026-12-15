@@ -2,21 +2,30 @@
 
 # Agent Title Sync
 
-**一个零依赖、跨平台的多 AI Agent 会话母语标题与实时任务状态统一引擎（Hooks + MCP + Web 管理台）**
+**用你的语言为 Codex、Claude Code、Antigravity 等客户端的会话命名，在标题里查看任务进度。**
 
 [![Node.js >= 22.5](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-0ea5e9)](#核心特性)
 [![Agents 8+ Built-in](https://img.shields.io/badge/Agents-8%2B%20Built--in%20%7C%2015%2B%20Compatible-8b5cf6)](#支持的主流-agent-矩阵)
-[![MCP Ready](https://img.shields.io/badge/MCP-9%20Tools-10b981)](#mcp-工具与-magpie-统一接入)
+[![MCP Ready](https://img.shields.io/badge/MCP-9%20Tools-10b981)](#方式二mcp-工具与-magpie-统一接入)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](./LICENSE)
 
 **简体中文** | [English](./README.en.md)
 
-<br/>
-
-<img src="./assets/hero-demo.svg" width="100%" alt="Agent Title Sync Before and After Animated Demo" />
+**[下载最新正式版](https://github.com/unisong/agent-title-sync/releases/latest)** · [升级说明](#升级与版本检查) · [命令行安装](#命令行安装)
 
 </div>
+
+## 下载与启动
+
+1. 安装 [Node.js](https://nodejs.org/)（推荐 **24 LTS**）。在[正式版页面](https://github.com/unisong/agent-title-sync/releases/latest)的 **Assets** 下载 `agent-title-sync-vX.Y.Z.zip`，完整解压到固定目录并保留该目录。无需 Git 或 `npm install`。
+2. **Windows** 双击 `launch-ui.vbs`。**macOS / Linux** 或 Windows 脚本不可用时，在解压后的 `agent-title-sync` 目录运行 `node --no-warnings ./bin/agent-title-sync.mjs ui`。
+3. 在「设置 → AI 摘要模型」填写 OpenAI 兼容接口地址和模型 ID，保存设置。在「诊断」里为要用的客户端点「挂载 / 修复」。
+4. **Codex 用户**在 CLI 中输入 `/hooks`，核对并信任 Agent Title Sync 的 4 个钩子。管理台显示 **4/4** 后，新建会话发送一条具体任务。进度可以先出现，标题要等模型返回，侧栏刷新时间由客户端决定。
+
+日常自动命名无需一直打开管理台。默认严格保护会保留手动名称和来源不明的标题。要连进度一起保留，在会话行的「更多」里选择「完全锁定」。
+
+<img src="./assets/console-sessions.png" width="100%" alt="会话页示例数据，按客户端查看标题、任务进度和需要处理的会话" />
 
 ---
 
@@ -37,7 +46,7 @@
 
 **Agent Title Sync** 用生命周期 Hooks 或原生插件更新进度标记，后台根据对话主线调用 OpenAI 兼容模型生成标题。通过同一个本地程序提供 **MCP Server（9 工具）** 与 **按需打开的 Web 管理台**。侧栏刷新时机取决于客户端。
 
-## 1.5 的推荐设置与标题管理
+## 推荐设置与标题管理
 
 ### 在「会话」找回旧标题、区分同名会话
 
@@ -48,26 +57,32 @@
 ### 在「设置」选择效果
 
 - 选择「日常推荐」「窄侧栏」或「少打扰」。预设只调整全局标题和进度样式，保留严格保护及各客户端单独设置；选择后查看同页预览，点「保存设置」才会影响之后生成的标题。保存不会自动改写已有标题。
+
+<img src="./assets/console-settings.png" width="100%" alt="设置页示例，选择标题与进度预设并预览侧栏效果" />
+
 - 「调整标题与进度」可微调命名方式、详略、总字数上限、进度标记和保护方式。项目简称与手动改名学习在「更多设置」中；更改简称后仅影响之后生成的标题。
 - AI 配置位于独立的「AI 摘要模型」折叠项。点击「读取可用模型」通过本地管理台向当前已保存的兼容接口请求 `/models`，显示接口返回的模型名称与 ID；列表完整度取决于接口实际返回，也可手动输入模型 ID。只有主动点击「用示例测试」才会用已保存接口测试所填模型，可能产生费用。
 - 「更多设置 → 在本机学习手动改名」默认关闭。启用并保存后，只统计通过本工具手动改名的变化。建议须由你采用并保存才生效；忘记单项或清空统计不会删除标题历史。
 - 关闭学习会保留已有统计。点「忘记此偏好」可删除某一条建议对应的统计，其他统计保留。点「清空学习数据」可删除全部本机偏好统计，保留标题历史、设置和学习开关。
 
-## 1.3 的任务进度与待处理视图
+## 任务进度与待处理视图
 
 在「会话」点「需要我处理」，或直接选「待授权」「待选择」「待验收」「执行失败」「疑似停滞」。再次点击取消筛选。数量按客户端、搜索词和子任务范围跨页统计。每条会话显示处理原因，有执行记录时还可查看最近活动和步骤。会话列表可见且空闲时约每 20 秒自动刷新。
 
 在「设置 → 调整标题与进度」选择「进度详略」。阶段来自实际执行记录，如 `🧪 测试中`。详细模式仅在计划明确时附加已完成步数和总数，如 `🧪 测试中 2/5`。没有对应记录时退回阶段或基础状态。
 
 - Codex 和 Claude Code 需要运行新版 Web 管理台或 MCP 服务，约每 20 秒检查一次侧栏进度。Codex 还需启用「自动补齐已记录的遗漏状态」。
-- DeepSeek Harness 由原生插件根据事件更新。其他客户端继续使用基础状态。升级后请重新启动管理台、重新连接 MCP 并重新加载常驻插件。
+- DeepSeek Harness 由原生插件根据事件更新。其他客户端继续使用基础状态。
 - 「疑似停滞」只提醒你核查任务，既不会终止进程，也不会改名。必须有本轮执行记录且超过设定时间没有活动。缺少证据、工具仍在执行或明确等待回复时，不报停滞。
 
-## 升级到 1.2.1
+## 升级与版本检查
 
-1.2.1 将表达详略和标题总字数上限分开设置。Web 面板顶部显示版本号和源码指纹。打开、刷新或返回页面时，面板会核对当前页面、运行中的服务和本机文件。「本地已是最新」表示三者一致，检查不会访问 GitHub。看到「页面可刷新」时用浏览器重新加载，看到「需重启面板」时退出面板再打开。
+升级前建议备份 `~/.agent-title-sync/` 下的 `config.json` 和 `state.sqlite`。仍使用 `state.json` 的旧版在首次访问时会把它导入 SQLite，保留原文件。
 
-升级前建议先退出旧管理台，暂停旧版 `agent-titles` MCP，备份 `~/.agent-title-sync/` 下的 `config.json` 和现有状态文件。新版首次访问状态时将旧 `state.json` 导入 `state.sqlite`，保留原文件，此后只更新数据库。更新代码后重新启动管理台、重新连接 MCP，使用常驻插件的客户端也需重新加载插件。已运行的旧进程不会自动加载新代码。
+- **从 v1.5.3 或更早版本升级到 v1.5.4 及以上**，先退出旧管理台，再从新版目录启动一次。使用 MCP 时重新连接 `agent-titles`，使用常驻插件时重新加载插件。如果在 MCP 配置中直接指定了旧目录，也请更新路径。
+- **从 v1.5.4 起**，在同一目录更新源码后，运行中的 MCP 工具和管理台后台同步会每隔约 20 秒检查一次文件。连续两次检测到相同的新版本后尝试切换。更新监听或 MCP 通信代码本身仍需重启相应服务。
+- **「本机版本一致」**表示页面、管理台服务和本机文件一致。看到「页面可刷新」就重新加载浏览器页面。看到「需重启面板」就退出并重新打开管理台。后台同步切换不会替换已打开的页面。
+- **「诊断 → 版本与更新」**中可展开「本机版本详情」查看源码指纹和可用的提交号。只有点击「检查更新」才会查询 GitHub 最新正式版。下载、安装由你决定。
 
 ---
 
@@ -117,10 +132,10 @@
 
 ---
 
-## 快速开始
+## 命令行安装
 
 ### 前置要求
-- **Node.js `>= 22.5.0`**（推荐 Node 22 LTS / Node 24 LTS，使用内置 `node:sqlite` 与原生 Zstd，**零 `npm install`**）
+- `package.json` 声明 **Node.js `>= 22.5.0`**。推荐 **24 LTS**。使用 22 系列时请选 **22.15.0 或更新版本**，以便直接使用内置 SQLite 和 Zstd。
 - 任意一个 **OpenAI 兼容接口的快速轻量模型**（本地零成本推荐 Ollama `qwen2.5:3b`、LM Studio 或本地网关如 Magpie；云端推荐 DeepSeek、Gemini Flash、Claude Haiku、GPT-4o-mini 等）
 
 ### 1. 克隆项目并初始化
@@ -169,6 +184,8 @@ node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
 ### Codex 标题或进度没变化时
 
 **4/4** 表示四个钩子都已受信任并启用。打开「诊断」可查看最近一次触发、写入和 AI 摘要状态。若已授权但一直没有触发记录，完全退出并重新打开 Codex，再发送一条消息。若摘要失败，可在「设置 → AI 摘要模型」点「用示例测试」。
+
+从 v1.5.4 起，验证成功后首页会收起安装引导。若只有某条会话没有改名，查看该行的「标题受保护」原因或摘要错误，无需重新挂载钩子。
 
 授权后已有会话会在后续消息触发时按规则处理。插件会核对被截断的首句预览、首次写入时间、后续改名和手动命名标记。要单独重算受保护的旧标题，在「会话」找到它，点「更多」，将名称保护改为「未锁定」，再点「AI 重算」预览并采用。
 
@@ -250,7 +267,7 @@ agent-title-sync backfill --agent codex --limit 15
 
 ### 方式一：按需打开本地 Web 管理面板（推荐）
 
-默认不常驻后台、不占内存、空闲 45 分钟自动退出。可在「设置 → 更多设置 → 管理台运行时间」自定义为 5–1440 分钟，或设为 0 始终运行；页面右上角仍可随时手动退出：
+管理台默认空闲 45 分钟自动退出。在「设置 → 更多设置 → 管理台运行时间」可设为 5–1440 分钟，填 0 则始终运行。关闭浏览器标签页后，管理台仍会在后台运行一段时间。需要立即退出时，选择「诊断 → 高级操作 → 退出面板」。
 
 ```bash
 node --no-warnings ./bin/agent-title-sync.mjs ui
@@ -346,13 +363,19 @@ agent-title-sync logs [--limit 30]
 
 ---
 
-## 本地测试
+## 本地测试与源码打包
 
 ```bash
 npm test
 ```
 
-使用 Node 内置 `node:test`，零依赖覆盖前缀解析、可见字符与字节上限、全对话弧线抽样、多帧 Zstd 读写、SVG XML 校验以及临时目录隔离的 8 大 Agent 钩子幂等挂载/卸载测试。
+使用 Node 内置 `node:test`，零依赖覆盖前缀解析、可见字符与字节上限、全对话弧线抽样、多帧 Zstd 读写、README 配图校验以及临时目录隔离的 8 大 Agent 钩子幂等挂载/卸载测试。
+
+维护者可把下面的 `vX.Y.Z` 换成已验证的发布标签，从该标签打包。`git archive` 只包含提交内的文件。上传到 GitHub Release 前，解压并在包内再运行一次 `npm test`。
+
+```bash
+git archive --format=zip --prefix=agent-title-sync/ --output=../agent-title-sync-vX.Y.Z.zip vX.Y.Z
+```
 
 ## License
 

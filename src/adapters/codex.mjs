@@ -182,7 +182,9 @@ function recentThreads({ limit, id, includeInternal = false, since = 0, lifecycl
     const query = `SELECT ${fields.filter(field => columns.has(field)).join(', ')}, ${updated} AS updatedMs FROM threads
       ${filters.length ? 'WHERE ' + filters.join(' AND ') : ''} ORDER BY updatedMs DESC`;
     const rows = [];
-    for (const row of db.prepare(query).iterate(...args)) {
+    db.activeStatement = db.prepare(query);
+    const results = db.activeStatement.iterate?.(...args) ?? db.activeStatement.all(...args);
+    for (const row of results) {
       if (!lifecycle && !id && row.has_user_event === 0 && !row.name && !row.title && !row.first_user_message) continue;
       row.transcriptPath = stripWinLongPrefix(row.rollout_path);
       row.internal = internalThread(row, row.transcriptPath);

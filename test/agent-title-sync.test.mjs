@@ -414,18 +414,16 @@ test('DSH enforces the automatic UTF-8 limit while preserving explicit edits and
   assert.ok((await writeDshTitle('dsh', original, restore)).titleChanged);
 });
 
-test('SVG assets exist, are strictly well-formed XML, and contain no script tags', () => {
-  for (const name of ['hero-demo.svg', 'architecture.svg']) {
-    const fp = path.join(REPO_ROOT, 'assets', name);
-    assert.ok(fs.existsSync(fp), `Missing ${name}`);
-    const content = fs.readFileSync(fp, 'utf8');
-    assert.ok(content.trim().startsWith('<svg '), `${name} must start with <svg`);
-    assert.ok(content.trim().endsWith('</svg>'), `${name} must end with </svg>`);
-    assert.ok(!/<script[\s>]/i.test(content), `${name} must not contain <script>`);
-    // Ensure no raw unescaped ampersands (must be &amp;, &lt;, &gt;, &quot;, &apos;, or &#...;)
-    const badAmp = content.match(/&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)/g);
-    assert.equal(badAmp, null, `${name} contains unescaped '&' entities: ${JSON.stringify(badAmp)}`);
+test('README screenshots are PNGs and the architecture SVG contains no scripts or unescaped entities', () => {
+  const assets = path.join(REPO_ROOT, 'assets');
+  for (const name of ['console-sessions.png', 'console-settings.png']) {
+    const image = fs.readFileSync(path.join(assets, name));
+    assert.equal(image.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', name);
   }
+  const content = fs.readFileSync(path.join(assets, 'architecture.svg'), 'utf8').trim();
+  assert.ok(content.startsWith('<svg ') && content.endsWith('</svg>'));
+  assert.doesNotMatch(content, /<script[\s>]/i);
+  assert.doesNotMatch(content, /&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)/g);
 });
 
 test('surgical hooks installer installs & uninstalls across all 8 agents without disturbing pre-existing hooks', () => {

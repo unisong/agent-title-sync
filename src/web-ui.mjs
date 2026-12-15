@@ -34,7 +34,6 @@ import {
   restoreSnapshot,
   getSyncHealth,
   reconcileCodex,
-  startReconciliation,
   ensureRunnerShim,
 } from './engine.mjs';
 import { getHooksStatus, getVerifiedHooksStatus, installAndVerifyHooks, uninstallHooks } from './hooks-installer.mjs';
@@ -46,7 +45,8 @@ import { settingsForm, settingsStyles, mountSettings, previewStyle } from './web
 import { preferenceSummary } from './naming.mjs';
 import { titleDialog, mountTitleDialog } from './web-history.mjs';
 import { openTitlePreviews, previewKey, writable } from './web-previews.mjs';
-import { PACKAGE_VERSION, readLocalVersion } from './version.mjs';
+import { PACKAGE_VERSION, checkRelease, readCommit, readLocalVersion } from './version.mjs';
+import { startReloadableReconciliation } from './version-watch.mjs';
 import { enrichEventLogs } from './log-enrichment.mjs';
 
 function openBrowserUrl(url) {
@@ -220,6 +220,10 @@ const renderPage = pageVersion => `<!doctype html>
   }
   .brand h1 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
   .brand p { margin: 3px 0 0; color: var(--muted); font-size: 12.5px; }
+  #releaseLink { color: #9bc0ff; text-underline-offset: 3px; }
+  #releaseCheck { min-width: 90px; }
+  #versionDetails { line-height: 1.8; }
+  #versionDetails summary { cursor: pointer; }
   .header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .tabs { display: flex; gap: 6px; margin: 18px 0 16px; border-bottom: 1px solid var(--border); padding-bottom: 10px; flex-wrap: wrap; }
   .tab {
@@ -406,7 +410,7 @@ const renderPage = pageVersion => `<!doctype html>
   <header>
     <div class="brand">
       <h1>Agent Title Sync</h1>
-      <p>${pageVersion.version === 'unknown' ? '版本未知' : 'v' + pageVersion.version}${pageVersion.fingerprint ? ' · ' + pageVersion.fingerprint : ''} · <span id="versionStatus" role="status">正在核对本地版本…</span></p>
+      <p>${pageVersion.version === 'unknown' ? '版本未知' : 'v' + pageVersion.version} · <span id="versionStatus" role="status">正在核对本机版本…</span></p>
     </div>
     <div class="header-actions">
       <span id="globalBadge" class="pill"><span class="dot muted"></span><span>加载中...</span></span>
@@ -529,6 +533,17 @@ const renderPage = pageVersion => `<!doctype html>
       <div id="syncHealth" class="results note"></div>
     </div>
     <div id="hooksGrid" class="grid"></div>
+    <div class="card">
+      <div class="toolbar between">
+        <h2>版本与更新</h2>
+        <div class="switch-row">
+          <a id="releaseLink" href="https://github.com/unisong/agent-title-sync/releases/latest" target="_blank" rel="noopener noreferrer">下载正式版</a>
+          <button id="releaseCheck" type="button" title="查询 GitHub 最新正式版">检查更新</button>
+        </div>
+      </div>
+      <div class="note" id="releaseResult" role="status">尚未检查 GitHub 正式版</div>
+      <details class="note" id="versionDetails"><summary>本机版本详情</summary><div class="results mono" id="buildInfo"></div></details>
+    </div>
     <details class="card" ontoggle="if (this.open) loadLogs()"><summary>最近的同步记录</summary><div class="results mono" id="logsContainer"></div></details>
     <details class="card"><summary>高级操作</summary>
       <div class="switch-row" style="margin-top:12px">
@@ -709,7 +724,7 @@ function switchTab(name) {
   const parent = name === 'backfill' ? 'sessions' : name === 'hooks' ? 'config' : name;
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === parent));
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
-  if (name === 'hooks') loadHooks();
+  if (name === 'hooks') { checkVersion(); loadHooks(); }
   if (name === 'config') loadConfigUI();
   if (name === 'backfill') openBatch();
   if (name === 'sessions') return loadSessions();
@@ -859,6 +874,7 @@ async function loadSessions(offset = pageOffset, quiet = false, preserve = quiet
           \${duplicateDetail(s)}
           \${lengths.length && !s.locked ? '<details class="note"' + (expanded.has(key) ? ' open' : '') + '><summary>标题候选</summary>' + lengths.map(esc).join('<br>') + '</details>' : ''}
           \${s.lastWriteError ? '<div class="issue">' + esc(s.lastWriteError) + '</div>' : ''}
+          \${s.lastHookModelError && !s.lastWriteError ? '<div class="issue">摘要生成失败，' + esc(s.lastHookModelError) + '</div>' : ''}
         </td>
         <td>
           <select class="status-picker" data-action="status" aria-label="切换进度" \${blocked?'disabled':''}>
@@ -989,11 +1005,18 @@ function showCodexSetup(hook, config, health, canOpen, command, cliRunning) {
     ((settings.autoRename && mode !== 'status-only') || (settings.statusPrefix && (settings.prefixStyle ?? config.prefixStyle) !== 'off'));
   const ready = hook.status === 'installed';
   const previousStep = panel.dataset.step;
-  const triggered = !!health?.lastHookAt && new Date(health.lastHookAt).getTime() >= (hook.configuredAt || 0);
+  const sinceInstall = time => !!time && new Date(time).getTime() >= (hook.configuredAt || 0);
+  const triggered = sinceInstall(health?.lastHookAt);
   const written = triggered && !!health.lastHookWriteAt && !health.lastHookError;
   const expectSummary = settings.autoRename && mode !== 'status-only' && config.llm.enabled;
-  const complete = ready && written && (!expectSummary || (health.lastHookHasSummary && !health.lastHookModelError));
-  panel.hidden = !active || hook.status === 'unavailable' || (complete && !previousStep);
+  const success = expectSummary ? health?.lastSuccessfulSummaryAt : health?.lastSuccessfulWriteAt;
+  const failure = triggered && (health.lastHookError || (expectSummary && health.lastHookModelError));
+  const lastSuccess = health?.lastHookError ? health.lastSuccessfulWriteAt : success;
+  const repeated = failure && sinceInstall(health.otherHookFailureAt) && new Date(health.otherHookFailureAt) > new Date(lastSuccess || 0);
+  const complete = ready && written && !failure && (!expectSummary || health.lastHookHasSummary);
+  const established = triggered && sinceInstall(success) && !repeated;
+  panel.hidden = !active || hook.status === 'unavailable' || (ready && (
+    (triggered && health.lastHookLocked && !health.lastHookError) || (complete ? !previousStep : established)));
   if (panel.hidden) {
     delete panel.dataset.step;
     get('codexLaunchStatus').textContent = '';
@@ -1007,17 +1030,14 @@ function showCodexSetup(hook, config, health, canOpen, command, cliRunning) {
   const labels = { not_installed: '尚未挂载', partial: '部分钩子未加载', untrusted: '等待信任', disabled: '有钩子被禁用',
     unverified: '待核验', error: '配置异常', installed: '等待首次触发' };
   if (triggered) labels.installed = health.lastHookError ? '已触发，写入失败' : '已触发，等待标题写入';
-  if (written && expectSummary) labels.installed = health.lastHookLocked ? '只更新了进度，标题受保护' : '已更新进度，等待 AI 标题';
+  if (written && expectSummary) labels.installed = '已更新进度，等待 AI 标题';
   if (triggered && expectSummary && health.lastHookModelError) labels.installed = '已触发，摘要生成失败';
   const count = hook.expectedCount ? ' · ' + hook.trustedEnabledCount + '/' + hook.expectedCount + ' 已信任并启用' : '';
   get('codexHeading').textContent = 'Codex 自动同步 · ' + (labels[hook.status] || hook.status) + count;
   let hint = hook.detail;
   if (ready) hint = triggered ? (health.lastHookError || '最近触发于 ' + fmtTime(health.lastHookAt) + '。可在诊断中查看写入记录。')
     : '可以关闭 CLI。回到 Codex 桌面端，新建会话并发送一条具体任务。若仍无触发记录，请完全退出并重新打开 Codex。';
-  if (ready && written && expectSummary) {
-    if (health.lastHookLocked) hint = '要重算这条旧会话，请在「会话」找到它，点「更多」将名称保护改为「未锁定」，再点「AI 重算」预览并采用。';
-    else hint = '请发送一条具体任务。自动命名按设置的轮次运行，已有会话可通过「更多 → AI 重算」预览。';
-  }
+  if (ready && written && expectSummary) hint = '请发送一条具体任务。自动命名按设置的轮次运行，已有会话可通过「更多 → AI 重算」预览。';
   if (ready && triggered && expectSummary && health.lastHookModelError) {
     hint = health.lastHookModelError + '。请在「设置」中点「用示例测试」，再通过「更多 → AI 重算」重试。';
   }
@@ -1136,7 +1156,7 @@ function renderHooks(data) {
     get('syncHealth').textContent = health ? [
       (health.lastHookAt ? '上次触发 ' + when(health.lastHookAt) : '尚未收到 Codex 钩子事件') + '   ·   上次写入 ' + when(health.lastWriteAt),
       health.lastHookAt ? (health.lastHookError ? '本次钩子写入失败，' + health.lastHookError : health.lastHookWriteAt ? '本次钩子写入 · ' + when(health.lastHookWriteAt) : '本次钩子尚无写入记录') : '',
-      health.lastHookAt && (health.lastHookLocked ? '标题受保护，仅同步进度' : health.lastHookModelError ? '摘要生成失败，' + health.lastHookModelError
+      health.lastHookAt && !health.lastHookLocked && (health.lastHookModelError ? '摘要生成失败，' + health.lastHookModelError
         : health.lastHookHasSummary ? '最近触发的会话已有 AI 标题' : '最近触发的会话尚无 AI 标题'),
       health.pending ? [health.pendingDone ? health.pendingDone + ' 条会话可补完成标记' : '',
         health.pending > health.pendingDone ? (health.pending - health.pendingDone) + ' 条会话可更新其他进度' : ''].filter(Boolean).join(' · ') : '暂无待补进度',
@@ -1751,34 +1771,54 @@ async function checkVersion() {
   if (!status) return;
   const check = ++versionCheck;
   let message = '无法核实本地版本';
-  let detail = '请确认面板可用并重新检查。';
+  let hint = '请确认面板可用并重新检查。';
+  let detail = '';
   try {
     const response = await fetch('/api/version', { cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(4000) });
-    const { running, disk } = response.ok ? (await response.json() ?? {}) : {};
+    const { running, disk, commit } = response.ok ? (await response.json() ?? {}) : {};
     const valid = build => typeof build?.version === 'string' && build.version && typeof build.fingerprint === 'string' && build.fingerprint;
     const same = (left, right) => left.version === right.version && left.fingerprint === right.fingerprint;
     const label = build => 'v' + build.version + ' · ' + build.fingerprint;
     if (valid(running) && valid(disk)) {
-      detail = '运行中 ' + label(running) + '，本机文件 ' + label(disk) + '。';
+      detail = ['管理台 ' + label(running), '本机文件 ' + label(disk), commit && '启动时提交 ' + commit].filter(Boolean).join('\\n');
       if (!same(running, disk)) {
         message = '需重启面板';
-        detail += '请退出面板后重新打开。';
+        hint = '请退出面板后重新打开。';
       } else if (valid(pageVersion)) {
-        message = same(pageVersion, running) ? '本地已是最新' : '页面可刷新';
-        if (message === '页面可刷新') detail += '请用浏览器重新加载本页。';
+        const matches = same(pageVersion, running);
+        message = matches ? '本机版本一致' : '页面可刷新';
+        hint = matches ? '仅核对本机，可在诊断中检查 GitHub 正式版。' : '请用浏览器重新加载本页。';
       }
     }
   } catch (error) {
     if (error.name === 'TypeError') {
       message = '连接已断开';
-      detail = '请确认本地面板正在运行。';
+      hint = '请确认本地面板正在运行。';
     }
   }
-  if (check !== versionCheck) return;
+  const info = get('buildInfo');
+  if (check !== versionCheck || !info) return;
   status.textContent = message;
-  status.title = detail;
-  status.classList.toggle('notice', message !== '本地已是最新');
+  status.title = hint;
+  info.textContent = detail || hint;
+  status.classList.toggle('notice', message !== '本机版本一致');
 }
+
+get('releaseCheck').onclick = async () => {
+  const button = get('releaseCheck');
+  const result = get('releaseResult');
+  button.disabled = true;
+  result.textContent = '正在检查 GitHub 正式版…';
+  try {
+    const release = await api('/api/version/release', { method: 'POST', signal: AbortSignal.timeout(8000) });
+    const labels = { update: '有可用更新', current: '已是最新版本', ahead: '本机版本较新' };
+    result.textContent = 'GitHub 最新正式版 v' + release.latest + ' · ' + labels[release.status];
+  } catch (error) {
+    result.textContent = '检查失败，' + error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
 
 async function refreshAll() {
   checkVersion();
@@ -1841,6 +1881,7 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
   }
 
   const running = readLocalVersion() ?? { version: PACKAGE_VERSION, fingerprint: null };
+  const commit = readCommit();
   const html = renderPage(running);
   let lastActivity = Date.now();
   let server;
@@ -2015,7 +2056,18 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
         return;
       }
       if (req.method === 'GET' && pathname === '/api/version') {
-        return sendJson(res, 200, { running, disk: readLocalVersion() });
+        return sendJson(res, 200, { running, disk: readLocalVersion(), commit });
+      }
+      if (req.method === 'POST' && pathname === '/api/version/release') {
+        if (req.headers['content-type'] !== 'application/json' || (req.headers.origin && req.headers.origin !== url)) {
+          return sendJson(res, 403, { error: '请从本机管理台检查更新' });
+        }
+        try {
+          return sendJson(res, 200, await checkRelease(running.version));
+        } catch (error) {
+          const reason = error.name === 'TimeoutError' ? '连接 GitHub 超时' : error instanceof TypeError ? '无法连接 GitHub' : error.message;
+          return sendJson(res, 502, { error: reason });
+        }
       }
       if (req.method === 'GET' && pathname === '/api/ping') {
         return sendJson(res, 200, { ok: true, pid: process.pid });
@@ -2242,11 +2294,7 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
       if (req.method === 'POST' && pathname === '/api/shutdown') {
         if (updating || applyingPreviews.size) return sendJson(res, 409, { error: '标题仍在处理中，请完成后再退出' });
         sendJson(res, 200, { ok: true });
-        setTimeout(() => {
-          cleanupInfo();
-          server.close(() => process.exit(0));
-          process.exit(0);
-        }, 150);
+        setTimeout(shutdown, 150);
         return;
       }
       sendJson(res, 404, { error: 'Not Found' });
@@ -2267,24 +2315,34 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
   });
 
   const addr = server.address();
-  const stopReconciliation = startReconciliation();
-  server.once('close', () => stopReconciliation?.());
+  const stopReconciliation = startReloadableReconciliation();
+  let stopping;
+  const stopBackground = () => stopping ??= stopReconciliation();
+  function shutdown() {
+    if (stopping) return;
+    setTimeout(() => process.exit(0), 12000).unref();
+    const closed = new Promise(resolve => server.close(resolve));
+    void Promise.allSettled([stopBackground(), closed]).then(() => process.exit(0));
+  }
   const actualPort = typeof addr === 'object' && addr ? addr.port : desiredPort;
   const url = `http://${host}:${actualPort}`;
   atomicWriteJson(UI_INFO_PATH, { url, port: actualPort, pid: process.pid, startedAt: new Date().toISOString() });
 
   const idleTimer = setInterval(() => {
     const idleMinutes = loadConfig().ui?.idleShutdownMinutes ?? 45;
-    if (idleMinutes > 0 && !updating && Date.now() - lastActivity > idleMinutes * 60 * 1000) {
-      cleanupInfo();
-      clearInterval(idleTimer);
-      server.close(() => process.exit(0));
-    }
+    if (idleMinutes > 0 && !updating && !applyingPreviews.size && Date.now() - lastActivity > idleMinutes * 60 * 1000) shutdown();
   }, idleCheckIntervalMs);
   idleTimer.unref();
 
-  process.on('SIGINT', () => { cleanupInfo(); process.exit(0); });
-  process.on('SIGTERM', () => { cleanupInfo(); process.exit(0); });
+  server.once('close', () => {
+    clearInterval(idleTimer);
+    process.off('SIGINT', shutdown);
+    process.off('SIGTERM', shutdown);
+    cleanupInfo();
+    void stopBackground();
+  });
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 
   if (openBrowser) openBrowserUrl(url);
   return { url, port: actualPort, server };

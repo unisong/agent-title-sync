@@ -2,7 +2,7 @@
 
 # Agent Title Sync
 
-**Zero-dependency, cross-platform native-language session titles & live lifecycle status (`⏳ / ⏸️ / ✅ / ❌`) for all your local AI Coding Agents — Hooks + MCP + On-Demand Web Console**
+**Name sessions in your language and see task progress in the titles of Codex, Claude Code, Antigravity and other coding agents.**
 
 [![Node.js >= 22.5](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-0ea5e9)](#key-features)
@@ -12,11 +12,20 @@
 
 [简体中文](./README.md) | **English**
 
-<br/>
-
-<img src="./assets/hero-demo.svg" width="100%" alt="Agent Title Sync Before and After Animated Demo" />
+**[Download the latest release](https://github.com/unisong/agent-title-sync/releases/latest)** · [Upgrading](#upgrading-and-checking-for-updates) · [CLI setup](#cli-setup)
 
 </div>
+
+## Download and start
+
+1. Install [Node.js](https://nodejs.org/) (**24 LTS** recommended). Under **Assets** on the [latest release page](https://github.com/unisong/agent-title-sync/releases/latest), download `agent-title-sync-vX.Y.Z.zip`. Extract the entire ZIP to a permanent folder and keep it there. No Git or `npm install` required.
+2. On **Windows**, double-click `launch-ui.vbs`. On **macOS or Linux**, or if Windows scripting is unavailable, run `node --no-warnings ./bin/agent-title-sync.mjs ui` in the extracted `agent-title-sync` directory.
+3. Under **设置 → AI 摘要模型** (Settings → AI summary model), enter an OpenAI-compatible endpoint and model ID. Set the title language and save. Under **诊断** (Diagnostics), select **挂载 / 修复** (Install / Repair) for each client you use.
+4. **For Codex**, type `/hooks` in the CLI. Review and trust the four Agent Title Sync hooks. Once the console shows **4/4**, start a new chat with a specific task. Progress may appear first. The title awaits the model's response, and the client controls when the sidebar refreshes.
+
+Automatic naming works with the console closed. Strict protection preserves manual names and titles of uncertain origin by default. To freeze progress too, choose **更多 → 完全锁定** (More → Full lock) on the session row.
+
+<img src="./assets/console-sessions.png" width="100%" alt="Sessions console with sample titles, progress and tasks that need attention" />
 
 ---
 
@@ -31,7 +40,7 @@ When running multiple local AI coding agents side by side (**Claude Code, OpenAI
 
 **Agent Title Sync** combines lifecycle hooks and native plugins with a conversation summarizer, a standard MCP server (9 tools), and an on-demand Web Console. Each client controls when its sidebar refreshes.
 
-## Recommended settings and title management in 1.5
+## Recommended settings and title management
 
 ### Restore a title or distinguish duplicate sessions in Sessions
 
@@ -42,25 +51,31 @@ When running multiple local AI coding agents side by side (**Claude Code, OpenAI
 ### Choose a recommended effect in Settings
 
 - Choose **Daily** (日常推荐), **Compact sidebar** (窄侧栏) or **Quiet** (少打扰). Presets change only global title and progress styles. Client-specific settings and title protection stay intact. Review the preview and select **Save settings** (保存设置) to use a preset for future titles. Existing titles are never rewritten automatically.
+
+<img src="./assets/console-settings.png" width="100%" alt="Settings console with title and progress presets and a sample sidebar preview" />
+
 - Use **Adjust title and progress** (调整标题与进度) to change the naming style, detail level, shared title limit, progress markers and protection. Project aliases and learning from manual renames are under **More settings** (更多设置).
 - AI configuration is in its own **AI summary model** (AI 摘要模型) disclosure. **Load available models** (读取可用模型) asks the saved compatible endpoint for `/models` through the local console and shows the IDs and labels it returns. The list may reflect only the models the endpoint exposes. You can still type an ID manually. **Test with sample** (用示例测试) runs the entered model against the saved endpoint only when you select it, and may incur charges.
 - Learning from manual renames is off by default. Enable it under **More settings** to collect local suggestions. Adopting and saving a suggestion never changes existing titles. Forgetting a suggestion or clearing statistics does not remove title history.
 
-## Task progress and actions in 1.3
+## Task progress and actions
 
 In **Session** (会话), select **Needs my attention** (需要我处理) to see all outstanding tasks, or filter by permission requests, pending decisions, reviews, failures or possible stalls. Click the active filter again to clear it. Counts include all pages matching the selected client, search and subtask scope. Each flagged session shows a reason, with the last activity and step when available. The list refreshes about every 20 seconds while visible and idle.
 
 Choose progress detail under **Settings → Adjust title and progress** (设置 → 调整标题与进度). A stage such as `🧪 测试中` reflects recorded activity. Detailed mode adds the number of completed steps and the total only when a plan provides both, as in `🧪 测试中 2/5`. Missing data falls back to the stage or basic status.
 
 - Codex and Claude Code check sidebar progress roughly every 20 seconds while the updated Web Console or MCP server runs. Codex also requires `agents.codex.reconcile` to be enabled.
-- DeepSeek Harness updates through native plugin events. Other clients retain basic status markers. After upgrading, restart the console, reconnect MCP and reload persistent plugins.
+- DeepSeek Harness updates through native plugin events. Other clients retain basic status markers.
 - A possible stall only prompts a review. It never renames a session or stops a process. The check requires current-turn activity records followed by the configured period of inactivity. It skips sessions with insufficient evidence, tools still running or an explicit request for input.
 
-## Upgrading to 1.2.1
+## Upgrading and checking for updates
 
-Version 1.2.1 separates the preferred level of detail from the total character limit. The Web Console header shows the version and source fingerprint. When you open, refresh or return to the page, the console compares the page, the running server and the files on disk. “本地已是最新” means all three match. This check never contacts GitHub. If you see “页面可刷新”, reload the page in your browser. If you see “需重启面板”, close and reopen the console.
+Before updating, consider backing up `config.json` and `state.sqlite` in `~/.agent-title-sync/`. For older installations that use `state.json`, the first database access imports it into SQLite and leaves the original file in place.
 
-Before upgrading, close the old console, stop the old `agent-titles` MCP server and back up `config.json` and the existing state files in `~/.agent-title-sync/`. On first access, the new database imports `state.json` into `state.sqlite` and leaves the original file in place. Subsequent changes go to SQLite. Restart the console, reconnect the MCP server and reload any persistent client plugins after updating the code. Existing processes keep running the old code until reloaded.
+- **When moving from v1.5.3 or earlier to v1.5.4 or later**, exit the old console and launch it once from the new folder. Reconnect `agent-titles` if you use MCP, and reload any persistent client plugins. Update MCP paths that point directly to the previous directory.
+- **Starting with v1.5.4**, the MCP tools and the console's background sync check for local source changes about every 20 seconds. When you update the same folder, they try to reload after two consecutive checks see the same new files. Restart the relevant service for changes to the watcher or MCP transport itself.
+- **本机版本一致** means the page, running console and files on disk match. For **页面可刷新**, reload the browser page. For **需重启面板**, exit and reopen the console. Reloading the background sync leaves the open page unchanged.
+- Under **诊断 → 版本与更新** (Diagnostics → Version and updates), expand **本机版本详情** for source fingerprints and the commit ID when available. The console queries GitHub for the latest stable release only when you select **检查更新** (Check for updates). You choose when to download and install it.
 
 ---
 
@@ -103,7 +118,9 @@ Any agent supporting **MCP stdio** or **command hooks** works immediately with `
 
 ---
 
-## Quick Start
+## CLI setup
+
+`package.json` specifies **Node.js `>= 22.5.0`**. We recommend **24 LTS**. On the 22.x line, choose **22.15.0 or later** for built-in SQLite and Zstd support without extra flags.
 
 ```bash
 git clone https://github.com/unisong/agent-title-sync.git
@@ -126,7 +143,7 @@ node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
 node --no-warnings ./bin/agent-title-sync.mjs ui
 ```
 
-Under **Settings → More settings → Console runtime**, set the idle exit to 5–1440 minutes or `0` to keep the console running. The default remains 45 minutes; the in-page exit button always closes it manually.
+Under **Settings → More settings → Console runtime**, set the idle timeout to 5–1440 minutes or `0` to keep the console running. The default is 45 minutes. Closing the browser tab leaves the service running until it times out. To exit immediately, select **诊断 → 高级操作 → 退出面板** (Diagnostics → Advanced actions → Exit console).
 
 - **Codex** — After installation or a command change, open the console. On Windows choose **打开 Codex CLI**. If all pending hooks belong to Agent Title Sync, choose **2. Trust all and continue** and press Enter. Once the console shows **4/4**, close the CLI and send a specific task in a new Codex Desktop chat.
 
@@ -143,6 +160,8 @@ Under **Settings → More settings → Console runtime**, set the idle exit to 5
 The following commands use `agent-title-sync` as shorthand for `node --no-warnings ./bin/agent-title-sync.mjs`. Hooks read the saved rules from `~/.agent-title-sync/config.json`.
 
 ### Troubleshooting missing Codex titles or progress
+
+Starting with v1.5.4, the console hides the setup guide after a successful verification. If only one session keeps its old name, check its row for **标题受保护** (title protected) or a summary error before reinstalling hooks.
 
 Codex runs the naming hooks when you submit a message and when a turn ends. The Web Console can stay closed. Keep your model gateway available. On a network failure, timeout, or HTTP 408, 429 or 5xx, a first-turn worker rechecks the session, title and settings before one retry. The retry uses twice the configured timeout, capped at 60 seconds.
 
@@ -264,6 +283,12 @@ npm test
 
 # Cleanly remove all hooks installed by agent-title-sync (leaving other hooks untouched)
 node --no-warnings ./bin/agent-title-sync.mjs hooks uninstall all
+```
+
+To package a source release, replace `vX.Y.Z` with the verified release tag. `git archive` includes only committed files. Extract the ZIP and run `npm test` inside it before uploading the archive to GitHub Releases.
+
+```bash
+git archive --format=zip --prefix=agent-title-sync/ --output=../agent-title-sync-vX.Y.Z.zip vX.Y.Z
 ```
 
 ## License

@@ -724,6 +724,7 @@ async function collectSessions({ agent = 'all', status = 'all', query = '', limi
             locked: protection.locked,
             fullyLocked: !!rec?.fullyLocked,
             lastWriteError: rec?.lastWriteError || undefined,
+            lastHookModelError: ag === 'codex' && !protection.locked && canUpdateTitle(cfg, ag) ? rec?.lastHookModelError || undefined : undefined,
             lockReason: rec?.fullyLocked ? '完全锁定' : protection.locked && rec?.locked ? '正文已锁定'
               : protection.locked ? (item.titleSource === 'manual' ? '手动命名' : '外部改名或来源未知') : '',
             needsRetitle: !item.internal && !protection.locked && !rec?.greeting && needsRetitle(core, cfg.llm.language,
@@ -1394,11 +1395,27 @@ export async function getSyncHealth({ includePending = true } = {}) {
   const recent = records.reduce((last, record) => record.lastHookAt > (last?.lastHookAt || 0) ? record : last, null);
   const hook = recent?.lastHookAt;
   const written = latest('lastWriteAt');
+  const successful = events.filter(entry => entry.ok && entry.sessionId && !entry.error && ['start', 'stop', 'wait', 'error'].includes(entry.event));
+  const lastWrite = Math.max(latest('lastHookWriteAt'), Date.parse(successful[0]?.ts) || 0);
+  let summaryAt = Date.parse(successful.find(entry => entry.action === 'llm')?.ts) || 0;
+  let otherFailure = 0;
+  for (const record of records) {
+    if (!record.lastHookAt) continue;
+    if (record.llmTitledTurn && record.titles && !record.locked && !record.lastHookModelError && record.lastHookWriteAt >= record.lastHookAt) {
+      summaryAt = Math.max(summaryAt, record.lastHookWriteAt);
+    }
+    if (record === recent) continue;
+    const sameFailure = recent?.lastWriteError ? record.lastWriteError : recent?.lastHookModelError && record.lastHookModelError;
+    if (sameFailure) otherFailure = Math.max(otherFailure, record.lastHookAt);
+  }
   const failure = events.find(entry => entry.ok === false || entry.error);
   const pending = includePending ? await reconcileCodex() : null;
   return { codex: {
     lastHookAt: hook ? new Date(hook).toISOString() : null,
     lastHookWriteAt: recent?.lastHookWriteAt >= hook ? new Date(recent.lastHookWriteAt).toISOString() : null,
+    lastSuccessfulWriteAt: lastWrite ? new Date(lastWrite).toISOString() : null,
+    lastSuccessfulSummaryAt: summaryAt ? new Date(summaryAt).toISOString() : null,
+    otherHookFailureAt: otherFailure ? new Date(otherFailure).toISOString() : null,
     lastHookError: recent?.lastWriteError || '',
     lastHookLocked: Boolean(recent?.locked),
     lastHookModelError: recent?.lastHookModelError || '',
@@ -1462,10 +1479,8 @@ export async function syncRunningProgress({ now = Date.now() } = {}) {
 
 export function startReconciliation() {
   const interval = PROGRESS_INTERVAL;
-  let busy = false;
+  let pending;
   async function check() {
-    if (busy) return;
-    busy = true;
     try {
       const config = loadConfig();
       const reconcile = config.agents.codex.enabled && config.agents.codex.reconcile;
@@ -1475,13 +1490,18 @@ export function startReconciliation() {
       }
     } catch (error) {
       appendEventLog({ agent: 'codex', event: 'reconcile', action: 'check', ok: false, error: error.message });
-    } finally {
-      busy = false;
     }
   }
-  const initial = setTimeout(check, 2500).unref();
-  const timer = setInterval(check, interval).unref();
-  return () => { clearTimeout(initial); clearInterval(timer); };
+  function schedule() {
+    pending ??= check().finally(() => { pending = undefined; });
+  }
+  const initial = setTimeout(schedule, 2500).unref();
+  const timer = setInterval(schedule, interval).unref();
+  return () => {
+    clearTimeout(initial);
+    clearInterval(timer);
+    return pending;
+  };
 }
 
 function restyledTitle(record, cfg, agent, cwd, locked) {
