@@ -225,6 +225,7 @@ const renderPage = pageVersion => `<!doctype html>
   #versionDetails { line-height: 1.8; }
   #versionDetails summary { cursor: pointer; }
   .header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .header-actions a { text-decoration: none; line-height: normal; white-space: nowrap; }
   .tabs { display: flex; gap: 6px; margin: 18px 0 16px; border-bottom: 1px solid var(--border); padding-bottom: 10px; flex-wrap: wrap; }
   .tab {
     background: transparent; color: var(--muted); border: 1px solid transparent;
@@ -246,18 +247,18 @@ const renderPage = pageVersion => `<!doctype html>
   input, select, textarea { min-width: 0; max-width: 100%; }
   input:focus, select:focus, textarea:focus { border-color: #82b3ff; }
   input::placeholder, textarea::placeholder { color: #8895ab; }
-  button {
+  button, .header-actions a {
     background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
     border-radius: 7px; padding: 7px 13px; cursor: pointer; font-size: 13px; font-weight: 500;
   }
-  button:hover { border-color: #465066; background: #262c38; }
+  button:hover, .header-actions a:hover { border-color: #465066; background: #262c38; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   button.primary:hover { background: var(--accent-hover); }
   button.danger { color: #ff9c9c; border-color: #5a2a2a; }
   button.danger:hover { background: #3a1d1d; }
   button.sm { padding: 4px 9px; font-size: 12px; }
   button:disabled, select:disabled { opacity: 0.55; cursor: not-allowed; }
-  button:active:not(:disabled) { background: #244980; }
+  button:active:not(:disabled), .header-actions a:active { background: #244980; }
   .table-wrap { overflow-x: auto; }
   .table-wrap td { overflow-wrap: anywhere; }
   table { width: 100%; border-collapse: collapse; }
@@ -416,6 +417,7 @@ const renderPage = pageVersion => `<!doctype html>
       <span id="globalBadge" class="pill"><span class="dot muted"></span><span>加载中...</span></span>
       <button onclick="refreshAll()">刷新</button>
       <button onclick="switchTab('hooks')">诊断</button>
+      <a href="https://github.com/unisong/agent-title-sync" target="_blank" rel="noopener noreferrer" title="在新标签页打开 unisong/agent-title-sync">GitHub 仓库 <span aria-hidden="true">↗</span></a>
     </div>
   </header>
 

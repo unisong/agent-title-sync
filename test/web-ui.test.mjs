@@ -55,6 +55,7 @@ test('local version checks stay offline and only an explicit console POST checks
   assert.deepEqual(disk, running);
   if (commit !== null) assert.match(commit, /^[a-f0-9]{7,40}$/);
   const html = await (await fetch(url + '/', { signal: AbortSignal.timeout(5000) })).text();
+  assert.match(html, /<a href="https:\/\/github\.com\/unisong\/agent-title-sync" target="_blank" rel="noopener noreferrer"[^>]*>GitHub 仓库/);
   assert.match(html, /尚未检查 GitHub 正式版/);
   const script = html.match(/<script>([\s\S]+?)<\/script>/)[1];
   const checks = [];
