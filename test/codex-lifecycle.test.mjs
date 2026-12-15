@@ -265,6 +265,69 @@ test('large active rollouts read only newly appended tool activity and keep the 
   assert.ok(read.mock.calls.reduce((sum, call) => sum + call.result, 0) < 2048);
 });
 
+test('a resumed Desktop prompt preview is recovered on a follow-up without overriding manual edits', async context => {
+  const { handleHookEvent, runAsyncWorker, getSyncHealth, regenerateSingleSession, applyRegeneratedTitle } = await import('../src/engine.mjs');
+  const { getSessionRecord, saveConfig, upsertSessionRecord } = await import('../src/config.mjs');
+  const settings = new DatabaseSync(path.join(codex.CODEX_DIR, '.codex-global-state.sqlite'));
+  settings.exec('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)');
+  context.after(() => { settings.exec('DROP TABLE settings'); settings.close(); });
+  database.exec('DROP TABLE IF EXISTS threads; CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, first_user_message TEXT, created_at_ms INTEGER, rollout_path TEXT)');
+  saveConfig({ protectionMode: 'strict', titleStyle: 'topic', llm: { enabled: true, baseUrl: 'https://mock.invalid', retitleOnTurns: [1] } });
+  const id = '01a27452-54ab-7e33-a72a-111111111111';
+  const created = Number.parseInt(id.replaceAll('-', '').slice(0, 12), 16);
+  const link = 'https://example.com/agent-title-sync.git';
+  const root = '我已经将 [' + link + '](' + link + ') 部署在另一台电脑上，请帮我检查为什么新会话没有生成标题。';
+  const preview = root.replace('[' + link + '](' + link + ')', link).slice(0, 59).trimEnd() + '…';
+  const current = '⏳ ' + preview;
+  const file = transcript('resumed.jsonl', [{ type: 'session_meta', payload: { id, originator: 'Codex Desktop' } }, message('user', '继续')]);
+  database.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?)').run(id, current, root, created + 6 * 3600000, file);
+  const writeIndex = (name, at) => fs.appendFileSync(codex.CODEX_INDEX_PATH, JSON.stringify({ id, thread_name: name, updated_at: new Date(at) }) + String.fromCharCode(10));
+  writeIndex(preview, created + 54000);
+  writeIndex(current, created + 7 * 3600000);
+  const record = { lastHookAt: Date.now(), lastWrittenTitle: current, lastWrittenCore: preview, coreTitle: preview, locked: true, turnCount: 3 };
+  upsertSessionRecord('codex', id, record);
+  const hint = { event: 'start', transcriptPath: file };
+  assert.equal(codex.readTitle(id, hint).desktopPreview, true);
+  assert.deepEqual((await codex.readContext(id, hint)).userMessages, [root, '继续']);
+  upsertSessionRecord('codex', id, { manualAt: Date.now() });
+  assert.equal(codex.readTitle(id, hint).desktopPreview, undefined);
+  upsertSessionRecord('codex', id, { manualAt: undefined });
+  const model = context.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.ok(options.body.includes('另一台电脑'));
+    const content = JSON.stringify({ titles: { standard: '排查自动标题同步' }, state: 'done', keepTitle: false });
+    return Response.json({ choices: [{ message: { content } }] });
+  });
+  const candidate = await regenerateSingleSession('codex', id, { apply: false });
+  assert.ok(candidate.ok);
+  const manualKey = 'manually-named-thread:' + JSON.stringify(['local', null, id]);
+  settings.prepare('INSERT INTO settings VALUES (?,?)').run(manualKey, 'true');
+  assert.equal((await applyRegeneratedTitle(candidate)).skipped, true);
+  assert.equal(codex.readTitle(id).rawTitle, current);
+  settings.prepare('DELETE FROM settings WHERE key=?').run(manualKey);
+  const jobs = [];
+  const invoke = turn => handleHookEvent('codex', 'UserPromptSubmit', { session_id: id, turn_id: turn, prompt: '继续', transcript_path: file }, job => jobs.push(job));
+  await invoke('resumed');
+  assert.equal(jobs[0].canRename, true);
+  await runAsyncWorker(jobs[0]);
+  assert.equal(codex.readTitle(id).rawTitle, '⏳ 排查自动标题同步');
+  assert.equal(getSessionRecord('codex', id).locked, false);
+  assert.equal((await getSyncHealth({ includePending: false })).codex.lastHookHasSummary, true);
+  await invoke('next');
+  assert.equal(jobs.length, 1);
+  assert.equal(model.mock.callCount(), 2);
+
+  // On first contact the preview itself may take the entire title budget.
+  const freshId = '01a27452-54ab-7e33-a72a-222222222222';
+  const freshFile = transcript('first-contact.jsonl', [{ type: 'session_meta', payload: { id: freshId, originator: 'Codex Desktop' } }, message('user', '继续')]);
+  database.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?)').run(freshId, preview, root, created, freshFile);
+  fs.appendFileSync(codex.CODEX_INDEX_PATH, JSON.stringify({ id: freshId, thread_name: preview, updated_at: new Date(created + 54000) }) + String.fromCharCode(10));
+  await handleHookEvent('codex', 'UserPromptSubmit', { session_id: freshId, turn_id: 'new', prompt: '继续', transcript_path: freshFile }, job => jobs.push(job));
+  assert.equal(jobs[1].canRename, true);
+  await runAsyncWorker({ ...jobs[1], checkFirstTitle: false });
+  assert.equal(codex.readTitle(freshId).rawTitle, '⏳ 排查自动标题同步');
+  assert.equal(model.mock.callCount(), 3);
+});
+
 test('Codex Desktop native names are recognized before and after a first-turn summary, with manual edits protected', async context => {
   const { handleHookEvent, runAsyncWorker } = await import('../src/engine.mjs');
   const { getSessionRecord, saveConfig } = await import('../src/config.mjs');
@@ -296,12 +359,13 @@ test('Codex Desktop native names are recognized before and after a first-turn su
     fs.appendFileSync(codex.CODEX_INDEX_PATH, JSON.stringify({ id: sessionId, thread_name: name, updated_at: updatedAt }) + '\n');
   };
   const update = '2026-12-14T02:00:15.256373Z';
+  const trailingNoise = '2026-12-14T02:01:01.000Z info [worker] unrelated event\n'.repeat(12000);
   const jobs = [];
   await handleHookEvent('codex', 'UserPromptSubmit', payload, job => jobs.push(job));
   const model = context.mock.method(globalThis, 'fetch', async () => {
     writeDesktopName(native, update);
-    fs.writeFileSync(generation, '2026-12-14T02:00:15.245Z info [ephemeral-generation] ephemeral_generation_token_usage feature=thread_title status=success totalTokens=30\n');
-    fs.writeFileSync(response, `2026-12-14T02:00:15.259Z info [AppServerConnection] response_routed conversationId=${sessionId} durationMs=11 errorCode=null method=thread/name/set originWebcontentsId=null queueWaitMs=0\n`);
+    fs.writeFileSync(generation, '2026-12-14T02:00:15.245Z info [ephemeral-generation] ephemeral_generation_token_usage feature=thread_title status=success totalTokens=30\n' + trailingNoise);
+    fs.writeFileSync(response, `2026-12-14T02:00:15.259Z info [AppServerConnection] response_routed conversationId=${sessionId} durationMs=11 errorCode=null method=thread/name/set originWebcontentsId=null queueWaitMs=0\n` + trailingNoise);
     const content = JSON.stringify({ keyword: '数据库', summaries: { standard: '排查连接池故障' }, state: 'done', keepTitle: false });
     return Response.json({ choices: [{ message: { content } }] });
   });
@@ -336,4 +400,57 @@ test('Codex Desktop native names are recognized before and after a first-turn su
   await handleHookEvent('codex', 'UserPromptSubmit', { ...payload, turn_id: 'second' }, job => jobs.push(job));
   assert.equal(getSessionRecord('codex', sessionId).locked, true);
   assert.equal(codex.readTitle(sessionId).rawTitle, `⏳ ${native}`);
+});
+
+test('a verified Codex Desktop title escapes a legacy lock, while an explicit manual lock remains protected', async context => {
+  const { listAllSessions, scanOutdatedTitles } = await import('../src/engine.mjs');
+  const { getSessionRecord, loadConfig, saveConfig, upsertSessionRecord } = await import('../src/config.mjs');
+  const previousConfig = loadConfig();
+  const local = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = home;
+  const settings = new DatabaseSync(path.join(codex.CODEX_DIR, '.codex-global-state.sqlite'));
+  context.after(() => {
+    saveConfig(previousConfig);
+    settings.close();
+    if (local === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = local;
+  });
+  settings.exec('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)');
+  database.exec('DROP TABLE IF EXISTS threads; CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, first_user_message TEXT, created_at_ms INTEGER, rollout_path TEXT)');
+
+  saveConfig({ enabled: true, protectionMode: 'strict', titleStyle: 'keywords',
+    llm: { enabled: true, baseUrl: 'https://mock.invalid', apiKey: '' } });
+  const sessionId = '01a27452-54ab-7e33-a72a-333333333333';
+  const createdAt = Number.parseInt(sessionId.replaceAll('-', '').slice(0, 12), 16);
+  const indexedAt = createdAt + 30000;
+  const updatedAt = new Date(indexedAt).toISOString();
+  const native = 'Check the connection pool';
+  const file = transcript('legacy-desktop-lock.jsonl', [{ type: 'session_meta', payload: { id: sessionId, originator: 'Codex Desktop' } }]);
+  database.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?)').run(sessionId, native, '排查连接池故障', createdAt + 6 * 3600000, file);
+  fs.mkdirSync(path.dirname(codex.CODEX_INDEX_PATH), { recursive: true });
+  fs.appendFileSync(codex.CODEX_INDEX_PATH, JSON.stringify({ id: sessionId, thread_name: native, updated_at: updatedAt }) + '\n');
+  const logFolder = path.join(home, 'Packages', 'OpenAI.Codex_2p2nqsd0c76g0', 'LocalCache', 'Local', 'Codex', 'Logs',
+    ...updatedAt.slice(0, 10).split('-'));
+  fs.mkdirSync(logFolder, { recursive: true });
+  const instance = 'codex-desktop-11112222-3333-4444-8888-555566667777';
+  const generatedAt = new Date(indexedAt - 15).toISOString();
+  const writtenAt = new Date(indexedAt + 4).toISOString();
+  fs.writeFileSync(path.join(logFolder, instance + '-100-t0-i1-000022-0.log'),
+    `${generatedAt} info [ephemeral-generation] ephemeral_generation_token_usage feature=thread_title status=success totalTokens=30\n`);
+  fs.writeFileSync(path.join(logFolder, instance + '-200-t0-i1-000121-0.log'),
+    `${writtenAt} info [AppServerConnection] response_routed conversationId=${sessionId} durationMs=11 errorCode=null method=thread/name/set originWebcontentsId=null queueWaitMs=0\n`);
+  upsertSessionRecord('codex', sessionId, { locked: true, status: 'done' });
+
+  const [automatic] = await listAllSessions({ agent: 'codex', limit: 0 });
+  assert.equal(automatic.titleSource, 'automatic');
+  assert.equal(automatic.locked, false);
+  const full = await scanOutdatedTitles({ agent: 'codex', full: true });
+  assert.deepEqual(full.items.map(item => item.sessionId), [sessionId]);
+  assert.equal(full.counts.protected, 0);
+
+  upsertSessionRecord('codex', sessionId, { locked: true, manualAt: Date.now() });
+  assert.equal(getSessionRecord('codex', sessionId).locked, true);
+  const manual = await scanOutdatedTitles({ agent: 'codex', full: true });
+  assert.deepEqual(manual.items, []);
+  assert.deepEqual(manual.protectedItems.map(item => item.sessionId), [sessionId]);
 });

@@ -23,6 +23,11 @@ function resolveHome(opts) {
   return opts?.homeDir ? path.resolve(opts.homeDir) : os.homedir();
 }
 
+function codexDirectory(opts) {
+  if (!opts?.homeDir && process.env.CODEX_HOME) return path.resolve(process.env.CODEX_HOME);
+  return path.join(resolveHome(opts), '.codex');
+}
+
 function nodeCmd(agent, event, opts = {}) {
   const shim = (opts.runnerShim || ensureRunnerShim()).replace(/\\/g, '/');
   const nodeExe = process.execPath.replace(/\\/g, '/');
@@ -61,13 +66,14 @@ function inspectClaudeStyleHooks(settingsPath, events, inspectCommands) {
   try {
     const data = readJsonSafe(settingsPath);
     const hooks = data?.hooks || {};
-    const present = events.filter((ev) => Array.isArray(hooks[ev]) && hooks[ev].some(isOurHookEntry));
+    const belongs = inspectCommands ? group => Array.isArray(group?.hooks) && group.hooks.some(isCodexHook) : isOurHookEntry;
+    const present = events.filter((ev) => Array.isArray(hooks[ev]) && hooks[ev].some(belongs));
     const status = present.length === events.length ? 'installed' : present.length > 0 ? 'partial' : 'not_installed';
     const info = { status, path: settingsPath, events: present, expectedEvents: events };
     if (inspectCommands) {
-      const commands = present.flatMap(event => hooks[event].flatMap(group => group?.hooks || [])).filter(isOurHookEntry);
+      const commands = present.flatMap(event => hooks[event].flatMap(group => group?.hooks || [])).filter(isCodexHook);
       const detail = inspectCommands(commands);
-      if (detail) return { ...info, status: 'error', detail };
+      if (detail) return { ...info, status: 'error', detail, needsRepair: true };
     }
     return info;
   } catch (err) {
@@ -81,11 +87,15 @@ function installClaudeStyleHooks(agent, settingsPath, events, backupTag, opts = 
   }
   if (!opts.skipBackup) backupFileOnce(settingsPath, backupTag);
   const data = readJsonSafe(settingsPath);
+  const original = agent === 'codex' ? JSON.stringify(data) : null;
   if (!data.hooks || typeof data.hooks !== 'object') data.hooks = {};
 
   for (const ev of events) {
     const existing = Array.isArray(data.hooks[ev]) ? data.hooks[ev] : [];
-    const index = agent === 'codex' ? existing.findIndex(isOurHookEntry) : -1;
+    if (agent === 'codex') {
+      data.hooks[ev] = updateCodexGroups(existing, ev, opts);
+      continue;
+    }
     const cleaned = existing.filter((item) => !isOurHookEntry(item));
     const entry =
       agent === 'gemini'
@@ -109,11 +119,11 @@ function installClaudeStyleHooks(agent, settingsPath, events, backupTag, opts = 
               },
             ],
           };
-    cleaned.splice(index === -1 ? cleaned.length : index, 0, entry);
+    cleaned.push(entry);
     data.hooks[ev] = cleaned;
   }
 
-  atomicWriteJson(settingsPath, data);
+  if (!original || original !== JSON.stringify(data)) atomicWriteJson(settingsPath, data);
   return { ok: true, path: settingsPath, events };
 }
 
@@ -124,9 +134,13 @@ function uninstallClaudeStyleHooks(settingsPath, events) {
   let removed = 0;
   for (const ev of events) {
     if (!Array.isArray(data.hooks[ev])) continue;
-    const before = data.hooks[ev].length;
-    data.hooks[ev] = data.hooks[ev].filter((item) => !isOurHookEntry(item));
-    removed += before - data.hooks[ev].length;
+    if (events === CODEX_EVENTS) {
+      data.hooks[ev] = updateCodexGroups(data.hooks[ev], ev, null, () => removed++);
+    } else {
+      const before = data.hooks[ev].length;
+      data.hooks[ev] = data.hooks[ev].filter((item) => !isOurHookEntry(item));
+      removed += before - data.hooks[ev].length;
+    }
     if (data.hooks[ev].length === 0) delete data.hooks[ev];
   }
   if (Object.keys(data.hooks).length === 0) delete data.hooks;
@@ -138,8 +152,37 @@ function uninstallClaudeStyleHooks(settingsPath, events) {
 
 const CODEX_EVENTS = ['UserPromptSubmit', 'PermissionRequest', 'Stop', 'Interrupt'];
 
-function inspectCodexHooks(home) {
-  const codexDir = path.join(home, '.codex');
+function isCodexHook(hook) {
+  const command = hook?.commandWindows || hook?.command;
+  return typeof command === 'string' && /[\\/]\.agent-title-sync[\\/]run\.mjs["']?\s+hook\s+codex\s+\w+\s*$/i.test(command);
+}
+
+function updateCodexGroups(groups, event, opts, onRemove) {
+  const entry = opts && { type: 'command', command: nodeCmd('codex', event, opts), timeout: event === 'Interrupt' ? 3 : 8,
+    statusMessage: `Agent Title Sync · ${event}` };
+  let installed = false;
+  const updated = groups.flatMap(group => {
+    if (!Array.isArray(group?.hooks) || !group.hooks.some(isCodexHook)) return [group];
+    const hooks = group.hooks.flatMap(hook => {
+      if (!isCodexHook(hook)) return [hook];
+      if (!entry || installed) {
+        onRemove?.();
+        return [];
+      }
+      installed = true;
+      // A label is part of Codex's trust hash. Preserve it on unchanged installations.
+      if (hook.command === entry.command && !hook.commandWindows && !opts.labelUntrusted?.includes(event)) {
+        return [{ ...hook, timeout: entry.timeout }];
+      }
+      return [entry];
+    });
+    return hooks.length ? [{ ...group, hooks }] : [];
+  });
+  if (entry && !installed) updated.push({ hooks: [entry] });
+  return updated;
+}
+
+function inspectCodexHooks(codexDir) {
   const hooksPath = path.join(codexDir, 'hooks.json');
   if (!fs.existsSync(codexDir)) {
     return { status: 'unavailable', path: hooksPath, detail: '未检测到 ~/.codex 目录' };
@@ -147,15 +190,17 @@ function inspectCodexHooks(home) {
   if (!fs.existsSync(hooksPath)) {
     return { status: 'not_installed', path: hooksPath, events: [], expectedEvents: CODEX_EVENTS };
   }
-  return inspectClaudeStyleHooks(hooksPath, CODEX_EVENTS, commands => {
+  const info = inspectClaudeStyleHooks(hooksPath, CODEX_EVENTS, commands => {
     if (process.platform === 'win32' && commands.some(hook => /^\s*["']/.test(hook.commandWindows || hook.command))) {
       return 'PowerShell 命令缺少调用符 &，请重新挂载 Codex 钩子。';
     }
   });
+  if (info.status === 'installed') info.configuredAt = Math.floor(fs.statSync(hooksPath, { throwIfNoEntry: false })?.mtimeMs || 0);
+  return info;
 }
 
 const CODEX_HOOKS_TIMEOUT_MS = 5000;
-const CODEX_APP_LOOKUP_TIMEOUT_MS = 2500;
+const CODEX_APP_LOOKUP_TIMEOUT_MS = 4000;
 const CODEX_APP_CACHE_MS = 30000;
 let codexAppCache = { expiresAt: 0, executable: null, error: null, pending: null };
 
@@ -273,6 +318,7 @@ function listCodexHooks(home, options = {}) {
       try {
         child = spawnProcess(executable, ['app-server', '--listen', 'stdio://'], {
           cwd: home,
+          env: { ...process.env, CODEX_HOME: options.codexDir },
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'ignore'],
         });
@@ -300,7 +346,8 @@ function listCodexHooks(home, options = {}) {
           if (message.error) return protocolError(`Codex 拒绝 hooks/list 核验：${message.error.message || JSON.stringify(message.error)}`);
           const loaded = message.result?.data?.[0]?.hooks;
           if (!Array.isArray(loaded)) return protocolError('Codex app-server 未返回预期的 hooks/list 钩子数组');
-          finish({ hooks: loaded, errorCode: null, message: null });
+          const { errors = [], warnings = [] } = message.result.data[0];
+          finish({ hooks: loaded, errors, warnings, errorCode: null, message: null });
         }
       });
       timer = setTimeout(() => fail('TIMEOUT', `Codex app-server 在 ${timeoutMs} 毫秒内未返回 hooks/list`, true), timeoutMs);
@@ -338,38 +385,44 @@ export async function getVerifiedHooksStatus(agent = 'all', opts = {}) {
   const hooks = getHooksStatus(agent, opts);
   const info = hooks.codex;
   if (info?.status !== 'installed') return hooks;
-  const result = await listCodexHooks(resolveHome(opts), opts.codexVerification);
+  const result = await listCodexHooks(resolveHome(opts), { ...opts.codexVerification, codexDir: path.dirname(info.path) });
   info.verification = result.hooks
     ? { status: 'verified', executable: result.executable, errorCode: null, message: null }
     : { status: 'unavailable', executable: result.executable, errorCode: result.errorCode, message: result.message };
   if (!Array.isArray(result.hooks)) {
     info.status = 'unverified';
-    info.detail = `已写入配置，但当前无法核验 Codex 钩子（${result.message}）。请检查 Codex 应用是否可用。`;
+    info.detail = `已写入配置，暂时无法核验 Codex 钩子（${result.message}）。请检查 Codex 应用，或在 Codex CLI 内输入 /hooks 查看。`;
     return hooks;
   }
   const expected = CODEX_EVENTS.map(event => event[0].toLowerCase() + event.slice(1));
   const ours = result.hooks.filter(hook => hook?.source === 'user' && hook.sourcePath && path.relative(info.path, hook.sourcePath) === '' &&
-    expected.includes(hook.eventName) && isOurHookEntry(hook));
+    expected.includes(hook.eventName) && isCodexHook(hook));
   info.untrustedEvents = ours.filter(hook => !['trusted', 'managed'].includes(hook.trustStatus)).map(hook => hook.eventName);
   info.disabledEvents = ours.filter(hook => !hook.enabled).map(hook => hook.eventName);
+  info.unnamedEvents = ours.filter(hook => !hook.statusMessage).map(hook => hook.eventName);
+  info.missingEvents = expected.filter(event => !ours.some(hook => hook.eventName === event));
+  const pending = result.hooks.filter(hook => !['trusted', 'managed'].includes(hook?.trustStatus));
+  info.onlyTitleHooksPending = pending.length > 0 && pending.every(hook => ours.includes(hook)) &&
+    !result.errors.length && !result.warnings.length && !info.disabledEvents.length && !info.missingEvents.length;
   info.expectedCount = expected.length;
   info.trustedEnabledCount = new Set(ours.filter(hook => hook.enabled && ['trusted', 'managed'].includes(hook.trustStatus))
     .map(hook => hook.eventName)).size;
   if (info.disabledEvents.length) {
     info.status = 'disabled';
-    info.detail = '请在 Codex 的 /hooks 中检查并启用已禁用的标题钩子。';
+    info.detail = '在 Codex CLI 内输入 /hooks，启用 Agent Title Sync 的钩子并检查待信任项。';
   } else if (info.untrustedEvents.length) {
     info.status = 'untrusted';
-    info.detail = '请在 Codex 的 /hooks 中审核并信任 agent-title-sync 钩子，重新挂载不能代替授权。';
-  } else if (expected.some(event => !ours.some(hook => hook.eventName === event))) {
+    info.detail = info.onlyTitleHooksPending
+      ? '打开 Codex CLI，确认所有待审项均为 Agent Title Sync 后，选择第二项 Trust all and continue。也可输入 /hooks 逐项审核并信任。'
+      : '打开 Codex CLI，选择 Review hooks 或输入 /hooks，审核并信任 Agent Title Sync 的钩子。';
+  } else if (info.missingEvents.length) {
     info.status = 'partial';
-    info.detail = 'Codex 未加载全部标题钩子，请检查 /hooks 和 hooks 功能开关。';
+    info.detail = 'Codex 未加载全部标题钩子。请在 Codex CLI 内输入 /hooks，并检查 hooks 功能开关。';
   }
   return hooks;
 }
 
-function installCodexHooks(home, opts) {
-  const codexDir = path.join(home, '.codex');
+function installCodexHooks(codexDir, opts) {
   const hooksPath = path.join(codexDir, 'hooks.json');
   if (!fs.existsSync(codexDir)) {
     return { ok: false, skipped: true, path: hooksPath, detail: '未检测到 ~/.codex 目录' };
@@ -381,8 +434,8 @@ function installCodexHooks(home, opts) {
   return { ...result, detail: '请在 Codex 的 /hooks 中审核并信任 agent-title-sync 钩子。' };
 }
 
-function uninstallCodexHooks(home) {
-  return uninstallClaudeStyleHooks(path.join(home, '.codex', 'hooks.json'), CODEX_EVENTS);
+function uninstallCodexHooks(codexDir) {
+  return uninstallClaudeStyleHooks(path.join(codexDir, 'hooks.json'), CODEX_EVENTS);
 }
 
 // ---------- Antigravity hooks (~/.gemini/config/hooks.json) ----------
@@ -733,7 +786,7 @@ export function getHooksStatus(agent = 'all', opts = {}) {
   for (const ag of agents) {
     let info;
     if (ag === 'claude') info = inspectClaudeStyleHooks(path.join(home, '.claude', 'settings.json'), CLAUDE_EVENTS);
-    else if (ag === 'codex') info = inspectCodexHooks(home);
+    else if (ag === 'codex') info = inspectCodexHooks(codexDirectory(opts));
     else if (ag === 'antigravity') info = inspectAgyHooks(home);
     else if (ag === 'opencode') info = inspectOpenCodePlugin(home);
     else if (ag === 'cursor') info = inspectCursorHooks(home);
@@ -753,7 +806,7 @@ export function installHooks(agent = 'all', opts = {}) {
   const out = {};
   for (const ag of agents) {
     if (ag === 'claude') out[ag] = installClaudeStyleHooks('claude', path.join(home, '.claude', 'settings.json'), CLAUDE_EVENTS, 'claude-settings.json', opts);
-    else if (ag === 'codex') out[ag] = installCodexHooks(home, opts);
+    else if (ag === 'codex') out[ag] = installCodexHooks(codexDirectory(opts), opts);
     else if (ag === 'antigravity') out[ag] = installAgyHooks(home, opts);
     else if (ag === 'opencode') out[ag] = installOpenCodePlugin(home);
     else if (ag === 'cursor') out[ag] = installCursorHooks(home, opts);
@@ -764,13 +817,39 @@ export function installHooks(agent = 'all', opts = {}) {
   return out;
 }
 
+export async function installAndVerifyHooks(agent = 'all', opts = {}) {
+  let installOptions = opts;
+  if (agent === 'codex' || agent === 'all') {
+    const hookPath = path.join(codexDirectory(opts), 'hooks.json');
+    const existing = readJsonSafe(hookPath)?.hooks;
+    const unnamed = CODEX_EVENTS.filter(event => Array.isArray(existing?.[event]) && existing[event].some(group =>
+      Array.isArray(group?.hooks) && group.hooks.some(hook => isCodexHook(hook) && !hook.statusMessage)));
+    if (unnamed.length) {
+      const { codex } = await getVerifiedHooksStatus('codex', opts);
+      const labelUntrusted = unnamed.filter(event => codex.untrustedEvents?.includes(event[0].toLowerCase() + event.slice(1)));
+      installOptions = { ...opts, labelUntrusted };
+    }
+  }
+  const result = installHooks(agent, installOptions);
+  if (!result.codex?.ok) return result;
+
+  const { codex } = await getVerifiedHooksStatus('codex', opts);
+  const ready = codex.status === 'installed';
+  result.codex.hookStatus = codex;
+  result.codex.ready = ready;
+  result.codex.detail = ready
+    ? `${codex.trustedEnabledCount}/${codex.expectedCount} 条 Codex 钩子已受信任并启用。请在新会话发送消息，查看实际触发记录。`
+    : codex.detail || 'Codex 钩子配置不完整，请重新检查。';
+  return result;
+}
+
 export function uninstallHooks(agent = 'all', opts = {}) {
   const home = resolveHome(opts);
   const agents = agent && agent !== 'all' ? [agent] : SUPPORTED_AGENTS;
   const out = {};
   for (const ag of agents) {
     if (ag === 'claude') out[ag] = uninstallClaudeStyleHooks(path.join(home, '.claude', 'settings.json'), CLAUDE_EVENTS);
-    else if (ag === 'codex') out[ag] = uninstallCodexHooks(home);
+    else if (ag === 'codex') out[ag] = uninstallCodexHooks(codexDirectory(opts));
     else if (ag === 'antigravity') out[ag] = uninstallAgyHooks(home);
     else if (ag === 'opencode') out[ag] = uninstallOpenCodePlugin(home);
     else if (ag === 'cursor') out[ag] = uninstallCursorHooks(home);

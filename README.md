@@ -160,11 +160,21 @@ node --no-warnings ./bin/agent-title-sync.mjs init \
 node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
 ```
 
-- **Codex**：首次安装或命令变更后，在 Codex CLI 的 `/hooks` 中审核并信任包含 `agent-title-sync` 的 4 个钩子。旧版 Windows 用户先运行 `node --no-warnings ./bin/agent-title-sync.mjs hooks install codex` 修复 PowerShell 命令。用 `hooks status codex` 复查：`untrusted` 表示仍待审核，`unverified` 表示未能调用本机 Codex 的 `hooks/list`，需手动检查。工具不会代替用户授权。
+- **Codex** 首次安装或命令变更后，在管理台首页挂载钩子。Windows 用户点「打开 Codex CLI」。看到 `Hooks need review` 时，若已确认全部待审项都来自 Agent Title Sync，选第 2 项 **Trust all and continue**，按回车。返回管理台看到 **4/4**，就可以关闭 CLI，在 Codex 桌面端新建会话，发送一条具体任务。
+
+  需要逐项核对时，选第 1 项 **Review hooks**，或在 CLI 输入 `/hooks`。每行代表一种触发时机，`Installed` 是已安装数，`Active` 是已启用数，`Review` 是待审核数。用方向键选中待审核的行，按回车查看命令，核对后按提示信任。插件使用 `UserPromptSubmit`（发送消息）、`PermissionRequest`（请求权限）、`Stop`（本轮结束）和 `Interrupt`（中断）。
 - **Antigravity**：新会话在首次 `PreInvocation(invocationNum=0)` 时尝试生成标题。客户端不提供标题来源字段，因此仅对最近 30 秒创建、首次调用、只有一条用户消息且它与钩子提示一致的标题按当前规则重排。较早或来源不明的标题仍受保护，可在会话页解锁后用「AI 重算」处理。若管理台 RPC 地址失效，工具会从 `~/.gemini/antigravity/daemon/hub_*.json` 查找正在运行的实例并验证后更新缓存；客户端关闭时仅显示缓存标题。
 - **标题来源未知的客户端**：Gemini CLI、Cursor 和 OpenCode 未提供可区分自动标题与手动命名的可靠来源记录。严格保护会保留来源未知的现名，避免覆盖手动名称；确认是自动标题后，可在会话页解锁并用「AI 重算」更新。
 
 ### Codex 标题或进度没变化时
+
+**4/4** 表示四个钩子都已受信任并启用。打开「诊断」可查看最近一次触发、写入和 AI 摘要状态。若已授权但一直没有触发记录，完全退出并重新打开 Codex，再发送一条消息。若摘要失败，可在「设置 → AI 摘要模型」点「用示例测试」。
+
+授权后已有会话会在后续消息触发时按规则处理。插件会核对被截断的首句预览、首次写入时间、后续改名和手动命名标记。要单独重算受保护的旧标题，在「会话」找到它，点「更多」，将名称保护改为「未锁定」，再点「AI 重算」预览并采用。
+
+Windows 桌面版自带的 CLI 若在欢迎页闪退并提示 `no complete local package`，请从管理台重新打开。管理台会检测 CLI 支持的参数，在支持时使用 `--no-daemon`。也可展开「在 PowerShell 中手动启动」复制完整命令。旧钩子若显示 `Unnamed hook`，检查命令是否指向 `.agent-title-sync/run.mjs`。在「诊断」中选择 Codex 的「挂载 / 修复」可更新旧版命令。
+
+命令行可运行 `node --no-warnings ./bin/agent-title-sync.mjs hooks status codex` 复查。`untrusted` 表示待审核，`disabled` 表示有钩子被禁用，`unverified` 表示本机 Codex 暂时无法返回 `hooks/list`。安装结果的 `ok` 表示配置写入成功，`ready` 表示 4 项均已受信任并启用。自定义配置目录时，请让管理台和 Codex 使用相同的 `CODEX_HOME`。
 
 Codex 的钩子会在发送消息和结束对话轮次时按需启动。关闭 Web 管理台后，自动命名仍可运行。使用本地模型网关时，请保持网关可用。首轮摘要遇到网络中断、超时或 HTTP 408、429、5xx 时，后台任务会核对当前会话、标题和设置，再重试一次。重试的超时上限为原设置的两倍，最长 60 秒。
 

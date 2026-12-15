@@ -7,6 +7,7 @@ import {
   AGENT_LABELS,
   BACKUPS_DIR,
   RUNTIME_DIR,
+  STATE_DB_PATH,
   PREFIX_PRESETS,
   UI_INFO_PATH,
   loadConfig,
@@ -36,14 +37,17 @@ import {
   startReconciliation,
   ensureRunnerShim,
 } from './engine.mjs';
-import { getVerifiedHooksStatus, installHooks, uninstallHooks } from './hooks-installer.mjs';
+import { getHooksStatus, getVerifiedHooksStatus, installAndVerifyHooks, uninstallHooks } from './hooks-installer.mjs';
+import { canOpenCodexCli, codexCliCommand, openCodexCli } from './codex-cli.mjs';
 import { listProviderModels, testLlmConnection } from './llm.mjs';
 import { pingEndpoint as pingAgy } from './adapters/antigravity.mjs';
+import { CODEX_DIR } from './adapters/codex.mjs';
 import { settingsForm, settingsStyles, mountSettings, previewStyle } from './web-settings.mjs';
 import { preferenceSummary } from './naming.mjs';
 import { titleDialog, mountTitleDialog } from './web-history.mjs';
 import { openTitlePreviews, previewKey, writable } from './web-previews.mjs';
 import { PACKAGE_VERSION, readLocalVersion } from './version.mjs';
+import { enrichEventLogs } from './log-enrichment.mjs';
 
 function openBrowserUrl(url) {
   if (process.platform === 'win32') {
@@ -285,6 +289,11 @@ const renderPage = pageVersion => `<!doctype html>
   .task-detail { margin-top: 3px; font-size: 12.5px; overflow-wrap: anywhere; }
   .task-phase { color: #9cc5ff; }
   .sessions-table .mono { white-space: nowrap; }
+  #protectedTitles { margin: 8px 0 12px; }
+  #protectedTitles summary { cursor: pointer; color: var(--muted); }
+  #protectedList { max-height: 32vh; overflow: auto; }
+  #protectedList > div { display: flex; align-items: center; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--border); }
+  #protectedList span { flex: 1; overflow-wrap: anywhere; }
   .duplicate-detail button { margin-left: 6px; }
   .duplicate-detail .title-main { color: #b3d1ff; }
   dialog { width: min(600px, calc(100% - 24px)); max-height: 90dvh; border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; background: var(--surface); color: var(--text); }
@@ -352,6 +361,17 @@ const renderPage = pageVersion => `<!doctype html>
   .toast.show { opacity: 1; }
   .empty { text-align: center; padding: 36px; color: var(--muted); }
   .switch-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  #codexSetup { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-height: 100px; border-left: 3px solid #d5a94c; }
+  #codexSetup[data-step="test"] { border-left-color: #77adff; }
+  #codexSetup[data-step="done"] { border-left-color: var(--ok); }
+  #codexSetup > div:first-child { flex: 1 1 440px; min-width: 0; }
+  #codexHint { margin-top: 4px; color: #b8c3d6; }
+  #codexSetup .switch-row { gap: 8px; }
+  #codexSetup details { flex: 1 0 100%; min-width: 0; max-width: 100%; }
+  #codexSetup summary { cursor: pointer; color: #b8c3d6; }
+  #codexCommand { flex: 1 1 320px; user-select: all; overflow-wrap: anywhere; }
+  #codexLaunchStatus:not(:empty) { margin-top: 6px; }
+  #codexOpen { min-width: 138px; }
   .check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
   @media (min-width: 960px) and (min-height: 640px) {
     #settingsForm > .toolbar { position: sticky; top: 0; z-index: 2; padding: 10px 0; background: var(--bg); border-bottom: 1px solid var(--border); }
@@ -399,6 +419,31 @@ const renderPage = pageVersion => `<!doctype html>
     <button class="tab active" data-tab="sessions" onclick="switchTab('sessions')">会话</button>
     <button class="tab" data-tab="config" onclick="switchTab('config')">设置</button>
   </nav>
+
+  <aside class="card" id="codexSetup" aria-labelledby="codexHeading" hidden>
+    <div role="status">
+      <strong id="codexHeading"></strong>
+      <div id="codexHint" class="note"></div>
+      <div id="codexPending" class="note"></div>
+      <div id="codexLaunchStatus" class="note"></div>
+    </div>
+    <div class="switch-row">
+      <button class="primary" id="codexInstall" onclick="manageHooks('install','codex')" hidden>挂载 Codex 钩子</button>
+      <button class="primary" id="codexOpen" hidden>打开 Codex CLI</button>
+      <button id="codexCopy" hidden>复制 /hooks</button>
+      <button id="codexRecheck" onclick="loadHooks()">重新检查</button>
+      <button id="codexDone" hidden>完成</button>
+    </div>
+    <details id="codexReviewHelp" hidden>
+      <summary>第一项 Review hooks 怎么看？</summary>
+      <p class="note">每行是一种触发时机。Installed 是已安装数，Active 是已启用数，Review 是待审核数。只看 Review 大于 0 的行，用方向键选中，按 Enter 查看命令，核对 Agent Title Sync 后按提示信任。</p>
+      <div class="note">UserPromptSubmit 是发送消息，PermissionRequest 是等待授权，Stop 是本轮结束，Interrupt 是中断。完成后按 Esc 返回。</div>
+    </details>
+    <details id="codexManual" hidden>
+      <summary>在 PowerShell 中手动启动</summary>
+      <div class="switch-row"><code id="codexCommand"></code><button class="sm" id="codexCopyCommand">复制启动命令</button></div>
+    </details>
+  </aside>
 
   <!-- Tab 1: Sessions -->
   <section id="tab-sessions" class="panel active">
@@ -546,9 +591,13 @@ const renderPage = pageVersion => `<!doctype html>
         <button id="staleOutdated" onclick="outdatedBatch('stale')" hidden>重新生成失效预览</button>
       </div>
       <div id="outdatedInfo" class="note" hidden></div>
+      <details id="protectedTitles" hidden>
+        <summary></summary>
+        <div id="protectedList"></div>
+      </details>
       <div id="bfContainer" class="table-wrap" aria-live="polite"></div>
       <div class="toolbar between batch-actions">
-        <span id="batchSummary" class="note" role="status"></span>
+        <span id="batchSummary" class="results note" role="status"></span>
         <button class="primary" id="btnApplyBf" onclick="applyBackfill()" disabled>采用所选预览</button>
       </div>
       <div id="snapshots" class="results" aria-live="polite"></div>
@@ -569,8 +618,8 @@ const AGENT_NAMES = ${JSON.stringify(AGENT_LABELS)};
 const ATTENTION_LABELS = ${JSON.stringify(attentionLabels)};
 const STATUS_LABELS = { running:'⏳ 进行中', waiting:'⏸️ 待确认', permission:'🔐 待授权', review:'📋 待验收', done:'✅ 已完成', error:'❌ 异常', interrupted:'⏹️ 已中断', unknown:'⚪ 未知状态', none:'无标记' };
 const get = id => document.getElementById(id);
-const openTitleDialog = (${mountTitleDialog})({ get, esc, api, toast, reload: () => loadSessions(pageOffset, false, true), rename: promptRename });
-const { loadConfigUI, hasUnsavedSettings } = (${mountSettings})({api, toast, updateGlobalBadge, onSaved: invalidateTitlePreview, agents:AGENT_NAMES, presets:${JSON.stringify(PREFIX_PRESETS)}});
+const openTitleDialog = (${mountTitleDialog})({ get, esc, api, toast, reload: refreshAfterSessionEdit, rename: promptRename });
+const { loadConfigUI, hasUnsavedSettings } = (${mountSettings})({api, toast, updateGlobalBadge, onSaved() { invalidateTitlePreview(); loadHooks(); }, agents:AGENT_NAMES, presets:${JSON.stringify(PREFIX_PRESETS)}});
 let pageOffset = 0;
 let requestVersion = 0;
 let attention = '';
@@ -579,6 +628,8 @@ let sessionsEditing = 0;
 let lastSessionQuery = '';
 let lastSessionRows = '';
 let lastSessionRefresh = 0;
+let hookRevision = 0;
+let changingHooks = false;
 let previewId = '';
 let pendingPreview;
 let outdatedScan;
@@ -661,7 +712,7 @@ function switchTab(name) {
   if (name === 'hooks') loadHooks();
   if (name === 'config') loadConfigUI();
   if (name === 'backfill') openBatch();
-  if (name === 'sessions') loadSessions();
+  if (name === 'sessions') return loadSessions();
 }
 
 function selectAttention(category) {
@@ -723,6 +774,11 @@ function canRefreshSessions() {
     window.getSelection()?.isCollapsed !== false && sessionQuery() === lastSessionQuery;
 }
 
+function refreshAfterSessionEdit() {
+  batchViewReady = false;
+  return loadSessions(pageOffset, false, true);
+}
+
 function refreshSessionsIfIdle() {
   if (!sessionsLoading && Date.now() - lastSessionRefresh >= 15000 && canRefreshSessions()) loadSessions(pageOffset, true);
 }
@@ -745,7 +801,15 @@ async function loadSessions(offset = pageOffset, quiet = false, preserve = quiet
   try {
     const data = await api('/api/sessions?' + lastSessionQuery + (quiet ? '&auto=true' : ''), { signal: AbortSignal.timeout(30000) });
     if (revision !== requestVersion || (quiet && !canRefreshSessions())) return;
-    if (!data.sessions.length && pageOffset > 0) return loadSessions(0, quiet, preserve);
+    if (!data.sessions.length && pageOffset > 0) return loadSessions(pageOffset - pageLimit(), quiet, preserve);
+    const rows = [...tbody.rows];
+    const visible = preserve && window.scrollY > 0 ? rows.filter(row => {
+      const rect = row.getBoundingClientRect();
+      return rect.bottom > 0 && rect.top < window.innerHeight;
+    }).map(row => ({ key: row.dataset.key, top: row.getBoundingClientRect().top })) : [];
+    const focused = tbody.contains(document.activeElement) ? document.activeElement : null;
+    const focusedKey = focused?.closest('tr')?.dataset.key;
+    const focusedAction = focused?.dataset.action;
     lastSessionRefresh = Date.now();
     refreshState.textContent = '更新于 ' + new Date(lastSessionRefresh).toLocaleTimeString('zh-CN', { hour12: false });
     refreshState.title = '总览可见时每 20 秒自动更新';
@@ -775,9 +839,9 @@ async function loadSessions(offset = pageOffset, quiet = false, preserve = quiet
       return;
     }
     const expanded = new Set([...tbody.querySelectorAll('.title-cell details[open]')].map(block => block.closest('tr').dataset.key));
-    const anchor = preserve && window.scrollY > 0 && [...tbody.rows].find(row => row.getBoundingClientRect().bottom > 0);
-    const anchorTop = anchor && anchor.getBoundingClientRect().top;
-    tbody.innerHTML = data.sessions.map((s, index) => {
+    const menus = new Set([...tbody.querySelectorAll('.actions-cell details[open]')].map(block => block.closest('tr').dataset.key));
+    const nextBody = document.createElement('tbody');
+    nextBody.innerHTML = data.sessions.map((s, index) => {
       const key = JSON.stringify([s.agent, s.id, s.variant]);
       const sidShort = s.id.length > 14 ? s.id.slice(0, 12) + '…' : s.id;
       const progress = s.status === 'untagged' ? 'none' : s.statusDetail || s.status;
@@ -790,6 +854,7 @@ async function loadSessions(offset = pageOffset, quiet = false, preserve = quiet
         <td class="title-cell">
           <div class="title-main">\${esc(s.title || '(无标题)')}</div>
           <div class="title-sub" title="\${esc([s.cwd, s.id].filter(Boolean).join(' · '))}">\${esc(s.cwd || sidShort)}</div>
+          \${s.agent === 'codex' && s.locked ? '<div class="note">标题受保护 · ' + esc(s.lockReason) + '</div>' : ''}
           \${taskDetail(s)}
           \${duplicateDetail(s)}
           \${lengths.length && !s.locked ? '<details class="note"' + (expanded.has(key) ? ' open' : '') + '><summary>标题候选</summary>' + lengths.map(esc).join('<br>') + '</details>' : ''}
@@ -804,7 +869,7 @@ async function loadSessions(offset = pageOffset, quiet = false, preserve = quiet
         <td>
           <div class="actions-cell">
             <button class="sm" data-action="rename" \${blocked?'disabled':''}>改名</button>
-            <details><summary>更多</summary><div>
+            <details\${menus.has(key) ? ' open' : ''}><summary>更多</summary><div>
             <button class="sm" data-action="history" aria-haspopup="dialog">标题历史</button>
             <button class="sm" data-action="regenerate" \${s.locked || blocked?'disabled title="请先解锁标题并确认客户端在线"':''}>AI 重算</button>
             <select data-action="lock" aria-label="名称保护" title="\${esc(reason + (s.lockReason ? ' · ' + s.lockReason : ''))}" \${s.offline?'disabled':''}>
@@ -817,9 +882,27 @@ async function loadSessions(offset = pageOffset, quiet = false, preserve = quiet
         </td>
       </tr>\`;
     }).join('');
+    const previous = new Map(rows.map(row => [row.dataset.key, row]));
+    const next = new Map();
+    for (const row of [...nextBody.rows]) {
+      const key = row.dataset.key;
+      const old = previous.get(key);
+      const current = old && old.isEqualNode(row) && [...old.querySelectorAll('select')].every(select =>
+        select.value === row.querySelector('[data-action="' + select.dataset.action + '"]').value) ? old : row;
+      current.dataset.index = String(next.size);
+      const at = tbody.rows[next.size];
+      if (at && at === old && current !== old) old.replaceWith(current);
+      else if (current !== at) tbody.insertBefore(current, at || null);
+      next.set(key, current);
+    }
+    while (tbody.rows.length > next.size) tbody.deleteRow(-1);
+    if (focusedAction && !focused.isConnected) {
+      const target = next.get(focusedKey)?.querySelector('[data-action="' + focusedAction + '"]');
+      target?.focus({ preventScroll: true });
+    }
+    const anchor = visible.find(item => item.key === focusedKey && next.has(item.key)) || visible.find(item => next.has(item.key));
     if (anchor) {
-      const current = [...tbody.rows].find(row => row.dataset.key === anchor.dataset.key);
-      if (current) window.scrollBy(0, current.getBoundingClientRect().top - anchorTop);
+      window.scrollBy(0, next.get(anchor.key).getBoundingClientRect().top - anchor.top);
     }
     tbody.onchange = tbody.onclick = async event => {
       const control = event.target;
@@ -854,7 +937,7 @@ async function promptRename(agent, id, currentCore, variant) {
   try {
     const res = await api('/api/sessions/rename', { method: 'POST', body: { agent, sessionId: id, variant, title: next.trim(), lock: true } });
     toast(res.ok ? ('已更新：' + res.title) : ('写入失败：' + res.error));
-    await loadSessions(pageOffset, false, true);
+    await refreshAfterSessionEdit();
   } catch (e) { toast('失败：' + e.message); }
 }
 
@@ -863,7 +946,7 @@ async function quickStatus(agent, id, status, variant) {
     const res = await api('/api/sessions/rename', { method: 'POST', body: { agent, sessionId: id, variant, status } });
     toast(res.ok ? ('状态已切换：' + res.title) : ('切换失败：' + res.error));
   } catch (e) { toast('失败：' + e.message); }
-  finally { loadSessions(); }
+  finally { await refreshAfterSessionEdit(); }
 }
 
 async function toggleLock(agent, id, value, variant) {
@@ -872,7 +955,7 @@ async function toggleLock(agent, id, value, variant) {
     if (!result.ok) throw new Error(result.error || '锁定失败');
     toast({ unlocked: '已解除锁定', text: '已锁定正文，仍会同步进度', full: '已锁定正文和进度' }[value]);
   } catch (e) { toast('失败：' + e.message); }
-  finally { loadSessions(); }
+  finally { await refreshAfterSessionEdit(); }
 }
 
 async function regenOne(agent, id, btn, variant) {
@@ -893,26 +976,170 @@ async function regenOne(agent, id, btn, variant) {
     if (dialog.returnValue !== 'adopt') return;
     const result = await api('/api/sessions/adopt', { method: 'POST', body: { candidateId: res.candidateId } });
     toast(result.ok ? '已采用新标题' : result.error);
-    loadSessions();
+    await refreshAfterSessionEdit();
   } catch (e) { toast('失败：' + e.message); }
   finally { btn.removeAttribute('aria-busy'); btn.disabled = false; btn.textContent = 'AI 重算'; }
 }
 
-async function loadHooks() {
+function showCodexSetup(hook, config, health, canOpen, command, cliRunning) {
+  const panel = get('codexSetup');
+  const settings = config.agents.codex;
+  const mode = settings.protectionMode ?? config.protectionMode;
+  const active = config.enabled && settings.enabled && mode !== 'manual' &&
+    ((settings.autoRename && mode !== 'status-only') || (settings.statusPrefix && (settings.prefixStyle ?? config.prefixStyle) !== 'off'));
+  const ready = hook.status === 'installed';
+  const previousStep = panel.dataset.step;
+  const triggered = !!health?.lastHookAt && new Date(health.lastHookAt).getTime() >= (hook.configuredAt || 0);
+  const written = triggered && !!health.lastHookWriteAt && !health.lastHookError;
+  const expectSummary = settings.autoRename && mode !== 'status-only' && config.llm.enabled;
+  const complete = ready && written && (!expectSummary || (health.lastHookHasSummary && !health.lastHookModelError));
+  panel.hidden = !active || hook.status === 'unavailable' || (complete && !previousStep);
+  if (panel.hidden) {
+    delete panel.dataset.step;
+    get('codexLaunchStatus').textContent = '';
+    return;
+  }
+  get('codexDone').hidden = !complete;
+  get('codexRecheck').hidden = complete;
+  const repair = hook.status === 'not_installed' || (hook.status === 'partial' && !hook.verification) || hook.needsRepair;
+  const review = ['untrusted', 'disabled', 'partial'].includes(hook.status) && !repair;
+  panel.dataset.step = ready ? 'test' : repair ? 'install' : 'review';
+  const labels = { not_installed: '尚未挂载', partial: '部分钩子未加载', untrusted: '等待信任', disabled: '有钩子被禁用',
+    unverified: '待核验', error: '配置异常', installed: '等待首次触发' };
+  if (triggered) labels.installed = health.lastHookError ? '已触发，写入失败' : '已触发，等待标题写入';
+  if (written && expectSummary) labels.installed = health.lastHookLocked ? '只更新了进度，标题受保护' : '已更新进度，等待 AI 标题';
+  if (triggered && expectSummary && health.lastHookModelError) labels.installed = '已触发，摘要生成失败';
+  const count = hook.expectedCount ? ' · ' + hook.trustedEnabledCount + '/' + hook.expectedCount + ' 已信任并启用' : '';
+  get('codexHeading').textContent = 'Codex 自动同步 · ' + (labels[hook.status] || hook.status) + count;
+  let hint = hook.detail;
+  if (ready) hint = triggered ? (health.lastHookError || '最近触发于 ' + fmtTime(health.lastHookAt) + '。可在诊断中查看写入记录。')
+    : '可以关闭 CLI。回到 Codex 桌面端，新建会话并发送一条具体任务。若仍无触发记录，请完全退出并重新打开 Codex。';
+  if (ready && written && expectSummary) {
+    if (health.lastHookLocked) hint = '要重算这条旧会话，请在「会话」找到它，点「更多」将名称保护改为「未锁定」，再点「AI 重算」预览并采用。';
+    else hint = '请发送一条具体任务。自动命名按设置的轮次运行，已有会话可通过「更多 → AI 重算」预览。';
+  }
+  if (ready && triggered && expectSummary && health.lastHookModelError) {
+    hint = health.lastHookModelError + '。请在「设置」中点「用示例测试」，再通过「更多 → AI 重算」重试。';
+  }
+  if (complete) {
+    panel.dataset.step = 'done';
+    get('codexHeading').textContent = expectSummary ? 'Codex 自动同步 · AI 标题已保存到本机' : 'Codex 自动同步 · 进度已更新';
+    hint = '已收到 Codex 钩子事件 · ' + fmtTime(health.lastHookWriteAt) + '。桌面侧栏如仍显示旧标题，可切换会话刷新。';
+    if (previousStep !== 'done' && get('tab-sessions').classList?.contains('active')) loadSessions(pageOffset, true);
+  }
+  if (repair) hint = hook.detail || '挂载后，Codex 会要求你审核 4 个标题钩子。';
+  if (review) {
+    const cli = canOpen ? '' : '在终端运行 codex。';
+    const action = hook.status === 'partial' ? '检查钩子功能是否已开启' : hook.status === 'disabled'
+      ? '启用 Agent Title Sync 并审核待信任项' : '逐项审核并信任 Agent Title Sync';
+    hint = cli + '选择 Review hooks 并按 Enter，或在 Codex 输入框键入 /hooks。用方向键和 Enter ' + action + '。';
+    if (hook.onlyTitleHooksPending) hint = cli + '确认待审项都属于 Agent Title Sync 后，选第 2 项 Trust all and continue，按 Enter 一次信任。返回这里确认 4/4。已进入对话可输入 /hooks。';
+    if (hook.unnamedEvents?.length) hint += '旧版显示为 Unnamed hook，请核对命令中的 .agent-title-sync/run.mjs。';
+  }
+  const listEvents = (items, label) => items?.length ? label + ' ' + items.map(name => name[0].toUpperCase() + name.slice(1)).join('、') : '';
+  get('codexPending').textContent = review ? [listEvents(hook.untrustedEvents, '待信任'), listEvents(hook.disabledEvents, '已禁用'),
+    listEvents(hook.missingEvents, '未加载')].filter(Boolean).join(' · ') : '';
+  get('codexReviewHelp').hidden = !review;
+  get('codexManual').hidden = !review || !command;
+  get('codexCommand').textContent = command || '';
+  const launchStatus = get('codexLaunchStatus');
+  if (!review) launchStatus.textContent = '';
+  else if (!get('codexOpen').disabled && cliRunning === false) {
+    launchStatus.className = 'issue';
+    launchStatus.textContent = 'Codex CLI 已退出，审核尚未完成。可重新打开，若再次闪退，请在 PowerShell 运行下方命令查看报错。';
+    get('codexManual').open = true;
+  } else if (cliRunning) {
+    launchStatus.className = 'note';
+    launchStatus.textContent = '终端正在运行，管理台会自动检查审核结果。';
+  }
+  get('codexHint').textContent = hint || '请在诊断中检查 Codex 钩子。';
+  get('codexInstall').hidden = !repair;
+  get('codexInstall').textContent = hook.status === 'not_installed' ? '挂载 Codex 钩子' : '修复 Codex 钩子';
+  get('codexOpen').hidden = !review || !canOpen;
+  get('codexCopy').hidden = !review && hook.status !== 'unverified';
+}
+
+get('codexDone').onclick = () => {
+  get('codexSetup').hidden = true;
+  delete get('codexSetup').dataset.step;
+};
+
+get('codexCopyCommand').onclick = async () => {
+  try { await navigator.clipboard.writeText(get('codexCommand').textContent); toast('已复制，请粘贴到 PowerShell'); }
+  catch { toast('请选中并复制下方启动命令'); }
+};
+
+get('codexCopy').onclick = async () => {
+  try { await navigator.clipboard.writeText('/hooks'); toast('已复制 /hooks，请粘贴到 Codex CLI'); }
+  catch { toast('请在 Codex CLI 中手动输入 /hooks'); }
+};
+
+get('codexOpen').onclick = async event => {
+  const button = event.currentTarget;
+  const message = get('codexLaunchStatus');
+  button.disabled = true;
+  button.textContent = '正在启动…';
+  message.className = 'note';
+  message.textContent = '正在核对 Codex 并检查终端启动结果…';
   try {
-    const data = await api('/api/status');
+    const result = await api('/api/codex/open-cli', { method: 'POST', body: {}, signal: AbortSignal.timeout(25000) });
+    if (button.hidden) return;
+    message.textContent = result.alreadyRunning ? 'Codex CLI 已在运行，请切回终端继续审核。' : '已打开 Codex CLI，管理台会自动检查审核结果。';
+    get('codexManual').open = false;
+    get('codexSetup').dataset.cliRunning = 'true';
+  } catch (error) {
+    if (button.hidden) return;
+    message.className = 'issue';
+    message.textContent = error.name === 'TimeoutError' ? '启动检查超时，请查看终端或使用下方命令。' : error.message;
+    get('codexManual').open = true;
+  } finally { button.disabled = false; button.textContent = '打开 Codex CLI'; }
+};
+
+async function loadHooks(automatic = false) {
+  if (changingHooks) return;
+  const revision = ++hookRevision;
+  const button = get('codexRecheck');
+  button.disabled = true;
+  if (!automatic) button.textContent = '检查中…';
+  try {
+    const diagnostics = get('tab-hooks').classList.contains('active');
+    const query = new URLSearchParams({ scope: diagnostics ? 'all' : 'codex', auto: String(automatic) });
+    const data = await api('/api/status?' + query, { signal: AbortSignal.timeout(20000) });
+    if (revision === hookRevision) {
+      renderHooks(data);
+      if (diagnostics) get('hookResults').textContent = '';
+    }
+  } catch (e) { if (revision === hookRevision) toast('读取状态失败，' + e.message); }
+  finally {
+    if (revision === hookRevision) {
+      button.disabled = false;
+      button.textContent = '重新检查';
+    }
+  }
+}
+
+function renderHooks(data) {
     updateGlobalBadge(data.config);
+    const health = data.syncHealth?.codex;
+    const panel = get('codexSetup');
+    panel.dataset.revision = data.setupRevision || '';
+    panel.dataset.writeRevision = data.writeRevision || '';
+    panel.dataset.cliRunning = String(data.cliRunning);
+    showCodexSetup(data.hooks.codex, data.config, health, data.canOpenCodexCli, data.codexCommand, data.cliRunning);
+    if (!data.agy) return;
     document.getElementById('llmInfo').textContent = (data.config.llm.baseUrl || '') + ' · ' + (data.config.llm.model || '');
     const agyNote = data.agy?.ok
       ? ('Antigravity 本地 RPC 已连接 (' + data.agy.address + ')')
       : ('Antigravity 本地 RPC 离线，请启动 Antigravity 后刷新。');
     document.getElementById('healthResult').textContent = agyNote;
-    const health = data.syncHealth?.codex;
     const when = timestamp => timestamp ? fmtTime(timestamp) : '暂无记录';
     get('syncHealth').textContent = health ? [
-      '上次触发 ' + when(health.lastHookAt) + '   ·   上次写入 ' + when(health.lastWriteAt),
+      (health.lastHookAt ? '上次触发 ' + when(health.lastHookAt) : '尚未收到 Codex 钩子事件') + '   ·   上次写入 ' + when(health.lastWriteAt),
+      health.lastHookAt ? (health.lastHookError ? '本次钩子写入失败，' + health.lastHookError : health.lastHookWriteAt ? '本次钩子写入 · ' + when(health.lastHookWriteAt) : '本次钩子尚无写入记录') : '',
+      health.lastHookAt && (health.lastHookLocked ? '标题受保护，仅同步进度' : health.lastHookModelError ? '摘要生成失败，' + health.lastHookModelError
+        : health.lastHookHasSummary ? '最近触发的会话已有 AI 标题' : '最近触发的会话尚无 AI 标题'),
       health.pending ? [health.pendingDone ? health.pendingDone + ' 条会话可补完成标记' : '',
-        health.pending > health.pendingDone ? (health.pending - health.pendingDone) + ' 条会话可更新其他进度' : ''].filter(Boolean).join(' · ') : '近期会话进度已同步',
+        health.pending > health.pendingDone ? (health.pending - health.pendingDone) + ' 条会话可更新其他进度' : ''].filter(Boolean).join(' · ') : '暂无待补进度',
       '最近模型耗时 ' + (health.lastModelMs == null ? '尚未记录' : health.lastModelMs + ' ms'),
       health.desktop === 'verified' ? '桌面侧栏已验证' : '桌面侧栏尚未核验。写入成功后，客户端可能尚未刷新。',
       health.lastError ? '最近异常 ' + when(health.lastErrorAt) + '   ' + health.lastError : '',
@@ -922,6 +1149,7 @@ async function loadHooks() {
     grid.innerHTML = Object.values(data.hooks).map(h => {
       const dotCls = h.status === 'installed' ? 'ok' : ['partial','unverified','untrusted'].includes(h.status) ? 'warn' : h.status === 'unavailable' ? 'muted' : 'err';
       const stText = { installed:'已挂载', partial:'部分挂载', untrusted:'待信任', unverified:'未核实', not_installed:'未挂载', unavailable:'未检测到客户端', disabled:'已禁用', error:'配置异常' }[h.status] || h.status;
+      const recheck = h.agent === 'codex' && (['untrusted','disabled','unverified'].includes(h.status) || (h.status === 'partial' && h.verification));
       return \`<div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
           <strong>\${esc(h.label)}</strong>
@@ -931,27 +1159,44 @@ async function loadHooks() {
         \${h.expectedCount ? '<p class="note">' + h.trustedEnabledCount + '/' + h.expectedCount + ' 条钩子已启用并受信任</p>' : ''}
         \${h.detail ? '<div style="margin-bottom:10px">' + esc(h.detail) + '</div>' : ''}
         <div style="display:flex;gap:8px">
-          <button class="sm primary" onclick="manageHooks('install','\${esc(h.agent)}')">挂载 / 修复</button>
+          \${recheck ? '<button class="sm primary" onclick="loadHooks()">重新检查</button>' : ''}
+          <button class="sm \${recheck ? '' : 'primary'}" onclick="manageHooks('install','\${esc(h.agent)}')">挂载 / 修复</button>
           <button class="sm danger" onclick="manageHooks('uninstall','\${esc(h.agent)}')">卸载</button>
         </div>
       </div>\`;
     }).join('');
-  } catch (e) { toast('读取状态失败：' + e.message); }
 }
 
 async function manageHooks(action, agent) {
+  if (changingHooks) return;
   if (action === 'uninstall' && !confirm('卸载' + (agent === 'all' ? '所有客户端' : AGENT_NAMES[agent]) + '的标题同步钩子？')) return;
+  changingHooks = true;
+  hookRevision++;
+  get('codexRecheck').disabled = true;
+  get('codexInstall').disabled = true;
+  const installLabel = get('codexInstall').textContent;
+  const scoped = agent === 'codex' && !get('tab-hooks').classList.contains('active');
+  if (scoped) get('codexInstall').textContent = '正在挂载并核验…';
   const box = get('hookResults');
-  box.textContent = '正在处理钩子…';
+  box.className = 'results note';
+  box.textContent = '正在处理钩子并核验状态…';
   try {
-    const response = await api('/api/hooks', { method: 'POST', body: { action, agent } });
-    box.className = 'results ' + (response.ok ? 'success' : 'notice');
+    const response = await api('/api/hooks', { method: 'POST', body: { action, agent, scope: scoped ? 'codex' : 'all' } });
+    renderHooks(response.diagnostics);
+    box.className = 'results ' + (response.ok && response.result.codex?.ready !== false ? 'success' : 'notice');
     box.textContent = Object.entries(response.result).map(([key, result]) => {
       const label = result.skipped ? '已跳过' : !result.ok ? '操作失败' : action === 'install' ? '已写入配置' : '已卸载';
       return [AGENT_NAMES[key], label, result.error || result.detail].filter(Boolean).join(' · ');
     }).join('\\n') || '没有可操作的客户端。';
-    await loadHooks();
-  } catch (e) { box.className = 'issue'; box.textContent = '操作失败，' + e.message; }
+    if (!get('tab-hooks').classList.contains('active') && (!scoped || !response.ok)) toast(box.textContent);
+  } catch (e) { box.className = 'issue'; box.textContent = '操作失败，' + e.message; toast(box.textContent); }
+  finally {
+    changingHooks = false;
+    if (get('codexInstall').textContent === '正在挂载并核验…') get('codexInstall').textContent = installLabel;
+    get('codexInstall').disabled = false;
+    get('codexRecheck').disabled = false;
+    get('codexRecheck').textContent = '重新检查';
+  }
 }
 
 function resetBatch() {
@@ -967,6 +1212,7 @@ function resetBatch() {
   get('batchProgress').hidden = true;
   get('outdatedActions').hidden = true;
   get('outdatedInfo').hidden = true;
+  get('protectedTitles').hidden = true;
   get('previewVersion').hidden = true;
   get('previewVersion').value = 'current';
   get('staleOutdated').hidden = true;
@@ -977,15 +1223,15 @@ function resetBatch() {
   get('bfContainer').replaceChildren();
   get('batchSummary').textContent = '';
   get('batchHint').textContent = {
-    full: '包含已按当前规则命名的会话。扫描免费，生成预览和写入标题分别确认。',
-    outdated: '只整理可确认由工具按旧规则生成的标题。扫描和恢复预览不调用模型。',
+    full: '可勾选已核实的客户端自动标题和插件生成的标题。先生成预览，再选择要采用的标题。',
+    outdated: '仅列出本插件按旧规则生成的标题。要处理 Codex 自动命名的会话，请切换到「按当前设置全部重新生成」。',
     restyle: '用本地缓存调整标题和进度样式，不调用模型。',
     reconcile: '核对 Codex 已记录的会话，确认后仅补齐遗漏的状态。',
   }[mode];
 }
 
 function openBatch() {
-  if (pendingPreview || batchViewReady) return;
+  if (pendingPreview || (batchViewReady && !usesModel())) return;
   previewBackfill();
 }
 
@@ -1060,6 +1306,34 @@ function showOutdatedScan(result, progress = false) {
   get('staleOutdated').hidden = !current || !stale || !!remaining;
   get('staleOutdated').textContent = '重新生成所选失效预览';
   const info = get('outdatedInfo');
+  const protectedTitles = get('protectedTitles');
+  const protectedItems = result.protectedItems || [];
+  protectedTitles.hidden = !result.full || !protectedItems.length;
+  if (!protectedTitles.hidden && !progress) {
+    protectedTitles.querySelector('summary').textContent = '查看 ' + protectedItems.length + ' 条受保护的标题和原因';
+    const list = get('protectedList');
+    list.innerHTML = protectedItems.map((item, index) => '<div><span>' + esc(item.title || '（无标题）') +
+      '<br><small class="note">' + esc(AGENT_NAMES[item.agent] || item.agent) + ' · ' + esc(item.reason) +
+      '</small></span><button class="sm" data-index="' + index + '">定位会话</button></div>').join('');
+    list.onclick = async event => {
+      const item = protectedItems[event.target.dataset.index];
+      if (!item) return;
+      get('fAgent').value = item.agent;
+      get('fQuery').value = item.sessionId;
+      get('fStatus').value = 'all';
+      get('onlyDuplicates').checked = false;
+      attention = '';
+      for (const button of get('attentionFilters').querySelectorAll('button')) button.setAttribute('aria-pressed', 'false');
+      pageOffset = 0;
+      await switchTab('sessions');
+      const key = JSON.stringify([item.agent, item.sessionId, item.variant]);
+      const row = [...get('sessionsBody').rows].find(row => row.dataset.key === key);
+      if (row) {
+        row.querySelector('.actions-cell details').open = true;
+        row.querySelector('[data-action="lock"]').focus();
+      }
+    };
+  }
   if (result.full) notes.unshift([counts.protected && '受保护 ' + counts.protected + ' 条', counts.running && '进行中 ' + counts.running + ' 条',
     counts.offline && '离线 ' + counts.offline + ' 条', counts.excluded && '其他跳过 ' + counts.excluded + ' 条'].filter(Boolean).join('，'));
   if (remaining) notes.unshift('已暂停。继续时只处理本批未完成的会话。');
@@ -1214,12 +1488,12 @@ function renderBatch(result, preview) {
     return '<tr><td>' + check + '</td><td data-label="客户端">' + esc(AGENT_NAMES[item.agent] || item.agent || 'Codex') + '<div class="mono">' + esc(item.sessionId?.slice(0,12)) + '</div></td>' +
       '<td data-label="原标题">' + esc(item.oldTitle || '(空)') + '</td><td data-label="建议标题">' + esc(item.newTitle || '—') + '</td><td data-label="处理结果" class="' + color + '">' + state + (detail ? '<div class="note">' + esc(detail) + '</div>' : '') + '</td></tr>';
   }).join('') + '</tbody></table>';
-  const summary = '已跳过 ' + (result.skipped || 0) + ' 条，失败 ' + (result.failed || 0) + ' 条';
   if (!preview) {
     box.scrollTop = scrollTop;
-    get('batchSummary').textContent = '已写入 ' + result.succeeded + ' 条，' + summary;
     return;
   }
+  const summary = '已跳过 ' + items.filter(item => item.skipped).length + ' 条，失败 ' +
+    items.filter(item => !item.skipped && !item.applied && (item.ok === false || item.writeError)).length + ' 条';
   const boxes = [...box.querySelectorAll('.bf-chk')];
   const applyBoxes = boxes.filter(control => control.dataset.kind === 'apply');
   const pendingBoxes = boxes.filter(control => control.dataset.kind === 'preview');
@@ -1340,7 +1614,18 @@ async function previewBackfill() {
 }
 
 function showBatchResult(result) {
-  renderBatch(result, false);
+  const counts = row => '写入 ' + row.succeeded + ' 条，跳过 ' + row.skipped + ' 条，失败 ' + row.failed + ' 条';
+  const clients = Object.entries(result.byAgent || {});
+  const lines = clients.length === 1 ? [] : ['本次共' + counts(result)];
+  for (const [agent, row] of clients) lines.push((AGENT_NAMES[agent] || agent) + ' · ' + counts(row));
+  if (result.byAgent?.codex?.succeeded) {
+    lines.push('Codex 已保存到本机。若桌面侧栏仍显示旧标题，请切换会话或刷新客户端。');
+  }
+  const remaining = result.remainingPreview?.items || outdatedScan?.items || [];
+  if (remaining.some(item => !item.applied && !item.skipped && item.newTitle)) {
+    lines.push('其余预览已保留。');
+  }
+  get('batchSummary').textContent = lines.join('\\n');
   if (result.snapshotId) addSnapshot(result);
   loadLogs();
   loadSessions();
@@ -1374,32 +1659,21 @@ async function applyBackfill() {
     if (outdated) {
       result.items.forEach((item, index) => {
         const previous = outdatedScan.items[indices[index]];
-        if (item.skipped) Object.assign(previous, { skipped: true, error: item.error });
-        else if (item.ok) previous.applied = true;
+        if (item.skipped) Object.assign(previous, { skipped: true, error: item.error, writeError: undefined });
+        else if (item.ok) Object.assign(previous, { applied: true, writeError: undefined });
         else previous.writeError = item.error || '写入失败，已保留预览';
         if (item.ok && !item.skipped) rememberChoice(previous, false, 'apply', false);
       });
       savePreference('selected', [...selectedChoices].slice(-4000));
-      if (result.snapshotId) addSnapshot(result);
       showOutdatedScan(outdatedScan);
-      get('batchSummary').textContent = '本次写入 ' + result.succeeded + ' 条，跳过 ' + result.skipped + ' 条，失败 ' + result.failed + ' 条。未写入的预览已保留。';
-      loadLogs();
-      loadSessions();
-    } else if (result.remainingPreview?.previewId) {
-      result.items?.forEach((item, index) => {
-        if (item.ok && !item.skipped) rememberChoice(activePreviewItems[indices[index]], false);
-      });
-      if (result.snapshotId) addSnapshot(result);
-      renderBatch(result.remainingPreview, true);
-      get('batchSummary').textContent = '已采用 ' + result.succeeded + ' 条，未选择的预览仍保留。';
-      loadLogs();
-      loadSessions();
     } else {
       result.items?.forEach((item, index) => {
         if (item.ok && !item.skipped) rememberChoice(activePreviewItems[indices[index]], false);
       });
-      showBatchResult(result);
+      if (result.remainingPreview?.previewId) renderBatch(result.remainingPreview, true);
+      else renderBatch(result, false);
     }
+    showBatchResult(result);
   } catch (error) {
     get('batchSummary').textContent = '写入未完成，预览和选择仍保留。' + error.message;
   } finally {
@@ -1447,7 +1721,7 @@ async function loadLogs() {
     const data = await api('/api/logs?limit=60');
     if (!data.logs.length) { box.textContent = '(暂无事件日志)'; return; }
     box.textContent = data.logs.map(l =>
-      \`[\${fmtTime(l.ts)}] [\${l.agent||'-'}] \${l.event||l.action||''} → \${l.title||''} \${l.error || ''} \${l.latencyMs ? '('+l.latencyMs+'ms)' : ''}\`
+      \`[\${fmtTime(l.ts)}] [\${l.displayAgent||l.agent||'-'}] \${l.event||l.action||''} → \${l.displayTitle||l.title||''} \${l.error || ''} \${l.latencyMs ? '('+l.latencyMs+'ms)' : ''}\`
     ).join('\\n');
   } catch (e) { box.textContent = '加载日志失败：' + e.message; }
 }
@@ -1455,7 +1729,7 @@ async function loadLogs() {
 function updateGlobalBadge(cfg) {
   const b = document.getElementById('globalBadge');
   b.innerHTML = cfg.enabled
-    ? '<span class="dot ok"></span><span>自动同步已开启</span>'
+    ? '<span class="dot ok"></span><span>全局开关已开启</span>'
     : '<span class="dot warn"></span><span>已全局暂停</span>';
 }
 
@@ -1463,6 +1737,7 @@ async function shutdownPanel() {
   if (!confirm('退出后各客户端的钩子仍可运行。如果没有运行 MCP 服务，Codex 和 Claude Code 的阶段更新与 Codex 自动校正将暂停。确定退出？')) return;
   try { await api('/api/shutdown', { method: 'POST' }); } catch (error) { return toast(error.message); }
   clearInterval(sessionRefreshTimer);
+  clearInterval(setupTimer);
   clearInterval(pendingPreview?.timer);
   pendingPreview = null;
   requestVersion++;
@@ -1507,21 +1782,43 @@ async function checkVersion() {
 
 async function refreshAll() {
   checkVersion();
+  loadHooks();
   const active = document.querySelector('.panel.active')?.id.slice(4);
-  if (active === 'hooks') return loadHooks();
+  if (active === 'hooks') return;
   if (active === 'config') return loadConfigUI();
   if (active === 'backfill') return openBatch();
-  try {
-    const data = await api('/api/config');
-    updateGlobalBadge(data.config);
-    loadSessions();
-  } catch (error) { toast('刷新失败，' + error.message); }
+  loadSessions();
 }
 
+function refreshCodexSetup() {
+  const step = get('codexSetup')?.dataset.step;
+  if ((step === 'review' || step === 'test') && !get('codexRecheck').disabled) loadHooks();
+}
+// Check file metadata while onboarding. Only start app-server when something changes.
+let checkingSetup = false;
+async function watchCodexSetup() {
+  const panel = get('codexSetup');
+  if (checkingSetup || document.hidden || !panel || panel.hidden || changingHooks || get('codexRecheck').disabled ||
+      get('codexOpen').disabled || !['review', 'test'].includes(panel.dataset.step)) return;
+  checkingSetup = true;
+  const revision = hookRevision;
+  try {
+    const state = await api('/api/codex/setup-state', { signal: AbortSignal.timeout(3500) });
+    if (revision !== hookRevision || panel.hidden) return;
+    const waitingForWrite = panel.dataset.step === 'test' && state.writeRevision !== panel.dataset.writeRevision;
+    if (waitingForWrite || state.setupRevision !== panel.dataset.revision || String(state.cliRunning) !== panel.dataset.cliRunning) {
+      await loadHooks(true);
+    }
+  } catch { /* A focus change or manual refresh retries after a disconnected console. */ }
+  finally { checkingSetup = false; }
+}
+const setupTimer = setInterval(watchCodexSetup, 3500);
+window.addEventListener('focus', refreshCodexSetup);
 window.addEventListener('pageshow', event => { if (event.persisted) checkVersion(); });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   checkVersion();
+  refreshCodexSetup();
   refreshSessionsIfIdle();
 });
 const sessionRefreshTimer = setInterval(refreshSessionsIfIdle, 20000);
@@ -1568,6 +1865,33 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
   const fullDrafts = openTitlePreviews(true);
   const draftsFor = scan => scan.full ? fullDrafts : legacyDrafts;
   let updating;
+  let openingCli = false;
+  let cliPid;
+  const localConsole = ['127.0.0.1', 'localhost'].includes(host);
+
+  function setupState() {
+    const revision = files => files.map(file => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0).join('/');
+    const setupRevision = revision([path.join(CODEX_DIR, 'hooks.json'), path.join(CODEX_DIR, 'config.toml')]);
+    const writeRevision = revision([STATE_DB_PATH, STATE_DB_PATH + '-wal']);
+    let cliRunning;
+    if (cliPid) {
+      try { process.kill(cliPid, 0); cliRunning = true; }
+      catch { cliRunning = false; }
+    }
+    return { setupRevision, writeRevision, cliRunning };
+  }
+
+  async function diagnostics(scope, verifiedCodex) {
+    const setup = setupState();
+    const [hooks, agy, syncHealth] = await Promise.all([
+      verifiedCodex ? { ...(scope === 'all' ? getHooksStatus('all') : {}), codex: verifiedCodex } : getVerifiedHooksStatus(scope),
+      scope === 'all' ? pingAgy() : undefined,
+      getSyncHealth({ includePending: scope === 'all' }),
+    ]);
+    const launch = localConsole ? await codexCliCommand(hooks.codex).catch(() => null) : null;
+    return { config: publicConfig(loadConfig()), hooks, agy, syncHealth, ...setup,
+      canOpenCodexCli: localConsole && canOpenCodexCli(hooks.codex), codexCommand: launch?.command };
+  }
 
   function withSnapshot(result) {
     if (!result.snapshotPath) return result;
@@ -1680,7 +2004,9 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
   server = http.createServer(async (req, res) => {
     const u = new URL(req.url || '/', `http://${host}`);
     const pathname = u.pathname;
-    if (pathname !== '/api/sessions' || u.searchParams.get('auto') !== 'true') lastActivity = Date.now();
+    const automatic = pathname === '/api/codex/setup-state' ||
+      (['/api/sessions', '/api/status'].includes(pathname) && u.searchParams.get('auto') === 'true');
+    if (!automatic) lastActivity = Date.now();
 
     try {
       if (req.method === 'GET' && pathname === '/') {
@@ -1721,23 +2047,43 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
         clearPreferenceStats(value);
         return sendJson(res, 200, preferenceSummary(loadConfig()));
       }
+      if (req.method === 'GET' && pathname === '/api/codex/setup-state') return sendJson(res, 200, setupState());
       if (req.method === 'GET' && pathname === '/api/status') {
-        const [hooks, agy, syncHealth] = await Promise.all([
-          getVerifiedHooksStatus('all'),
-          pingAgy(),
-          getSyncHealth(),
-        ]);
-        return sendJson(res, 200, { config: publicConfig(loadConfig()), hooks, agy, syncHealth });
+        const scope = u.searchParams.get('scope') === 'codex' ? 'codex' : 'all';
+        return sendJson(res, 200, await diagnostics(scope));
+      }
+      if (req.method === 'POST' && pathname === '/api/codex/open-cli') {
+        if (!localConsole || req.headers.origin !== url || req.headers.host !== new URL(url).host ||
+            req.headers['content-type'] !== 'application/json') {
+          return sendJson(res, 403, { error: '请从本机管理台打开 Codex CLI' });
+        }
+        if (openingCli) return sendJson(res, 409, { error: '正在启动 Codex CLI' });
+        openingCli = true;
+        try {
+          const { codex } = await getVerifiedHooksStatus('codex');
+          if (!canOpenCodexCli(codex)) return sendJson(res, 409, { error: '当前钩子状态已变化，请重新检查' });
+          if (cliPid) {
+            try {
+              process.kill(cliPid, 0);
+              return sendJson(res, 200, { ok: true, alreadyRunning: true });
+            } catch { cliPid = undefined; }
+          }
+          const launched = await openCodexCli(codex);
+          cliPid = launched.pid;
+          return sendJson(res, 200, { ok: true });
+        } finally { openingCli = false; }
       }
       if (req.method === 'POST' && pathname === '/api/hooks') {
         const body = await readJsonBody(req);
         const result =
           body.action === 'uninstall'
             ? uninstallHooks(body.agent || 'all')
-            : installHooks(body.agent || 'all');
+            : await installAndVerifyHooks(body.agent || 'all');
         const values = Object.values(result);
         const ok = values.length > 0 && values.every(item => item.ok && !item.skipped);
-        return sendJson(res, 200, { ok, result });
+        const scope = body.agent === 'codex' && body.scope === 'codex' ? 'codex' : 'all';
+        const status = await diagnostics(scope, result.codex?.hookStatus);
+        return sendJson(res, 200, { ok, result, diagnostics: status });
       }
       if (req.method === 'GET' && pathname === '/api/models') {
         try {
@@ -1846,10 +2192,10 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
           if (outdated) {
             for (const [index, item] of result.items.entries()) {
               if (item.ok && !item.skipped) {
-                selected[index].applied = true;
+                Object.assign(selected[index], { applied: true, writeError: undefined });
                 if (stored.full) fullDrafts.markApplied(item);
               }
-              else if (item.skipped) Object.assign(selected[index], { skipped: true, error: item.error });
+              else if (item.skipped) Object.assign(selected[index], { skipped: true, error: item.error, writeError: undefined });
               else selected[index].writeError = item.error || '写入失败';
             }
             if (stored.full) fullDrafts.flush();
@@ -1858,6 +2204,7 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
             const succeeded = new Set(result.items.flatMap((item, index) => item.ok && !item.skipped ? [selectedIndices[index]] : []));
             for (const [index, item] of result.items.entries()) {
               if (succeeded.has(selectedIndices[index])) items[selectedIndices[index]] = { ...items[selectedIndices[index]], applied: true };
+              else if (item.skipped) items[selectedIndices[index]] = { ...item, writeError: undefined };
               else items[selectedIndices[index]] = { ...items[selectedIndices[index]], writeError: item.error || '写入失败，预览已保留' };
             }
             const remaining = items.filter((item, index) => !succeeded.has(index));
@@ -1890,7 +2237,7 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
       }
       if (req.method === 'GET' && pathname === '/api/logs') {
         const limit = Number(u.searchParams.get('limit') || 60);
-        return sendJson(res, 200, { logs: readEventLogs(limit) });
+        return sendJson(res, 200, { logs: enrichEventLogs(readEventLogs(limit), BACKUPS_DIR) });
       }
       if (req.method === 'POST' && pathname === '/api/shutdown') {
         if (updating || applyingPreviews.size) return sendJson(res, 409, { error: '标题仍在处理中，请完成后再退出' });

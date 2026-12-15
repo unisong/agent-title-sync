@@ -6,7 +6,7 @@ import { generatedDisplay } from './naming.mjs';
 import { compatiblePreviewRule } from './llm.mjs';
 
 const legacyFile = path.join(RUNTIME_DIR, 'title-previews.json');
-const fields = ['agent', 'sessionId', 'variant', 'oldTitle', 'expectedTitle', 'eventId', 'status', 'statusDetail', 'promptFallback',
+const fields = ['agent', 'sessionId', 'variant', 'oldTitle', 'expectedTitle', 'eventId', 'indexedAt', 'previewAt', 'status', 'statusDetail', 'promptFallback',
   'titleRule', 'titleLimit', 'titleLanguage', 'titleStyle', 'titleSource', 'titles', 'coreTitle', 'newTitle', 'source', 'ok', 'skipped', 'error', 'lastError'];
 
 export function previewKey(item) {
@@ -56,7 +56,7 @@ function reconcileCandidate(row, entry, config) {
   const saved = priorSuccess && compatiblePreviewRule(priorSuccess, scoped)
     ? { ...priorSuccess, candidateId: entry.candidateId } : latest;
   const same = row.oldTitle === saved.oldTitle && (!row.full || row.expectedTitle === saved.expectedTitle) &&
-    row.eventId === saved.eventId && compatiblePreviewRule(saved, scoped);
+    row.eventId === saved.eventId && row.indexedAt === saved.indexedAt && row.previewAt === saved.previewAt && compatiblePreviewRule(saved, scoped);
   if (!same) {
     return { ...row, candidateId: saved.candidateId, newTitle: saved.newTitle, skipped: true, stale: true, error: '名称、状态或规则已变，需重新生成' };
   }

@@ -422,6 +422,37 @@ test('historical backfill preserves names of unknown origin', async context => {
   assert.equal(parseTitlePrefix(thread.title).coreTitle, 'Atlas');
 });
 
+test('mixed writes report and log conflicts and failures under the correct client', async context => {
+  const thread = mockThread(context, '');
+  const original = ADAPTERS.antigravity;
+  context.after(() => { ADAPTERS.antigravity = original; });
+  ADAPTERS.antigravity = {
+    readContext: async id => ({ rawTitle: id === 'edited' ? '用户刚刚修改' : '' }),
+    writeTitle: async () => ({ ok: false, error: '写入失败' }),
+  };
+  const proposed = { oldTitle: '', newTitle: '✅ 新标题', coreTitle: '新标题', status: 'done', ok: true };
+  const result = await applyBackfillPreview([
+    { ...proposed, agent: 'codex', sessionId: thread.id },
+    { ...proposed, agent: 'antigravity', sessionId: 'edited' },
+    { ...proposed, agent: 'antigravity', sessionId: 'failed' },
+  ]);
+  assert.equal(thread.title, proposed.newTitle);
+  assert.deepEqual(result.byAgent, {
+    codex: { processed: 1, succeeded: 1, skipped: 0, failed: 0 },
+    antigravity: { processed: 2, succeeded: 0, skipped: 1, failed: 1 },
+  });
+  for (const key of ['processed', 'succeeded', 'skipped', 'failed']) {
+    assert.equal(result[key], result.byAgent.codex[key] + result.byAgent.antigravity[key]);
+  }
+  const logs = config.readEventLogs(2);
+  assert.equal(logs[0].batchId, config.getSessionRecord('codex', thread.id).batchId);
+  assert.equal(logs[0].batchId, logs[1].batchId);
+  assert.deepEqual(logs.map(row => [row.agent, row.ok, row.title]), [
+    ['antigravity', false, '写入 0/2 条，跳过 1 条，失败 1 条'],
+    ['codex', true, '写入 1/1 条，跳过 0 条，失败 0 条'],
+  ]);
+});
+
 async function legacyThread(context, duringGeneration) {
   const coreTitle = '旧版自动标题';
   const thread = mockThread(context, `✅ ${coreTitle}`, duringGeneration);
@@ -535,6 +566,38 @@ test('restoring a native automatic name does not introduce a lock, and empty ori
   const restored = await restoreSnapshot(snapshot);
   assert.equal(restored.skipped, 1);
   assert.match(restored.skippedItems[0].reason, /原名为空/);
+});
+
+test('verified Codex Desktop automatic titles bypass stale text locks while manual and full locks stay protected', async context => {
+  const previous = config.loadConfig();
+  const original = ADAPTERS.codex;
+  context.after(() => {
+    ADAPTERS.codex = original;
+    config.saveConfig(previous);
+  });
+  config.saveConfig({ enabled: true, protectionMode: 'strict', llm: { enabled: true } });
+  const entries = [
+    { id: 'desktop-auto', title: 'Codex 自动生成的旧标题', titleSource: 'automatic', desktopPreview: true },
+    { id: 'desktop-manual', title: '用户手动命名', titleSource: 'manual' },
+    { id: 'desktop-full-lock', title: '完全锁定的标题', titleSource: 'automatic', desktopPreview: true },
+  ].map((entry, index) => ({ agent: 'codex', updatedAt: 100 - index, ...entry }));
+  config.upsertSessionRecord('codex', 'desktop-auto', { locked: true, lastWrittenTitle: entries[0].title,
+    lastWrittenCore: entries[0].title, status: 'done' });
+  config.upsertSessionRecord('codex', 'desktop-manual', { locked: true, manualAt: Date.now(),
+    lastWrittenTitle: entries[1].title, lastWrittenCore: entries[1].title, status: 'done' });
+  config.upsertSessionRecord('codex', 'desktop-full-lock', { locked: true, fullyLocked: true,
+    lastWrittenTitle: entries[2].title, lastWrittenCore: entries[2].title, status: 'done' });
+  ADAPTERS.codex = { listSessions: async () => entries };
+
+  const listed = await listAllSessions({ agent: 'codex', limit: 0 });
+  assert.equal(listed.find(row => row.id === 'desktop-auto').locked, false);
+  assert.equal(listed.find(row => row.id === 'desktop-manual').locked, true);
+  assert.equal(listed.find(row => row.id === 'desktop-full-lock').locked, true);
+
+  const full = await scanOutdatedTitles({ agent: 'codex', full: true });
+  assert.deepEqual(full.items.map(item => item.sessionId), ['desktop-auto']);
+  assert.deepEqual(full.protectedItems.map(item => item.sessionId).sort(), ['desktop-full-lock', 'desktop-manual']);
+  assert.deepEqual(full.counts, { all: 3, offline: 0, protected: 2, running: 0, excluded: 0 });
 });
 
 test('new sessions with only a prompt fallback get a generated title and status', async context => {

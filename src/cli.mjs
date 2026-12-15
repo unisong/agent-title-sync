@@ -25,7 +25,7 @@ import {
   restoreSnapshot,
   ensureRunnerShim,
 } from './engine.mjs';
-import { getVerifiedHooksStatus, installHooks, uninstallHooks } from './hooks-installer.mjs';
+import { getHooksStatus, getVerifiedHooksStatus, installAndVerifyHooks, uninstallHooks } from './hooks-installer.mjs';
 import { testLlmConnection } from './llm.mjs';
 import { pingEndpoint as pingAgy } from './adapters/antigravity.mjs';
 import { startWebUi } from './web-ui.mjs';
@@ -105,8 +105,6 @@ async function probeLocalGateways() {
 async function runInit(flags) {
   const shim = ensureRunnerShim();
   const gateways = await probeLocalGateways();
-  const hooks = await getVerifiedHooksStatus('all');
-  const detectedAgents = Object.values(hooks).filter((h) => h.status !== 'unavailable');
 
   const patch = {};
   const llmPatch = {};
@@ -121,8 +119,13 @@ async function runInit(flags) {
   const cfg = publicConfig(Object.keys(patch).length ? updateConfig(patch) : loadConfig());
   let installResult = null;
   if (flags['install-hooks']) {
-    installResult = installHooks(typeof flags['install-hooks'] === 'string' ? flags['install-hooks'] : 'all');
+    installResult = await installAndVerifyHooks(typeof flags['install-hooks'] === 'string' ? flags['install-hooks'] : 'all');
   }
+  const verifiedCodex = installResult?.codex?.hookStatus;
+  const hooks = verifiedCodex
+    ? { ...getHooksStatus('all'), codex: verifiedCodex }
+    : await getVerifiedHooksStatus('all');
+  const detectedAgents = Object.values(hooks).filter((h) => h.status !== 'unavailable');
 
   const nodeBin = process.execPath.replace(/\\/g, '/');
   const shimNorm = shim.replace(/\\/g, '/');
@@ -239,7 +242,7 @@ async function main() {
 
   if (cmd === 'hooks') {
     const [action = 'status', agent = 'all'] = pos;
-    if (action === 'install') console.log(JSON.stringify(installHooks(agent), null, 2));
+    if (action === 'install') console.log(JSON.stringify(await installAndVerifyHooks(agent), null, 2));
     else if (action === 'uninstall') console.log(JSON.stringify(uninstallHooks(agent), null, 2));
     else console.log(JSON.stringify(await getVerifiedHooksStatus(agent), null, 2));
     return;

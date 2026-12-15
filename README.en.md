@@ -128,7 +128,15 @@ node --no-warnings ./bin/agent-title-sync.mjs ui
 
 Under **Settings → More settings → Console runtime**, set the idle exit to 5–1440 minutes or `0` to keep the console running. The default remains 45 minutes; the in-page exit button always closes it manually.
 
-- **Codex:** After installation or a command change, review and trust the four `agent-title-sync` hooks in the Codex CLI's `/hooks` menu. On Windows, upgrade older commands first with `node --no-warnings ./bin/agent-title-sync.mjs hooks install codex`. Check `hooks status codex`: `untrusted` means approval is pending; `unverified` means the local Codex `hooks/list` check was unavailable. The installer never grants trust.
+- **Codex** — After installation or a command change, open the console. On Windows choose **打开 Codex CLI**. If all pending hooks belong to Agent Title Sync, choose **2. Trust all and continue** and press Enter. Once the console shows **4/4**, close the CLI and send a specific task in a new Codex Desktop chat.
+
+  For individual review, choose **1. Review hooks** or type `/hooks` at the prompt. Each row shows installed, active and pending counts. Select a row with a positive **Review** count and press Enter to inspect the command. The four events are `UserPromptSubmit`, `PermissionRequest`, `Stop` and `Interrupt`.
+
+  **4/4** confirms trust and activation. Check **诊断** for the latest event, write and AI summary. If events are missing, fully restart Codex and send a message. Existing chats are evaluated on subsequent messages. To regenerate a protected title, select **更多 → 未锁定** in its row, then **AI 重算** to preview and adopt a suggestion.
+
+  If the Windows Desktop CLI closes at startup with `no complete local package`, the console detects support for `--no-daemon` and includes it automatically. Expand **在 PowerShell 中手动启动** for the full command. For older entries labeled `Unnamed hook`, check the path for `.agent-title-sync/run.mjs`. Use **诊断 → 挂载 / 修复** for outdated commands. If you use a custom `CODEX_HOME`, launch both applications with the same directory.
+
+  Run `node --no-warnings ./bin/agent-title-sync.mjs hooks status codex` to check `untrusted`, `disabled`, or `unverified` (Codex could not return `hooks/list`). Installation reports `ok` when the configuration was written and `ready` when Codex has confirmed trust and activation for all four hooks.
 - **Antigravity:** New sessions are titled on the first `PreInvocation(invocationNum=0)`. The client does not expose title origin, so the tool treats a title as an initial automatic title only when the conversation was created within the last 30 seconds, this is the first invocation, there is exactly one user message, and it matches the hook prompt. Older or otherwise unknown titles remain protected. Unlock a confirmed automatic title in Session and choose **AI regenerate** to update it. If the local RPC address stops working, the adapter searches `~/.gemini/antigravity/daemon/hub_*.json` for a live instance and refreshes its cached connection.
 - **Clients with unknown title origin:** Gemini CLI, Cursor and OpenCode do not expose reliable metadata that distinguishes automatic titles from manual names. Strict protection preserves titles with unknown origin. After confirming a title is automatic, unlock it in Session and choose **AI regenerate**.
 

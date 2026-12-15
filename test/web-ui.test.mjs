@@ -8,8 +8,8 @@ import { createHash } from 'node:crypto';
 
 const temporary = fs.realpathSync(os.tmpdir());
 const home = fs.mkdtempSync(path.join(temporary, 'ats-web-'));
-const previous = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
-Object.assign(process.env, { HOME: home, USERPROFILE: home });
+const previous = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, CODEX_HOME: process.env.CODEX_HOME };
+Object.assign(process.env, { HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex') });
 const config = await import('../src/config.mjs');
 assert.equal(path.dirname(config.DATA_DIR), home);
 assert.equal(config.defaultConfig().ui.idleShutdownMinutes, 45);
@@ -258,6 +258,164 @@ test('unavailable hook targets are not reported as successfully installed', asyn
   const result = await api('hooks', { agent: 'cursor', action: 'install' });
   assert.equal(result.ok, false);
   assert.ok(result.result.cursor.skipped);
+});
+
+test('the served page guides Codex setup from install to trust to the first actual event', async () => {
+  const html = await (await fetch(url, { signal: AbortSignal.timeout(5000) })).text();
+  const script = html.match(/<script>([\s\S]+?)<\/script>/)[1];
+  new vm.Script(script);
+  const elements = new Map([...html.matchAll(/ id="([^"]+)"/g)].map(([, id]) => [id, { dataset: {} }]));
+  const get = id => elements.get(id);
+  const messages = [];
+  const render = vm.runInNewContext(script.slice(script.indexOf('function showCodexSetup('), script.indexOf('async function manageHooks(')) + '\nrenderHooks', {
+    get, document: { getElementById: get }, toast: message => messages.push(message),
+    fmtTime: String, esc: String, updateGlobalBadge() {},
+  });
+  const data = await api('status?scope=codex');
+  assert.deepEqual(Object.keys(data.hooks), ['codex']);
+  assert.equal(data.agy, undefined);
+  const hook = data.hooks.codex;
+  const panel = get('codexSetup');
+  data.agy = { ok: false };
+  data.syncHealth.codex = { pending: 2, pendingDone: 1, lastHookAt: null };
+  hook.status = 'not_installed';
+  render(data);
+  assert.equal(get('codexInstall').hidden, false);
+  assert.match(get('syncHealth').textContent, /尚未收到 Codex 钩子事件/);
+  assert.match(get('syncHealth').textContent, /1 条会话可补完成标记/);
+  Object.assign(hook, { status: 'untrusted', trustedEnabledCount: 0, expectedCount: 4, untrustedEvents: ['userPromptSubmit', 'stop'] });
+  data.canOpenCodexCli = true;
+  data.codexCommand = "& 'D:\\Apps\\Codex.exe' --no-daemon";
+  render(data);
+  assert.match(get('codexHeading').textContent, /0\/4/);
+  assert.match(get('codexHint').textContent, /\/hooks/);
+  assert.match(get('codexHint').textContent, /Review hooks/);
+  assert.match(get('codexPending').textContent, /UserPromptSubmit、Stop/);
+  assert.equal(get('codexCommand').textContent, data.codexCommand);
+  assert.equal(get('codexManual').hidden, false);
+  assert.equal(get('codexInstall').hidden, true);
+  assert.equal(get('codexOpen').hidden, false);
+  assert.equal(get('codexCopy').hidden, false);
+  assert.doesNotMatch(get('codexHint').textContent, /Trust all/i);
+  assert.equal(get('codexReviewHelp').hidden, false);
+  assert.match(html, /Installed 是已安装数，Active 是已启用数，Review 是待审核数/);
+  hook.onlyTitleHooksPending = true;
+  data.cliRunning = true;
+  render(data);
+  assert.match(get('codexHint').textContent, /第 2 项 Trust all and continue/);
+  assert.match(get('codexLaunchStatus').textContent, /终端正在运行/);
+  data.cliRunning = false;
+  render(data);
+  assert.match(get('codexLaunchStatus').textContent, /已退出/);
+  assert.equal(get('codexManual').open, true);
+  data.canOpenCodexCli = false;
+  render(data);
+  assert.equal(get('codexOpen').hidden, true);
+  assert.match(get('codexHint').textContent, /终端运行 codex/);
+  data.config.agents.codex.protectionMode = 'manual';
+  render(data);
+  assert.equal(panel.hidden, true);
+  delete data.config.agents.codex.protectionMode;
+  Object.assign(hook, { status: 'installed', trustedEnabledCount: 4 });
+  render(data);
+  assert.equal(panel.hidden, false);
+  assert.match(get('codexHeading').textContent, /等待首次触发.*4\/4/);
+  assert.equal(get('codexCopy').hidden, true);
+  assert.match(get('codexHint').textContent, /关闭 CLI.*新建会话/);
+  assert.equal(get('codexReviewHelp').hidden, true);
+  hook.configuredAt = Date.now();
+  data.syncHealth.codex.lastHookAt = hook.configuredAt - 1000;
+  data.syncHealth.codex.lastWriteAt = hook.configuredAt + 500;
+  render(data);
+  assert.equal(panel.hidden, false);
+  assert.match(get('codexHeading').textContent, /等待首次触发/);
+  data.syncHealth.codex.lastHookAt = hook.configuredAt + 1000;
+  render(data);
+  assert.equal(panel.hidden, false);
+  assert.match(get('codexHeading').textContent, /等待标题写入/);
+  data.syncHealth.codex.lastHookError = 'locked';
+  render(data);
+  assert.match(get('codexHeading').textContent, /写入失败/);
+  data.syncHealth.codex.lastHookError = '';
+  data.syncHealth.codex.lastHookWriteAt = hook.configuredAt + 1500;
+  data.syncHealth.codex.lastHookHasSummary = false;
+  render(data);
+  assert.equal(get('codexDone').hidden, true);
+  assert.match(get('codexHeading').textContent, /等待 AI 标题/);
+  data.syncHealth.codex.lastHookLocked = true;
+  render(data);
+  assert.match(get('codexHeading').textContent, /只更新了进度，标题受保护/);
+  assert.match(get('codexHint').textContent, /未锁定.*AI 重算/);
+  assert.match(get('syncHealth').textContent, /仅同步进度/);
+  data.syncHealth.codex.lastHookLocked = false;
+  data.syncHealth.codex.lastHookModelError = '摘要模型响应超时';
+  render(data);
+  assert.match(get('codexHeading').textContent, /摘要生成失败/);
+  assert.match(get('codexHint').textContent, /摘要模型响应超时/);
+  data.syncHealth.codex.lastHookModelError = '';
+  data.syncHealth.codex.lastHookHasSummary = true;
+  render(data);
+  assert.equal(panel.hidden, false);
+  assert.equal(get('codexDone').hidden, false);
+  assert.match(get('codexHint').textContent, /已收到 Codex 钩子事件/);
+  assert.match(get('codexHeading').textContent, /标题已保存/);
+  get('codexDone').onclick();
+  render(data);
+  assert.equal(panel.hidden, true);
+});
+
+test('setup polling checks trust changes and CLI exit, then watches for title writes only after trust', async () => {
+  const html = await (await fetch(url, { signal: AbortSignal.timeout(5000) })).text();
+  const script = html.match(/<script>([\s\S]+?)<\/script>/)[1];
+  const state = await api('codex/setup-state');
+  const panel = { dataset: { step: 'review', revision: state.setupRevision, writeRevision: state.writeRevision, cliRunning: 'true' } };
+  let refreshes = 0;
+  const watch = vm.runInNewContext(script.slice(script.indexOf('let checkingSetup'), script.indexOf('const setupTimer')) + '\nwatchCodexSetup', {
+    get: id => id === 'codexSetup' ? panel : {}, document: { hidden: false }, changingHooks: false, hookRevision: 0, AbortSignal,
+    api: async () => state, loadHooks: () => refreshes++,
+  });
+  state.cliRunning = true;
+  state.writeRevision += '1';
+  await watch();
+  assert.equal(refreshes, 0);
+  state.cliRunning = false;
+  await watch();
+  assert.equal(refreshes, 1);
+  state.cliRunning = true;
+  state.setupRevision += '1';
+  await watch();
+  assert.equal(refreshes, 2);
+  panel.dataset.revision = state.setupRevision;
+  panel.dataset.step = 'test';
+  await watch();
+  assert.equal(refreshes, 3);
+  panel.dataset.step = 'done';
+  await watch();
+  assert.equal(refreshes, 3);
+});
+
+test('web installation distinguishes a saved configuration from unavailable Codex verification', async context => {
+  const exe = process.env.AGENT_TITLE_SYNC_CODEX_EXE;
+  process.env.AGENT_TITLE_SYNC_CODEX_EXE = path.join(home, 'absent-codex');
+  const hooksFile = path.join(home, '.codex', 'hooks.json');
+  fs.mkdirSync(path.dirname(hooksFile), { recursive: true });
+  assert.ok(!fs.existsSync(hooksFile));
+  context.after(() => {
+    if (exe === undefined) delete process.env.AGENT_TITLE_SYNC_CODEX_EXE;
+    else process.env.AGENT_TITLE_SYNC_CODEX_EXE = exe;
+    fs.rmSync(hooksFile, { force: true });
+  });
+  const response = await api('hooks', { action: 'install', agent: 'codex' });
+  assert.equal(response.ok, true);
+  assert.equal(response.result.codex.ready, false);
+  assert.equal(response.result.codex.hookStatus.status, 'unverified');
+  assert.deepEqual(response.diagnostics.hooks.codex, response.result.codex.hookStatus);
+  assert.equal(response.diagnostics.canOpenCodexCli, false);
+  await api('codex/open-cli', {}, 403);
+  const denied = await fetch(url + '/api/codex/open-cli', {
+    method: 'POST', headers: { Origin: url, 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(denied.status, 409);
 });
 
 test('progress previews inherit scope, honor marker visibility and only change running titles', async context => {

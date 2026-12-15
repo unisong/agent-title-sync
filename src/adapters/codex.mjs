@@ -4,7 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getSessionRecord } from '../config.mjs';
 import { parseTitlePrefix } from '../title-utils.mjs';
-import { desktopTitleSource } from './codex-desktop.mjs';
+import { desktopTitleSource, manuallyNamed } from './codex-desktop.mjs';
 import { cleanCodexUserText, internalSource, meaningfulMessages, parseMessages, readLifecycle, readSessionMeta } from './codex-rollout.mjs';
 
 export { cleanCodexUserText };
@@ -21,7 +21,7 @@ function openDb(readOnly = true, timeout = 5000) {
   return db;
 }
 
-function readIndexMap() {
+function readIndexMap(historyId) {
   const map = new Map();
   if (!fs.existsSync(CODEX_INDEX_PATH)) return map;
   try {
@@ -30,6 +30,11 @@ function readIndexMap() {
       try {
         const o = JSON.parse(line);
         if (o?.id && typeof o.thread_name === 'string') {
+          if (historyId === true || o.id === historyId) {
+            const history = map.get(o.id)?.history || [];
+            history.push({ name: o.thread_name, at: Date.parse(o.updated_at) });
+            o.history = history;
+          }
           map.set(o.id, o);
         }
       } catch {}
@@ -59,6 +64,28 @@ export function parseRollout(filePath, sessionId = '') {
   return parseMessages(resolveRolloutPath(filePath, sessionId));
 }
 
+// A resumed rollout can have a later created_at_ms than the original UUIDv7.
+function originalCreationTime(row) {
+  return row.id[14] === '7' ? Number.parseInt(row.id.replaceAll('-', '').slice(0, 12), 16)
+    : row.created_at_ms || row.created_at * 1000;
+}
+
+// Desktop can save a 60-character preview when native title generation times out.
+function desktopPromptPreview(row, indexed, record) {
+  if (!row.first_user_message || !indexed.history?.length || record?.manualAt || record?.fullyLocked ||
+      record?.llmTitledTurn || record?.titles || (record?.locked && !record.lastHookAt)) return false;
+  const first = indexed.history[0];
+  if (!first.name.endsWith('…') || !Number.isFinite(first.at)) return false;
+  const prompt = cleanCodexUserText(row.first_user_message).replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/gu, '$1').replace(/\s+/gu, ' ');
+  if (prompt.length <= 60 || first.name !== prompt.slice(0, 59).trimEnd() + '…') return false;
+  const created = originalCreationTime(row);
+  if (!Number.isFinite(created) || first.at < created || first.at - created > 120000) return false;
+  if (record?.lastWrittenTitle && (row.name !== record.lastWrittenTitle || record.lastWrittenCore !== first.name)) return false;
+  if (indexed.history.length > 1 && (!record?.lastWrittenTitle || indexed.history.slice(1).some(entry =>
+    entry.at < first.at || !Number.isFinite(entry.at) || entry.name === first.name || parseTitlePrefix(entry.name).coreTitle !== first.name))) return false;
+  return manuallyNamed(CODEX_DIR, row.id) === false;
+}
+
 function titleInfo(row, indexed, hint) {
   const indexedName = indexed?.thread_name;
   const name = row?.name || indexedName;
@@ -67,12 +94,16 @@ function titleInfo(row, indexed, hint) {
   const needsSync = Boolean(name && (indexedName !== name || (row && !row.name)));
   const titleSource = !rawTitle || (!name && promptFallback) ? 'automatic' : promptFallback ? 'prompt' : 'unknown';
   const info = { rawTitle, titleSource, promptFallback, needsSync };
-  if (!hint?.event || !name || needsSync || !row?.id || row.archived || row.name !== indexedName) return info;
+  if (!(hint?.event || hint?.verifyDesktop || hint?.full) || !name || needsSync || !row?.id || row.archived || row.name !== indexedName) return info;
   const indexedAt = Date.parse(indexed.updated_at);
-  const createdAt = row.created_at_ms || row.created_at * 1000;
+  const record = hint.records ? hint.records['codex:' + row.id] : getSessionRecord('codex', row.id);
+  if (indexed.history?.[0]?.name.endsWith('…') && isDesktopThread(row.id, hint.transcriptPath || stripWinLongPrefix(row.rollout_path)) &&
+      desktopPromptPreview(row, indexed, record)) {
+    return { ...info, titleSource: 'automatic', promptFallback: true, desktopPreview: true, previewAt: indexedAt };
+  }
+  const createdAt = originalCreationTime(row);
   if (!Number.isFinite(indexedAt - createdAt) || indexedAt < createdAt || indexedAt - createdAt > 120000) return info;
-  const record = getSessionRecord('codex', row.id);
-  if (record?.locked || record?.fullyLocked || record?.manualAt || record?.lastWrittenTitle === name ||
+  if (record?.fullyLocked || record?.manualAt || record?.lastWrittenTitle === name ||
       !isDesktopThread(row.id, hint.transcriptPath || stripWinLongPrefix(row.rollout_path))) return info;
   const source = desktopTitleSource(CODEX_DIR, row.id, indexedAt);
   if (source === 'manual') return { ...info, titleSource: 'manual' };
@@ -113,7 +144,7 @@ export function readTitle(sessionId, hint = {}) {
   const db = openDb(true, hint.immediate ? 120 : 5000);
   try {
     const row = db?.prepare('SELECT * FROM threads WHERE id = ?').get(sessionId);
-    const info = titleInfo(row, readIndexMap().get(sessionId), hint);
+    const info = titleInfo(row, readIndexMap(sessionId).get(sessionId), hint);
     return { ...info, cwd: stripWinLongPrefix(row?.cwd), createdAt: row?.created_at_ms || row?.created_at * 1000 || 0,
       ...(hint.history && row?.first_user_message ? { promptTitle: row.first_user_message.trim() } : {}),
       internal: internalThread(row, hint.transcriptPath || stripWinLongPrefix(row?.rollout_path)) };
@@ -127,7 +158,7 @@ function recentThreads({ limit, id, includeInternal = false, since = 0, lifecycl
   if (!db) return [];
   try {
     const columns = new Set(db.prepare('PRAGMA table_info(threads)').all().map(column => column.name));
-    const fields = ['id', 'rollout_path', 'cwd', 'title', 'name', 'first_user_message', 'source', 'thread_source',
+    const fields = ['id', 'rollout_path', 'cwd', 'title', 'name', 'first_user_message', 'source', 'thread_source', 'created_at_ms', 'created_at',
       'agent_role', 'agent_nickname', 'agent_path', 'attached_thread_parent_id', 'parent_thread_id', 'has_user_event'];
     const stamp = columns.has('updated_at') ? 'updated_at * 1000' : '0';
     const updated = columns.has('updated_at_ms') ? `COALESCE(updated_at_ms, ${stamp})` : stamp;
@@ -153,12 +184,12 @@ function recentThreads({ limit, id, includeInternal = false, since = 0, lifecycl
   }
 }
 
-export async function listSessions({ limit = 30, id, sessionId, includeInternal = false } = {}) {
-  const indexMap = readIndexMap();
+export async function listSessions({ limit = 30, id, sessionId, includeInternal = false, records } = {}) {
+  const indexMap = readIndexMap(true);
   return recentThreads({ limit, id: id || sessionId, includeInternal }).map(row => {
-    const { rawTitle, titleSource, promptFallback } = titleInfo(row, indexMap.get(row.id));
+    const { rawTitle, ...info } = titleInfo(row, indexMap.get(row.id), { verifyDesktop: true, records });
     return {
-      agent: 'codex', id: row.id, title: rawTitle, titleSource, promptFallback, ...parseTitlePrefix(rawTitle),
+      agent: 'codex', id: row.id, title: rawTitle, ...info, ...parseTitlePrefix(rawTitle),
       cwd: stripWinLongPrefix(row.cwd), updatedAt: Number(row.updatedMs) || 0,
       transcriptPath: row.transcriptPath, internal: row.internal,
     };
@@ -193,12 +224,12 @@ export async function readContext(sessionId, hint = {}) {
       db.close();
     }
   }
-  const indexMap = readIndexMap();
+  const indexMap = readIndexMap(sessionId);
   const rolloutPath = hint.transcriptPath || row?.rollout_path || '';
   const { userMessages, lastAssistant } = parseRollout(rolloutPath, sessionId);
-  if (userMessages.length === 0 && row?.first_user_message) {
+  if (row?.first_user_message) {
     const cleaned = cleanCodexUserText(row.first_user_message);
-    if (cleaned) userMessages.push(cleaned);
+    if (cleaned && !userMessages.includes(cleaned)) userMessages.unshift(cleaned);
   }
   const prompt = cleanCodexUserText(hint.prompt);
   if (prompt && userMessages.at(-1) !== prompt) userMessages.push(prompt);
@@ -228,7 +259,9 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
       indexedName !== getSessionRecord('codex', sessionId)?.lastWrittenTitle;
     const changedNative = hint.expectedNativeAt != null && (row?.name !== indexedName || Date.parse(indexed?.updated_at) !== hint.expectedNativeAt ||
       desktopTitleSource(CODEX_DIR, sessionId, hint.expectedNativeAt) !== 'automatic');
-    if (hint.expectedTitle !== undefined && (rawTitle !== hint.expectedTitle || conflict || changedNative)) {
+    const changedPreview = hint.expectedPreviewAt != null && (row?.name !== indexedName ||
+      Date.parse(indexed?.updated_at) !== hint.expectedPreviewAt || manuallyNamed(CODEX_DIR, sessionId) !== false);
+    if (hint.expectedTitle !== undefined && (rawTitle !== hint.expectedTitle || conflict || changedNative || changedPreview)) {
       return { ok: false, titleChanged: true, error: 'Title changed before write' };
     }
     if (row && Object.hasOwn(row, 'name')) {

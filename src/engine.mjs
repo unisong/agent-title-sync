@@ -131,10 +131,14 @@ function normalizePayload(agent, event, rawPayload) {
 function canRetitle(record, cfg) {
   if (record.locked || record.fullyLocked || record.greeting || cfg.protectionMode === 'status-only') return false;
   const turn = record.turnCount || 1;
-  return record.llmTitledTurn !== turn && (turn === 1 || record.unlockedCore !== undefined || cfg.llm.retitleOnTurns?.includes(turn));
+  return record.llmTitledTurn !== turn && (turn === 1 || record.desktopPreviewPending || record.unlockedCore !== undefined || cfg.llm.retitleOnTurns?.includes(turn));
 }
 
 function resolvePolicy(record, live, cfg, fresh = false) {
+  // Only the Codex adapter can verify an original, unedited Desktop prompt preview.
+  if ((live.desktopPreview || live.nativeTitle) && record?.locked && !record.manualAt && !record.fullyLocked) {
+    return resolveTitleProtection({ ...record, locked: false }, live);
+  }
   const protection = resolveTitleProtection(record, live, { fresh });
   if (cfg.protectionMode === 'strict' && !fresh && !live.nativeTitle && live.titleSource === 'automatic' && live.rawTitle &&
       record?.lastWrittenTitle && record.lastWrittenTitle !== live.rawTitle && record.unlockedCore !== live.rawTitle) {
@@ -210,6 +214,7 @@ async function publishStatus(job, cfg, proposedCore, status, extra = {}) {
   const latest = getSessionRecord(agent, sessionId) || {};
   if ((variant && variant !== live.variant) || (latest.variant && latest.variant !== live.variant)) return { skipped: true };
   if (job.eventId && latest.eventId !== job.eventId) return { skipped: true };
+  if (latest.desktopPreviewPending && !live.desktopPreview && extra.llmTitledTurn) return { skipped: true };
   if (!cfg.enabled || !cfg.agents[agent]?.enabled || latest.fullyLocked || live.internal || cfg.protectionMode === 'manual') return { skipped: true };
   const policyLive = initialAntigravityTitleContext(latest, live, job);
   const protection = resolvePolicy(latest, policyLive, cfg, latest.firstPromptPending || job.checkFirstTitle);
@@ -224,13 +229,15 @@ async function publishStatus(job, cfg, proposedCore, status, extra = {}) {
   const title = progress ? runningTitle(core, cfg, progress) : composeTitle(detail, core, cfg, visible, true);
   if (!title) return { skipped: true };
   const result = live.rawTitle === title && !live.needsSync ? { ok: true } : await adapter.writeTitle(sessionId, title, {
-    ...job, variant: live.variant, expectedTitle: live.rawTitle, expectedNativeAt: live.indexedAt, lifecycle: true,
+    ...job, variant: live.variant, expectedTitle: live.rawTitle, expectedNativeAt: live.indexedAt,
+    expectedPreviewAt: live.previewAt, lifecycle: true,
   });
   if (job.eventId && getSessionRecord(agent, sessionId)?.eventId !== job.eventId) return { skipped: true };
   const history = historyFor(latest, live, extra.titles && !preserve ? 'model' : latest.lastWrittenCore ? 'status' : 'fallback');
   if (result.ok) {
     const saved = saveWrittenTitle(agent, sessionId, title, core, protection.locked, {
       ...extra, status, statusDetail: detail,
+      ...(agent === 'codex' && job.eventId ? { lastHookWriteAt: Date.now() } : {}),
       ...(preserve && extra.llmTitledTurn ? { llmTitledTurn: latest.llmTitledTurn || 0 } : {}),
       ...(preserve && core !== latest.lastWrittenCore ? { aliasOriginal: undefined } : {}),
       attentionReason: extra.attentionReason || attentionReason(detail, job.assistantMessage),
@@ -414,7 +421,7 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     : /interrupt|cancel|abort/i.test(`${rawEvent} ${info.terminationReason}`) ? 'interrupted'
       : statusDetail(immediateStatus, info.assistantMessage);
   const budget = titleBudget(cfg, agent, detail);
-  const knownCore = initialTitleCandidate ? parseTitlePrefix(live.rawTitle, cfg).coreTitle
+  const knownCore = live.desktopPreview ? coreTitle : initialTitleCandidate ? parseTitlePrefix(live.rawTitle, cfg).coreTitle
     : preserve || (prev?.coreTitle && !firstTask) || !info.prompt
     ? coreTitle : extractFallbackCoreTitle(info.prompt, budget.chars, budget.bytes);
 
@@ -428,6 +435,8 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     turnId: info.turnId || (starting ? undefined : prev?.turnId),
     lastHookEvent: info.event,
     lastHookAt: Date.now(),
+    ...(agent === 'codex' ? { lastWriteError: '', lastHookWriteAt: undefined, lastHookModelError: '',
+      desktopPreviewPending: live.desktopPreview || undefined } : {}),
     progress: undefined, lastProgressAt: undefined,
     greeting: Boolean(greeting),
     statusDetail: detail,
@@ -565,8 +574,9 @@ async function processWorker(job) {
   const policyContext = initialAntigravityTitleContext(rec, ctx, job);
   const { locked, coreTitle: baseCore } = resolvePolicy(rec, policyContext, cfg, rec.firstPromptPending);
 
-  // Immediate running flip before waiting for LLM (1~2s)
-  if (job.event === 'start' && baseCore && job.agent !== 'claude' && ctx.rawTitle !== rec.lastWrittenTitle) {
+  // A full-width Desktop preview may have no space for the running marker.
+  // Leave it in place until we have a summary that fits.
+  if (job.event === 'start' && baseCore && !ctx.desktopPreview && job.agent !== 'claude' && ctx.rawTitle !== rec.lastWrittenTitle) {
     const running = await publishStatus(job, cfg, baseCore, 'running');
     if (!running.ok) return;
   }
@@ -577,7 +587,7 @@ async function processWorker(job) {
     userMessages: ctx.userMessages,
     assistantMessage,
     currentTitle: modelCurrentTitle(rec, baseCore),
-    forceRetitle: !rec.llmTitledTurn && rec.turnCount === 1,
+    forceRetitle: !rec.llmTitledTurn && (rec.turnCount === 1 || Boolean(rec.desktopPreviewPending)),
     eventHint: job.event,
     titleBudget: titleBudget(cfg, job.agent, job.statusDetail || job.status),
   };
@@ -591,7 +601,7 @@ async function processWorker(job) {
     const retry = forAgent(loadConfig(), job.agent);
     const own = live.rawTitle && (live.rawTitle === latest.lastWrittenTitle || Object.values(latest.desktopTitles || {}).includes(live.rawTitle));
     const automatic = (latest.firstPromptPending && ['automatic', 'prompt'].includes(live.titleSource)) ||
-      (live.titleSource === 'automatic' && live.nativeTitle === true);
+      (live.titleSource === 'automatic' && (live.nativeTitle || live.desktopPreview));
     if ((own || automatic) && canUpdateTitle(retry, job.agent) && canRetitle(latest, retry) &&
         retry.llm.baseUrl === cfg.llm.baseUrl && titleRuleId(retry) === titleRuleId(cfg) &&
         !resolvePolicy(latest, live, retry, latest.firstPromptPending).locked) {
@@ -606,6 +616,13 @@ async function processWorker(job) {
   const candidate = display.coreTitle;
   const accepted = allowTitle && llmRes.source === 'llm' && (llmRes.keepTitle || candidate) && active.llm.enabled && active.agents[job.agent].autoRename &&
     active.protectionMode !== 'status-only' && titleRuleId(cfg) === titleRuleId(active);
+  if (ctx.desktopPreview && allowTitle && !accepted && (llmRes.error || display.error)) {
+    const error = llmRes.error || display.error;
+    const saved = upsertSessionRecord(job.agent, job.sessionId, { lastHookModelError: error }, job.eventId);
+    if (saved) appendEventLog({ agent: job.agent, sessionId: job.sessionId, event: job.event, action: llmRes.source,
+      model: llmRes.model, latencyMs: llmRes.latencyMs, ok: false, error });
+    return;
+  }
   const finalCore = accepted && candidate ? candidate
     : baseCore || job.coreTitle || (llmRes.source.startsWith('fallback') ? llmRes.title : '');
 
@@ -614,7 +631,9 @@ async function processWorker(job) {
     firstPromptPending: job.event === 'start' && rec.firstPromptPending,
     statusDetail: detail,
     attentionReason: attentionReason(detail, assistantMessage),
+    ...(job.agent === 'codex' && allowTitle ? { lastHookModelError: llmRes.error || display.error || '' } : {}),
     ...(accepted ? {
+      desktopPreviewPending: undefined,
       initialTitlePending: false, initialTitleValidated: false,
       initialTitleObserved: undefined, initialTitleCreatedAt: undefined,
       llmTitledTurn: job.turnCount || rec.turnCount || 1,
@@ -661,13 +680,14 @@ async function collectSessions({ agent = 'all', status = 'all', query = '', limi
             if (key.startsWith(`${ag}:`) && record.status === 'running' && !record.fullyLocked) activityIds.add(key.slice(ag.length + 1));
           }
         }
-        const list = await adapter.listSessions({ limit: perAgent, includeInternal, id: exactId, activityIds });
+        const list = await adapter.listSessions({ limit: perAgent, includeInternal, id: exactId, activityIds,
+          ...(ag === 'codex' ? { records: state.sessions } : {}) });
         for (const item of list) {
           if (item.internal && !includeInternal) continue;
           const saved = state.sessions[`${ag}:${item.id}`];
           const rec = saved?.variant && saved.variant !== item.variant ? undefined : saved;
           const parsed = parseTitlePrefix(item.title, cfg);
-          const protection = resolvePolicy(rec, { rawTitle: item.title, titleSource: item.titleSource }, cfg);
+          const protection = resolvePolicy(rec, { ...item, rawTitle: item.title }, cfg);
           const own = Boolean(rec?.lastWrittenTitle && item.title === rec.lastWrittenTitle);
           const statusFromTitle = protection.locked ? '' : parsed.status || item.status;
           const effectiveStatus = item.runState === 'RUN_STATE_RUNNING' ? 'running'
@@ -967,7 +987,7 @@ export async function regenerateSingleSession(agent, sessionId, { apply = true, 
   const adapter = getAdapter(agent);
   const rec = getSessionRecord(agent, sessionId) || {};
   if (rec.variant && variant && rec.variant !== variant) return { ok: false, error: '会话来源不匹配，请刷新后重试' };
-  const ctx = await adapter.readContext(sessionId, { transcriptPath: rec.transcriptPath, variant: variant ?? rec.variant });
+  const ctx = await adapter.readContext(sessionId, { transcriptPath: rec.transcriptPath, variant: variant ?? rec.variant, verifyDesktop: agent === 'codex' });
   if (ctx.offline || ctx.internal || (variant && variant !== ctx.variant) || (rec.variant && rec.variant !== ctx.variant) ||
       rec.fullyLocked || resolvePolicy(rec, ctx, cfg).locked) {
     return { ok: false, skipped: true, error: ctx.offline ? '客户端离线' : '此标题已受保护，请先解锁' };
@@ -997,6 +1017,8 @@ export async function regenerateSingleSession(agent, sessionId, { apply = true, 
     ok: true, dryRun: true, agent, sessionId, oldTitle: ctx.rawTitle, newTitle: finalTitle,
     status, statusDetail: detail, source: llmRes.source, model: llmRes.model, coreTitle, cwd, aliasOriginal,
     variant: ctx.variant, transcriptPath: ctx.transcriptPath || rec.transcriptPath || '', eventId: rec.eventId,
+    ...(ctx.desktopPreview ? { previewAt: ctx.previewAt } : {}),
+    ...(ctx.nativeTitle ? { indexedAt: ctx.indexedAt } : {}),
     ...generatedTitleFields(llmRes, cfg),
   };
   return apply ? applyRegeneratedTitle(candidate) : candidate;
@@ -1006,23 +1028,25 @@ export async function applyRegeneratedTitle(candidate) {
   const { agent, sessionId, oldTitle, newTitle: finalTitle, status, statusDetail, source, model,
     coreTitle, cwd, aliasOriginal, variant, transcriptPath, eventId, titles, titleRule, titleStyle, titleLanguage } = candidate;
   const adapter = getAdapter(agent);
-  const live = await readLiveTitle(adapter, sessionId, { variant, transcriptPath });
+  const live = await readLiveTitle(adapter, sessionId, { variant, transcriptPath, verifyDesktop: agent === 'codex' });
   const latest = getSessionRecord(agent, sessionId);
   const active = forAgent(loadConfig(), agent);
   if (source === 'llm' && !matchesGeneratedTitle({ ...candidate, cwd: live.cwd || cwd }, active)) {
     return { ok: false, skipped: true, error: '生成期间命名规则已改变，请重新生成' };
   }
-  if (live.internal || live.variant !== variant || live.rawTitle !== oldTitle || latest?.eventId !== eventId || latest?.fullyLocked || resolvePolicy(latest, live, active).locked) {
+  if (live.internal || live.variant !== variant || live.rawTitle !== oldTitle || latest?.eventId !== eventId || latest?.fullyLocked ||
+      live.previewAt !== candidate.previewAt || live.indexedAt !== candidate.indexedAt || resolvePolicy(latest, live, active).locked) {
     return { ok: false, skipped: true, error: '生成期间标题或会话状态已改变，已保留当前标题' };
   }
-  const wr = await adapter.writeTitle(sessionId, finalTitle, { ...live, variant, transcriptPath, expectedTitle: live.rawTitle });
+  const wr = await adapter.writeTitle(sessionId, finalTitle, { ...live, variant, transcriptPath, expectedTitle: live.rawTitle,
+    expectedPreviewAt: live.previewAt, expectedNativeAt: live.indexedAt });
   if (wr.ok) {
     const saved = saveWrittenTitle(agent, sessionId, finalTitle, coreTitle, false, {
       eventId: randomUUID(), batchId: undefined, firstPromptPending: false,
       initialTitlePending: false, initialTitleValidated: false,
       initialTitleObserved: undefined, initialTitleCreatedAt: undefined,
       status, statusDetail, titles, titleRule, titleStyle, titleLanguage,
-      manualAt: Date.now(), greeting: false,
+      manualAt: Date.now(), greeting: false, desktopPreviewPending: undefined, lastHookModelError: '',
       llmTitledTurn: Math.max(1, latest?.turnCount || 1),
       cwd: live.cwd || cwd, aliasOriginal,
       transcriptPath,
@@ -1121,11 +1145,16 @@ async function batchTargets({ agent, limit, sessionIds, onlyNeedsFix, outdatedOn
   const list = await listAllSessions({ agent, limit: 0, activity: false });
   const offlineAgents = [...new Set(list.filter(row => row.offline).map(row => row.agent))];
   const counts = { all: list.length, offline: 0, protected: 0, running: 0, excluded: 0 };
+  const protectedItems = [];
   const sessions = full ? loadState().sessions : {};
   let targets = list.filter(row => {
     const record = sessions[`${row.agent}:${row.id}`];
     if (row.offline) counts.offline++;
-    else if (row.locked || (full && row.fullyLocked)) counts.protected++;
+    else if (row.locked || (full && row.fullyLocked)) {
+      counts.protected++;
+      if (full) protectedItems.push({ agent: row.agent, sessionId: row.id, variant: row.variant,
+        title: row.title, reason: row.lockReason || '标题受保护' });
+    }
     else if (row.status === 'running' || record?.status === 'running') counts.running++;
     else return !row.internal && (!full || ((row.storedTitle ?? row.title)?.trim() && !record?.greeting &&
       (!record?.variant || record.variant === row.variant) && canUpdateTitle(forAgent(config, row.agent), row.agent)));
@@ -1143,18 +1172,18 @@ async function batchTargets({ agent, limit, sessionIds, onlyNeedsFix, outdatedOn
   } else if (outdatedOnly) ({ targets, uncertain } = outdatedTargets(targets, config));
   if (limit > 0) targets = targets.slice(0, Math.min(2000, Number(limit)));
   counts.excluded = counts.all - counts.offline - counts.protected - counts.running - targets.length;
-  return { targets, uncertain, offlineAgents, counts };
+  return { targets, uncertain, offlineAgents, counts, protectedItems };
 }
 
 export async function scanOutdatedTitles({ agent = 'all', limit = 0, sessionIds, full = false } = {}) {
   const config = loadConfig();
   if (!config.enabled || !config.llm.enabled) throw new Error(full ? '生成标题需要启用自动同步和 AI 摘要' : '更新旧版标题需要启用自动同步和 AI 摘要');
-  const { targets, uncertain, offlineAgents, counts } = await batchTargets({ agent, limit, sessionIds, full, outdatedOnly: !full, config });
+  const { targets, uncertain, offlineAgents, counts, protectedItems } = await batchTargets({ agent, limit, sessionIds, full, outdatedOnly: !full, config });
   const items = targets.map(row => ({ agent: row.agent, sessionId: row.id, oldTitle: row.title,
-    ...(full ? { full: true, expectedTitle: row.storedTitle ?? row.title } : {}),
+    ...(full ? { full: true, expectedTitle: row.storedTitle ?? row.title, indexedAt: row.indexedAt, previewAt: row.previewAt } : {}),
     eventId: row.originalEvent, titleRule: row.rule, titleLimit: config.llm.maxTitleChars,
     cwd: row.cwd, variant: row.variant, transcriptPath: row.transcriptPath }));
-  return { items, total: items.length, uncertain, offlineAgents, counts, full };
+  return { items, total: items.length, uncertain, offlineAgents, counts, protectedItems, full };
 }
 
 export async function backfillSessions({
@@ -1179,6 +1208,8 @@ export async function backfillSessions({
     const result = {
       ...item, dryRun: true, expectedTitle: ctx?.rawTitle ?? item.oldTitle, eventId: item.eventId ?? target.originalEvent ?? null,
       ...(full ? { full: true, oldTitle: target.title ?? item.oldTitle } : {}),
+      ...(ctx?.nativeTitle ? { indexedAt: ctx.indexedAt } : {}),
+      ...(ctx?.desktopPreview ? { previewAt: ctx.previewAt } : {}),
       transcriptPath: ctx?.transcriptPath ?? target.transcriptPath, variant: target.variant ?? ctx?.variant,
       cwd: ctx?.cwd || target.cwd, titleSource: ctx?.titleSource, promptFallback: ctx?.promptFallback,
     };
@@ -1194,7 +1225,7 @@ export async function backfillSessions({
       const row = current.get(key(item.agent, item.sessionId, item.variant));
       if (shouldPause?.()) break;
       if (!row || row.title !== item.oldTitle || (full && (row.storedTitle ?? row.title) !== (item.expectedTitle ?? item.oldTitle)) ||
-          row.originalEvent !== item.eventId || row.rule !== item.titleRule) {
+          row.indexedAt !== item.indexedAt || row.previewAt !== item.previewAt || row.originalEvent !== item.eventId || row.rule !== item.titleRule) {
         skipped.push(finishItem({ agent: item.agent, sessionId: item.sessionId, oldTitle: item.oldTitle, newTitle: '',
           ok: true, skipped: true, eventId: item.eventId, error: '扫描后会话或命名规则已变化，已保留当前内容' }, item));
       } else targets.push(row);
@@ -1219,10 +1250,12 @@ export async function backfillSessions({
           continue;
         }
         const adapter = getAdapter(s.agent);
-        const ctx = await adapter.readContext(s.id, { transcriptPath: s.transcriptPath, cwd: s.cwd, currentTitle: s.title, variant: s.variant });
+        const ctx = await adapter.readContext(s.id, { transcriptPath: s.transcriptPath, cwd: s.cwd, currentTitle: s.title,
+          variant: s.variant, verifyDesktop: s.agent === 'codex' });
         const record = getSessionRecord(s.agent, s.id);
         if (ctx.offline || ctx.internal || ctx.variant !== s.variant || (record?.variant && record.variant !== ctx.variant) ||
-            ctx.rawTitle !== (s.storedTitle ?? s.title) || resolvePolicy(record, ctx, cfg).locked || record?.greeting ||
+            ctx.rawTitle !== (s.storedTitle ?? s.title) || ctx.indexedAt !== s.indexedAt || ctx.previewAt !== s.previewAt ||
+            resolvePolicy(record, ctx, cfg).locked || record?.greeting ||
             (guarded && ((record?.eventId ?? null) !== s.originalEvent || record?.fullyLocked || record?.status === 'running' || ctx.runState === 'RUN_STATE_RUNNING')) ||
             (outdatedOnly && !full && !unchangedManagedTitle(record, ctx.rawTitle))) {
           planned[idx] = { ok: true, skipped: true, agent: s.agent, sessionId: s.id, oldTitle: s.title, newTitle: ctx.rawTitle, error: '标题已变更、受保护或暂无有效任务' };
@@ -1313,14 +1346,17 @@ export async function backfillSessions({
   return dryRun ? batchResult(items) : applyBackfillPreview(items, onProgress);
 }
 
+function batchCounts(items) {
+  const skipped = items.filter(item => item.skipped).length;
+  const failed = items.filter(item => !item.skipped && !item.ok).length;
+  return { processed: items.length, succeeded: items.length - skipped - failed, skipped, failed };
+}
+
 function batchResult(items, dryRun = true, snapshotPath = null) {
   return {
     dryRun,
     snapshotPath,
-    processed: items.length,
-    succeeded: items.filter((x) => x.ok && !x.skipped).length,
-    skipped: items.filter((x) => x.skipped).length,
-    failed: items.filter((x) => !x.ok).length,
+    ...batchCounts(items),
     llmCount: items.filter((x) => x.source === 'llm').length,
     fallbackCount: items.filter((x) => x.source && x.source.startsWith('fallback')).length,
     items,
@@ -1334,21 +1370,27 @@ export async function reconcileCodex({ apply = false, limit = 80, sessionIds, au
   return apply && items.length ? applyBackfillPreview(items) : batchResult(items, !apply);
 }
 
-export async function getSyncHealth() {
+export async function getSyncHealth({ includePending = true } = {}) {
   const events = readEventLogs(500).filter(entry => entry.agent === 'codex');
   const records = Object.entries(loadState().sessions).filter(([key]) => key.startsWith('codex:')).map(([, record]) => record);
   const latest = field => records.reduce((last, record) => Math.max(last, record[field] || 0), 0);
-  const hook = latest('lastHookAt');
+  const recent = records.reduce((last, record) => record.lastHookAt > (last?.lastHookAt || 0) ? record : last, null);
+  const hook = recent?.lastHookAt;
   const written = latest('lastWriteAt');
   const failure = events.find(entry => entry.ok === false || entry.error);
-  const pending = await reconcileCodex();
+  const pending = includePending ? await reconcileCodex() : null;
   return { codex: {
     lastHookAt: hook ? new Date(hook).toISOString() : null,
+    lastHookWriteAt: recent?.lastHookWriteAt >= hook ? new Date(recent.lastHookWriteAt).toISOString() : null,
+    lastHookError: recent?.lastWriteError || '',
+    lastHookLocked: Boolean(recent?.locked),
+    lastHookModelError: recent?.lastHookModelError || '',
+    lastHookHasSummary: Boolean(recent?.llmTitledTurn && recent?.titles && !recent?.locked),
     lastWriteAt: written ? new Date(written).toISOString() : events.find(entry => entry.ok && entry.title && entry.sessionId)?.ts ?? null,
     lastModelMs: events.find(entry => entry.latencyMs != null)?.latencyMs ?? null,
     lastErrorAt: failure?.ts ?? null, lastError: failure?.error || (failure ? failure.action : ''),
-    desktop: 'unverified', pending: pending.processed,
-    pendingDone: pending.items.filter(item => item.statusDetail === 'done').length,
+    desktop: 'unverified', pending: pending?.processed,
+    pendingDone: pending?.items.filter(item => item.statusDetail === 'done').length,
   } };
 }
 
@@ -1466,9 +1508,10 @@ export async function applyBackfillPreview(preview, onProgress) {
   const config = loadConfig();
   const batchId = randomUUID();
   const candidates = preview.filter(item => item.ok && !item.skipped && item.newTitle);
-  const snapshotPath = candidates.length ? path.join(BACKUPS_DIR, `titles-snapshot-${Date.now()}-${batchId}.json`) : null;
+  const snapshotTime = Date.now();
+  const snapshotPath = candidates.length ? path.join(BACKUPS_DIR, `titles-snapshot-${snapshotTime}-${batchId}.json`) : null;
   if (snapshotPath) {
-    atomicWriteJson(snapshotPath, { batchId, createdAt: new Date().toISOString(), count: candidates.length,
+    atomicWriteJson(snapshotPath, { batchId, createdAt: new Date(snapshotTime).toISOString(), count: candidates.length,
       items: candidates.map(item => ({ agent: item.agent, sessionId: item.sessionId, oldTitle: item.expectedTitle ?? item.oldTitle,
         variant: item.variant, transcriptPath: item.transcriptPath, newTitle: item.newTitle, titleSource: item.titleSource, promptFallback: item.promptFallback,
         previous: state.sessions[`${item.agent}:${item.sessionId}`] ?? null })) });
@@ -1486,7 +1529,7 @@ export async function applyBackfillPreview(preview, onProgress) {
     const { agent, sessionId } = item;
     try {
       const adapter = getAdapter(agent);
-      const live = await readLiveTitle(adapter, sessionId, item);
+      const live = await readLiveTitle(adapter, sessionId, { ...item, verifyDesktop: item.indexedAt != null || item.previewAt != null });
       const cfg = forAgent(item.full || item.outdatedOnly || item.source === 'style' ? loadConfig() : config, agent);
       const prev = getSessionRecord(agent, sessionId);
       const cwd = live.cwd || item.cwd || prev?.cwd || '';
@@ -1512,6 +1555,7 @@ export async function applyBackfillPreview(preview, onProgress) {
       const confirmed = !correction || checks.items.some(check => check.sessionId === sessionId &&
         check.lifecycleAt === item.lifecycleAt && check.newTitle === item.newTitle);
       if (!confirmed || live.internal || live.rawTitle !== (item.expectedTitle ?? item.oldTitle) ||
+          live.indexedAt !== item.indexedAt || live.previewAt !== item.previewAt ||
           (item.variant && live.variant !== item.variant) || (prev?.variant && prev.variant !== live.variant) ||
           (item.styleOnly && (cfg.protectionMode === 'manual' || !cfg.agents[agent].enabled)) ||
           (prev?.eventId ?? null) !== (item.eventId ?? null) || prev?.fullyLocked ||
@@ -1520,7 +1564,8 @@ export async function applyBackfillPreview(preview, onProgress) {
         continue;
       }
       const result = live.rawTitle === item.newTitle && !live.needsSync ? { ok: true } :
-        await adapter.writeTitle(sessionId, item.newTitle, { ...item, expectedTitle: live.rawTitle });
+        await adapter.writeTitle(sessionId, item.newTitle, { ...item, expectedTitle: live.rawTitle,
+          expectedNativeAt: live.indexedAt, expectedPreviewAt: live.previewAt });
       if (!result.ok) {
         Object.assign(item, { ok: !!result.titleChanged, skipped: !!result.titleChanged, error: result.error });
         continue;
@@ -1546,8 +1591,13 @@ export async function applyBackfillPreview(preview, onProgress) {
     }
   }
   const result = batchResult(items, false, snapshotPath);
-  if (items.length) appendEventLog({ agent: items[0].agent, event: items[0].source === 'reconcile' ? 'reconcile' : 'backfill',
-    action: 'batch', title: `写入 ${result.succeeded}/${result.processed} 条，跳过 ${result.skipped} 条`, ok: !result.failed });
+  result.byAgent = {};
+  for (const [agent, rows] of Object.entries(Object.groupBy(items, item => item.agent))) {
+    const counts = batchCounts(rows);
+    result.byAgent[agent] = counts;
+    appendEventLog({ agent, batchId, event: rows[0].source === 'reconcile' ? 'reconcile' : 'backfill',
+      action: 'batch', title: `写入 ${counts.succeeded}/${counts.processed} 条，跳过 ${counts.skipped} 条，失败 ${counts.failed} 条`, ok: !counts.failed });
+  }
   return result;
 }
 

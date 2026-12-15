@@ -5,17 +5,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { getVerifiedHooksStatus, installHooks } from '../src/hooks-installer.mjs';
+import { getVerifiedHooksStatus, installAndVerifyHooks, installHooks, uninstallHooks } from '../src/hooks-installer.mjs';
 
-function createEnvironment(context) {
+function createHome(context) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ats-hooks-status-'));
   context.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  fs.mkdirSync(path.join(home, '.codex'));
-  installHooks('codex', {
+  return {
     homeDir: home,
     runnerShim: path.join(home, '.agent-title-sync', 'run.mjs'),
     skipBackup: true,
-  });
+  };
+}
+
+function createEnvironment(context) {
+  const opts = createHome(context);
+  const home = opts.homeDir;
+  fs.mkdirSync(path.join(home, '.codex'));
+  installHooks('codex', opts);
   return { home, hooksPath: path.join(home, '.codex', 'hooks.json') };
 }
 
@@ -56,9 +62,110 @@ function expectedHooks(sourcePath) {
     eventName,
     enabled: true,
     trustStatus: 'trusted',
-    name: 'agent-title-sync',
+    command: `node "/home/user/.agent-title-sync/run.mjs" hook codex ${eventName}`,
+    statusMessage: `Agent Title Sync · ${eventName}`,
   }));
 }
+
+test('Codex installation reports trust separately from a successful write and verifies once per install', async context => {
+  const opts = createHome(context);
+  const hooksPath = path.join(opts.homeDir, '.codex', 'hooks.json');
+  const hooks = expectedHooks(hooksPath);
+  let launches = 0;
+  opts.codexVerification = {
+    executable: 'test-codex',
+    spawnProcess: () => {
+      launches++;
+      return successfulAppServer(hooks)();
+    },
+  };
+
+  const missing = await installAndVerifyHooks('codex', opts);
+  assert.equal(missing.codex.skipped, true);
+  assert.equal(launches, 0);
+
+  fs.mkdirSync(path.dirname(hooksPath));
+  for (const hook of hooks) hook.trustStatus = 'untrusted';
+  const first = await installAndVerifyHooks('codex', opts);
+  assert.equal(launches, 1);
+  assert.equal(first.codex.ok, true);
+  assert.equal(first.codex.ready, false);
+  assert.equal(first.codex.hookStatus.status, 'untrusted');
+  assert.equal(first.codex.hookStatus.trustedEnabledCount, 0);
+  assert.equal(first.codex.hookStatus.onlyTitleHooksPending, true);
+  assert.equal(first.codex.hookStatus.expectedCount, 4);
+  assert.match(first.codex.detail, /Codex CLI.*\/hooks.*信任/);
+
+  for (const hook of hooks) hook.trustStatus = 'trusted';
+  hooks[0].enabled = false;
+  const disabled = await installAndVerifyHooks('codex', opts);
+  assert.equal(disabled.codex.ready, false);
+  assert.equal(disabled.codex.hookStatus.status, 'disabled');
+  assert.equal(disabled.codex.hookStatus.trustedEnabledCount, 3);
+  assert.match(disabled.codex.detail, /\/hooks.*启用/);
+
+  hooks[0].enabled = true;
+  const trusted = await installAndVerifyHooks('codex', opts);
+  assert.equal(launches, 3);
+  assert.equal(trusted.codex.ready, true);
+  assert.equal(trusted.codex.hookStatus.status, 'installed');
+  assert.equal(trusted.codex.hookStatus.trustedEnabledCount, 4);
+  assert.match(trusted.codex.detail, /4\/4/);
+  assert.doesNotMatch(trusted.codex.detail, /\/hooks/);
+});
+
+test('review guidance excludes batch trust if an unrelated hook also needs review', async context => {
+  const { home, hooksPath } = createEnvironment(context);
+  const hooks = expectedHooks(hooksPath);
+  hooks[0].trustStatus = 'untrusted';
+  hooks.push({ ...hooks[0], command: 'another-tool', trustStatus: 'modified' });
+  const { codex } = await getVerifiedHooksStatus('codex', { homeDir: home,
+    codexVerification: { executable: 'test-codex', spawnProcess: successfulAppServer(hooks) } });
+  assert.equal(codex.onlyTitleHooksPending, false);
+  assert.equal(codex.trustedEnabledCount, 3);
+});
+
+test('Codex labels new hooks, retains trusted legacy definitions and preserves mixed groups', async context => {
+  const opts = createHome(context);
+  const hooksPath = path.join(opts.homeDir, '.codex', 'hooks.json');
+  fs.mkdirSync(path.dirname(hooksPath));
+  installHooks('codex', opts);
+  const data = JSON.parse(fs.readFileSync(hooksPath, 'utf8'));
+  assert.equal(data.hooks.Interrupt[0].hooks[0].timeout, 3);
+  for (const [event, groups] of Object.entries(data.hooks)) {
+    assert.equal(groups[0].hooks[0].statusMessage, `Agent Title Sync · ${event}`);
+    delete groups[0].hooks[0].statusMessage;
+  }
+  const thirdParty = { type: 'command', command: 'other-agent-title-sync-wrapper' };
+  data.hooks.Stop[0].hooks.push(thirdParty);
+  fs.writeFileSync(hooksPath, JSON.stringify(data));
+  const hooks = expectedHooks(hooksPath);
+  hooks[0].trustStatus = 'untrusted';
+  opts.codexVerification = { executable: 'test-codex', spawnProcess: successfulAppServer(hooks) };
+  await installAndVerifyHooks('codex', opts);
+  const updated = JSON.parse(fs.readFileSync(hooksPath, 'utf8'));
+  assert.equal(updated.hooks.UserPromptSubmit[0].hooks[0].statusMessage, 'Agent Title Sync · UserPromptSubmit');
+  assert.deepEqual(updated.hooks.Stop, data.hooks.Stop);
+  const stamp = fs.statSync(hooksPath).mtimeMs;
+  await installAndVerifyHooks('codex', opts);
+  assert.equal(fs.statSync(hooksPath).mtimeMs, stamp);
+  assert.equal(uninstallHooks('codex', opts).codex.removed, 4);
+  assert.deepEqual(JSON.parse(fs.readFileSync(hooksPath, 'utf8')).hooks, { Stop: [{ hooks: [thirdParty] }] });
+});
+
+test('Codex installation preserves a successful write when verification is unavailable', async context => {
+  const opts = createHome(context);
+  fs.mkdirSync(path.join(opts.homeDir, '.codex'));
+  const result = await installAndVerifyHooks('codex', {
+    ...opts,
+    codexVerification: { executable: 'missing-codex', spawnProcess: missingExecutable },
+  });
+  assert.equal(result.codex.ok, true);
+  assert.equal(result.codex.ready, false);
+  assert.equal(result.codex.hookStatus.status, 'unverified');
+  assert.equal(result.codex.hookStatus.verification.errorCode, 'EXECUTABLE_NOT_FOUND');
+  assert.match(result.codex.detail, /无法核验/);
+});
 
 test('Codex hook verification prefers the desktop package and only then falls back to PATH', async context => {
   const { home, hooksPath } = createEnvironment(context);

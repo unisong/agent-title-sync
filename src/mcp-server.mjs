@@ -23,7 +23,7 @@ import {
   restyleSessions,
   startReconciliation,
 } from './engine.mjs';
-import { getVerifiedHooksStatus, installHooks, uninstallHooks } from './hooks-installer.mjs';
+import { getVerifiedHooksStatus, installAndVerifyHooks, uninstallHooks } from './hooks-installer.mjs';
 import { testLlmConnection } from './llm.mjs';
 import { pingEndpoint as pingAgy } from './adapters/antigravity.mjs';
 import { launchUiDetached } from './web-ui.mjs';
@@ -171,7 +171,7 @@ const TOOLS = [
   {
     name: 'title_hooks',
     description:
-      '查看、安装/修复或彻底卸载本地 Agent 的生命周期 Hooks / 原生插件。只操作本工具专属条目，绝不改动其他第三方钩子或配置。',
+      '查看、安装/修复或彻底卸载本地 Agent 的生命周期 Hooks / 原生插件。只操作本工具专属条目。安装 Codex 钩子后，ok 表示配置写入成功，ready 表示钩子已受信任并启用，后续步骤见 detail。',
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -296,7 +296,7 @@ async function executeTool(name, args = {}) {
     }
     case 'title_hooks': {
       const ag = args.agent || 'all';
-      if (args.action === 'install') return { action: 'install', result: installHooks(ag) };
+      if (args.action === 'install') return { action: 'install', result: await installAndVerifyHooks(ag) };
       if (args.action === 'uninstall') return { action: 'uninstall', result: uninstallHooks(ag) };
       return { action: 'status', hooks: await getVerifiedHooksStatus(ag) };
     }
