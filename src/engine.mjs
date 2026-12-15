@@ -30,6 +30,8 @@ import {
   countGraphemes,
   isGreeting,
   statusDetail,
+  isRunningEcho,
+  isWrittenTitle,
   resolveTitleProtection,
   needsRetitle,
   extractFallbackCoreTitle,
@@ -165,7 +167,7 @@ async function readLiveTitle(adapter, sessionId, hint = {}) {
 
 function historyFor(record, live, source, learn = false) {
   const raw = live.rawTitle || '';
-  const own = raw && (raw === record?.lastWrittenTitle || Object.values(record?.desktopTitles || {}).includes(raw));
+  const own = isWrittenTitle(record, raw, live.titleSource);
   const external = !own && record?.lastWrittenTitle && live.titleSource !== 'automatic';
   const beforePrompt = Boolean(live.promptFallback || live.titleSource === 'prompt' || (own && record.promptFallback));
   const beforeCore = beforePrompt ? '' : own ? record.lastWrittenCore || raw : external ? resolveTitleProtection(record, live).coreTitle : raw;
@@ -190,7 +192,7 @@ function saveWrittenTitle(agent, sessionId, title, coreTitle, locked, patch, exp
       initialTitleObserved: undefined, initialTitleCreatedAt: undefined,
     } : {}),
     ...(!patch.desktopTurn && (patch.status !== 'running' && patch.statusDetail !== 'permission' || patch.eventId)
-      ? { desktopPrefixes: undefined, desktopTitles: undefined, desktopTurn: undefined } : {}),
+      ? { desktopPrefixes: undefined, desktopTitles: undefined, desktopTurn: undefined, desktopRunningTitles: undefined } : {}),
     unlockedCore: undefined,
     lastWriteAt: Date.now(),
     lastWriteError: '',
@@ -219,7 +221,7 @@ async function publishStatus(job, cfg, proposedCore, status, extra = {}) {
   const policyLive = initialAntigravityTitleContext(latest, live, job);
   const protection = resolvePolicy(latest, policyLive, cfg, latest.firstPromptPending || job.checkFirstTitle);
   const preserve = protection.locked || cfg.protectionMode === 'status-only' || cfg.agents[agent].autoRename === false;
-  const unchanged = live.rawTitle === latest.lastWrittenTitle || Object.values(latest.desktopTitles || {}).includes(live.rawTitle);
+  const unchanged = isWrittenTitle(latest, live.rawTitle, live.titleSource);
   const liveCore = !unchanged && !protection.locked && live.rawTitle ? live.rawTitle : protection.coreTitle;
   const detail = extra.statusDetail || job.statusDetail || status;
   if (extra.titles && live.cwd && extra.cwd && projectKey(live.cwd) !== projectKey(extra.cwd)) return { skipped: true };
@@ -241,8 +243,7 @@ async function publishStatus(job, cfg, proposedCore, status, extra = {}) {
       ...(preserve && extra.llmTitledTurn ? { llmTitledTurn: latest.llmTitledTurn || 0 } : {}),
       ...(preserve && core !== latest.lastWrittenCore ? { aliasOriginal: undefined } : {}),
       attentionReason: extra.attentionReason || attentionReason(detail, job.assistantMessage),
-      progress, desktopTitles: latest.desktopTurn ? desktopTitles(core, cfg, progress) : undefined,
-      ...(latest.desktopTurn ? { desktopTurn: latest.desktopTurn } : {}),
+      progress, ...desktopState(latest, core, cfg, progress, job.immediate && job.event === 'start'),
     }, job.eventId, history);
     if (!saved) return { skipped: true };
   } else {
@@ -321,6 +322,18 @@ function desktopTitles(coreTitle, cfg, progress) {
     [status, composeTitle(status, coreTitle, cfg, true, true)]));
   if (progress) titles.running = runningTitle(coreTitle, cfg, progress) || titles.running;
   return titles;
+}
+
+function desktopState(record, core, cfg, progress, starting = false) {
+  if (!record.desktopTurn) return { desktopTitles: undefined, desktopRunningTitles: undefined };
+  const titles = desktopTitles(core, cfg, progress);
+  const running = new Set();
+  if (!starting && record.lastWrittenCore === core) {
+    for (const title of record.desktopRunningTitles || []) running.add(title);
+    if (record.desktopTitles?.running) running.add(record.desktopTitles.running);
+  }
+  running.add(titles.running);
+  return { desktopTurn: record.desktopTurn, desktopTitles: titles, desktopRunningTitles: [...running] };
 }
 
 export async function getDesktopSync(sessionId) {
@@ -402,6 +415,9 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     (prev?.initialTitlePending === true && prev.turnCount === 1 && info.event !== 'start'));
   const initialTitleObserved = initialTitleCandidate ? live.rawTitle
     : initialTitlePending ? prev?.initialTitleObserved : undefined;
+  if (prev && live.previousRunningTitle) {
+    prev.desktopRunningTitles = [...(prev.desktopRunningTitles || []), live.rawTitle];
+  }
   const policyLive = initialTitleCandidate ? { ...live, titleSource: 'automatic' } : live;
   const { locked, coreTitle } = resolvePolicy(prev, policyLive, cfg, firstPromptPending);
   const starting = info.event === 'start';
@@ -432,6 +448,7 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     eventId,
     batchId: undefined,
     desktopTurn: starting ? (desktopSync ? eventId : undefined) : prev?.desktopTurn,
+    ...(live.previousRunningTitle ? { desktopRunningTitles: prev.desktopRunningTitles } : {}),
     turnId: info.turnId || (starting ? undefined : prev?.turnId),
     lastHookEvent: info.event,
     lastHookAt: Date.now(),
@@ -599,7 +616,7 @@ async function processWorker(job) {
     const latest = getSessionRecord(job.agent, job.sessionId);
     if (live.internal || latest?.eventId !== job.eventId || latest.llmTitledTurn) return;
     const retry = forAgent(loadConfig(), job.agent);
-    const own = live.rawTitle && (live.rawTitle === latest.lastWrittenTitle || Object.values(latest.desktopTitles || {}).includes(live.rawTitle));
+    const own = isWrittenTitle(latest, live.rawTitle, live.titleSource);
     const automatic = (latest.firstPromptPending && ['automatic', 'prompt'].includes(live.titleSource)) ||
       (live.titleSource === 'automatic' && (live.nativeTitle || live.desktopPreview));
     if ((own || automatic) && canUpdateTitle(retry, job.agent) && canRetitle(latest, retry) &&
@@ -688,7 +705,7 @@ async function collectSessions({ agent = 'all', status = 'all', query = '', limi
           const rec = saved?.variant && saved.variant !== item.variant ? undefined : saved;
           const parsed = parseTitlePrefix(item.title, cfg);
           const protection = resolvePolicy(rec, { ...item, rawTitle: item.title }, cfg);
-          const own = Boolean(rec?.lastWrittenTitle && item.title === rec.lastWrittenTitle);
+          const own = isWrittenTitle(rec, item.title, item.titleSource);
           const statusFromTitle = protection.locked ? '' : parsed.status || item.status;
           const effectiveStatus = item.runState === 'RUN_STATE_RUNNING' ? 'running'
             : (own ? rec?.status : statusFromTitle || rec?.status) || 'untagged';
@@ -699,7 +716,7 @@ async function collectSessions({ agent = 'all', status = 'all', query = '', limi
             cwd: item.cwd || rec?.cwd || '',
             eventId: rec?.eventId ?? null,
             agentLabel: AGENT_LABELS[ag] || ag,
-            titleOrigin: own ? (rec.locked ? 'manual' : 'tool') : item.titleSource || 'unknown',
+            titleOrigin: own ? (protection.locked ? 'manual' : 'tool') : item.titleSource || 'unknown',
             coreTitle: core,
             status: effectiveStatus,
             statusDetail: effectiveStatus === rec?.status ? rec.statusDetail || effectiveStatus : effectiveStatus,
@@ -707,7 +724,7 @@ async function collectSessions({ agent = 'all', status = 'all', query = '', limi
             locked: protection.locked,
             fullyLocked: !!rec?.fullyLocked,
             lastWriteError: rec?.lastWriteError || undefined,
-            lockReason: rec?.fullyLocked ? '完全锁定' : rec?.locked ? '正文已锁定'
+            lockReason: rec?.fullyLocked ? '完全锁定' : protection.locked && rec?.locked ? '正文已锁定'
               : protection.locked ? (item.titleSource === 'manual' ? '手动命名' : '外部改名或来源未知') : '',
             needsRetitle: !item.internal && !protection.locked && !rec?.greeting && needsRetitle(core, cfg.llm.language,
               titleBudget(cfg, ag, rec?.statusDetail || effectiveStatus).chars),
@@ -968,7 +985,7 @@ export async function lockSession(agent, sessionId, locked, fullyLocked = false,
     locked: Boolean(locked), fullyLocked: Boolean(locked && fullyLocked), coreTitle, unlockedCore: locked ? undefined : coreTitle,
     initialTitlePending: false, initialTitleValidated: false,
     initialTitleObserved: undefined, initialTitleCreatedAt: undefined,
-    manualAt: Date.now(), desktopTurn: undefined, desktopTitles: undefined, variant: live.variant,
+    manualAt: Date.now(), desktopTurn: undefined, desktopTitles: undefined, desktopRunningTitles: undefined, variant: live.variant,
     ...(locked ? {} : { greeting: false, llmTitledTurn: 0 }),
     eventId: randomUUID(), batchId: undefined, firstPromptPending: false,
   }, rec?.eventId ?? null, { history: historyFor(rec, live, 'lock') });
@@ -1419,11 +1436,13 @@ export async function syncRunningProgress({ now = Date.now() } = {}) {
       if (!progress && !record.progress) continue;
       const core = record.lastWrittenCore;
       const title = runningTitle(core, cfg, progress);
-      if (!title || title === record.lastWrittenTitle) continue;
+      if (!title || (title === record.lastWrittenTitle && !record.desktopRunningTitles?.length)) continue;
       const live = await readLiveTitle(adapter, sessionId, record);
       const latest = getSessionRecord(agent, sessionId);
-      if (!latest || live.internal || live.rawTitle !== record.lastWrittenTitle || latest.eventId !== record.eventId ||
-          latest.lastWrittenTitle !== live.rawTitle || latest.status !== 'running' || latest.fullyLocked) continue;
+      if (!latest || live.internal || latest.eventId !== record.eventId || latest.lastWrittenCore !== core ||
+          latest.lastWrittenTitle !== record.lastWrittenTitle || latest.status !== 'running' || latest.fullyLocked ||
+          (live.rawTitle !== record.lastWrittenTitle && (live.needsSync || !isRunningEcho(latest, live.rawTitle, live.titleSource))) ||
+          (live.rawTitle === title && title === record.lastWrittenTitle)) continue;
       const written = await adapter.writeTitle(sessionId, title, { transcriptPath: record.transcriptPath, expectedTitle: live.rawTitle });
       if (!written.ok) {
         if (!written.titleChanged) appendEventLog({ agent, sessionId, event: 'progress', action: 'stage', error: written.error, ok: false });
@@ -1431,7 +1450,7 @@ export async function syncRunningProgress({ now = Date.now() } = {}) {
       }
       const saved = saveWrittenTitle(agent, sessionId, title, core, latest.locked, {
         status: 'running', statusDetail: 'running', progress, lastProgressAt: now,
-        desktopTitles: latest.desktopTurn ? desktopTitles(core, cfg, progress) : undefined,
+        ...desktopState(latest, core, cfg, progress),
       }, record.eventId ?? null);
       if (saved) updated++;
     } catch (error) {
@@ -1573,7 +1592,7 @@ export async function applyBackfillPreview(preview, onProgress) {
       const continuing = correction && item.activeTurn && prev?.desktopTurn && item.turnId && item.turnId === prev.turnId;
       const saved = saveWrittenTitle(agent, sessionId, item.newTitle, item.coreTitle, protection.locked, {
         eventId: batchId, batchId, firstPromptPending: false, status: item.status, statusDetail: item.statusDetail || item.status,
-        ...(continuing ? { desktopTurn: prev.desktopTurn, desktopTitles: desktopTitles(item.coreTitle, cfg) } : {}),
+        ...(continuing ? desktopState(prev, item.coreTitle, cfg) : {}),
         ...(correction ? { lastReconciledAt: item.lifecycleAt, turnId: item.turnId, lastHookEvent: undefined,
           attentionReason: item.attentionReason || attentionReason(item.statusDetail) } : {}),
         ...(item.titles ? { titles: item.titles, titleStyle: item.titleStyle, titleLanguage: item.titleLanguage, titleRule: item.titleRule,
@@ -1642,7 +1661,7 @@ export async function restoreSnapshot(snapshotPath) {
         const saved = upsertSessionRecord(it.agent, it.sessionId, {
           ...previous, eventId: randomUUID(), batchId: undefined, firstPromptPending: false,
           variant: live.variant, promptFallback: afterPrompt || undefined,
-          desktopTurn: undefined, desktopTitles: undefined, desktopPrefixes: undefined,
+          desktopTurn: undefined, desktopTitles: undefined, desktopPrefixes: undefined, desktopRunningTitles: undefined,
           manualAt: Date.now(), lastWriteAt: Date.now(),
         }, rec.eventId ?? null, { replace: true, history: { ...historyFor(rec, live, 'rollback'), afterPrompt } });
         if (saved) restored++;

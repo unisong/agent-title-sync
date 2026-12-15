@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getSessionRecord } from '../config.mjs';
-import { parseTitlePrefix } from '../title-utils.mjs';
+import { isStatusTitle, parseTitlePrefix } from '../title-utils.mjs';
 import { desktopTitleSource, manuallyNamed } from './codex-desktop.mjs';
 import { cleanCodexUserText, internalSource, meaningfulMessages, parseMessages, readLifecycle, readSessionMeta } from './codex-rollout.mjs';
 
@@ -82,8 +82,19 @@ function desktopPromptPreview(row, indexed, record) {
   if (!Number.isFinite(created) || first.at < created || first.at - created > 120000) return false;
   if (record?.lastWrittenTitle && (row.name !== record.lastWrittenTitle || record.lastWrittenCore !== first.name)) return false;
   if (indexed.history.length > 1 && (!record?.lastWrittenTitle || indexed.history.slice(1).some(entry =>
-    entry.at < first.at || !Number.isFinite(entry.at) || entry.name === first.name || parseTitlePrefix(entry.name).coreTitle !== first.name))) return false;
+    entry.at < first.at || !Number.isFinite(entry.at) || !isStatusTitle(entry.name, first.name)))) return false;
   return manuallyNamed(CODEX_DIR, row.id) === false;
+}
+
+function previousRunningTitle(indexed, record) {
+  if (!record?.desktopTurn || record.fullyLocked || !record.lastHookAt || !record.lastWrittenCore ||
+      !indexed.history?.length || indexed.thread_name === record.lastWrittenTitle ||
+      record.desktopRunningTitles?.includes(indexed.thread_name)) return false;
+  const prior = indexed.history.at(-2);
+  if (prior?.name !== record.lastWrittenTitle || !(prior.at >= record.lastHookAt && prior.at <= record.lastWriteAt) ||
+      !(indexed.history.at(-1).at >= prior.at) || !isStatusTitle(indexed.thread_name, record.lastWrittenCore, 'running')) return false;
+  return indexed.history.some(entry => entry.at >= record.lastHookAt && entry.at < prior.at && entry.name === indexed.thread_name) &&
+    manuallyNamed(CODEX_DIR, indexed.id) === false;
 }
 
 function titleInfo(row, indexed, hint) {
@@ -97,6 +108,7 @@ function titleInfo(row, indexed, hint) {
   if (!(hint?.event || hint?.verifyDesktop || hint?.full) || !name || needsSync || !row?.id || row.archived || row.name !== indexedName) return info;
   const indexedAt = Date.parse(indexed.updated_at);
   const record = hint.records ? hint.records['codex:' + row.id] : getSessionRecord('codex', row.id);
+  if (hint.immediate && previousRunningTitle(indexed, record)) return { ...info, previousRunningTitle: true };
   if (indexed.history?.[0]?.name.endsWith('…') && isDesktopThread(row.id, hint.transcriptPath || stripWinLongPrefix(row.rollout_path)) &&
       desktopPromptPreview(row, indexed, record)) {
     return { ...info, titleSource: 'automatic', promptFallback: true, desktopPreview: true, previewAt: indexedAt };

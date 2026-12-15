@@ -283,6 +283,8 @@ test('a resumed Desktop prompt preview is recovered on a follow-up without overr
   database.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?)').run(id, current, root, created + 6 * 3600000, file);
   const writeIndex = (name, at) => fs.appendFileSync(codex.CODEX_INDEX_PATH, JSON.stringify({ id, thread_name: name, updated_at: new Date(at) }) + String.fromCharCode(10));
   writeIndex(preview, created + 54000);
+  writeIndex('🔍 排查中 0/3 ' + preview, created + 60000);
+  writeIndex(preview + ' [测试中] 2/3', created + 75000);
   writeIndex(current, created + 7 * 3600000);
   const record = { lastHookAt: Date.now(), lastWrittenTitle: current, lastWrittenCore: preview, coreTitle: preview, locked: true, turnCount: 3 };
   upsertSessionRecord('codex', id, record);
@@ -402,6 +404,40 @@ test('Codex Desktop native names are recognized before and after a first-turn su
   assert.equal(codex.readTitle(sessionId).rawTitle, `⏳ ${native}`);
 });
 
+test('an in-flight upgrade recognizes an indexed running echo only after a confirmed stage write in this turn', async context => {
+  const { handleHookEvent } = await import('../src/engine.mjs');
+  const { getSessionRecord, upsertSessionRecord, saveConfig, loadConfig } = await import('../src/config.mjs');
+  const previousConfig = loadConfig();
+  const settings = new DatabaseSync(path.join(codex.CODEX_DIR, '.codex-global-state.sqlite'));
+  context.after(() => { settings.close(); saveConfig(previousConfig); });
+  settings.exec('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)');
+  saveConfig({ llm: { enabled: false }, agents: { codex: { desktopSync: true } } });
+  database.exec('DROP TABLE IF EXISTS threads; CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, rollout_path TEXT)');
+  const id = '33332222-1111-4444-8888-111122229999';
+  const core = '更新  数据';
+  const basic = `⏳ ${core}`;
+  const stage = `🔧 修改中 ${core}`;
+  const file = transcript('upgrade.jsonl', [{ type: 'session_meta', payload: { id, originator: 'Codex Desktop' } }]);
+  const start = Date.now() - 90000;
+  database.prepare('INSERT INTO threads VALUES (?,?,?)').run(id, basic, file);
+  for (const [offset, thread_name] of [[100, basic], [20000, stage], [23000, basic]]) {
+    fs.appendFileSync(codex.CODEX_INDEX_PATH, JSON.stringify({ id, thread_name, updated_at: new Date(start + offset) }) + '\n');
+  }
+  const hint = { immediate: true, event: 'stop' };
+  upsertSessionRecord('codex', id, { lastWrittenCore: core, coreTitle: core, lastWrittenTitle: stage, locked: false,
+    lastHookAt: start + 3000, lastWriteAt: start + 20010, desktopTurn: 'upgrade', desktopTitles: { running: stage } });
+  assert.equal(codex.readTitle(id, hint).previousRunningTitle, undefined);
+  upsertSessionRecord('codex', id, { lastHookAt: start });
+  const key = `manually-named-thread:${JSON.stringify(['local', null, id])}`;
+  settings.prepare('INSERT INTO settings VALUES (?,?)').run(key, 'true');
+  assert.equal(codex.readTitle(id, hint).previousRunningTitle, undefined);
+  settings.prepare('DELETE FROM settings WHERE key=?').run(key);
+  assert.equal(codex.readTitle(id, hint).previousRunningTitle, true);
+  await handleHookEvent('codex', 'Stop', { session_id: id, last_assistant_message: '完成' }, assert.fail);
+  assert.equal(codex.readTitle(id).rawTitle, `✅ ${core}`);
+  assert.equal(getSessionRecord('codex', id).locked, false);
+});
+
 test('a verified Codex Desktop title escapes a legacy lock, while an explicit manual lock remains protected', async context => {
   const { listAllSessions, scanOutdatedTitles } = await import('../src/engine.mjs');
   const { getSessionRecord, loadConfig, saveConfig, upsertSessionRecord } = await import('../src/config.mjs');
@@ -444,6 +480,7 @@ test('a verified Codex Desktop title escapes a legacy lock, while an explicit ma
   const [automatic] = await listAllSessions({ agent: 'codex', limit: 0 });
   assert.equal(automatic.titleSource, 'automatic');
   assert.equal(automatic.locked, false);
+  assert.equal(automatic.lockReason, '');
   const full = await scanOutdatedTitles({ agent: 'codex', full: true });
   assert.deepEqual(full.items.map(item => item.sessionId), [sessionId]);
   assert.equal(full.counts.protected, 0);

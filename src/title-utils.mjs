@@ -10,23 +10,89 @@ const ALL_PREFIX_PATTERNS = [
 ];
 
 const BASE_STATUS = { permission: 'waiting', review: 'waiting', interrupted: 'error' };
-const DEFAULT_MARKERS = Object.values(PREFIX_PRESETS).flatMap(preset => Object.entries(preset)).filter(([, marker]) => marker);
+const phaseMarkers = { investigate: '🔍', edit: '🔧', test: '🧪', publish: '📦' };
+
+function stageMarker(style, marker, phase) {
+  if (!Object.hasOwn(PHASES, phase)) return marker;
+  const label = PHASES[phase];
+  if (style === 'bracket') return `[${label}]`;
+  return `${style === 'emoji' ? phaseMarkers[phase] : marker} ${label}`;
+}
+
+function markerEntries(style, prefixes = PREFIX_PRESETS[style]) {
+  const entries = Object.entries(prefixes).filter(([, marker]) => marker);
+  if (prefixes.running) {
+    for (const phase of Object.keys(PHASES)) entries.push(['running', stageMarker(style, prefixes.running, phase), true]);
+  }
+  return entries;
+}
+
+const longestFirst = (left, right) => right[1].length - left[1].length;
+const DEFAULT_MARKERS = Object.keys(PREFIX_PRESETS).flatMap(style => markerEntries(style)).sort(longestFirst);
+
+function countLength(match) {
+  if (!match) return 0;
+  const count = planCount({ completed: Number(match[1]), total: Number(match[2]) });
+  return count && count === match[0].trim() ? match[0].length : 0;
+}
+
+function splitMarker(title, markers, suffix, progressMode) {
+  const endCount = suffix ? countLength(/ (\d+)\/(\d+)$/u.exec(title)) : 0;
+  for (const [status, marker, stage] of markers) {
+    if (suffix) {
+      if (title.endsWith(` ${marker}`)) return { status, coreTitle: title.slice(0, -marker.length - 1) };
+      const end = title.length - endCount;
+      if (endCount && status === 'running' && title.endsWith(` ${marker}`, end)) return { status, coreTitle: title.slice(0, end - marker.length - 1) };
+    } else if (title.startsWith(`${marker} `)) {
+      const rest = title.slice(marker.length + 1);
+      const counted = status === 'running' && (progressMode === 'detailed' || (!progressMode && stage));
+      const count = counted ? countLength(/^(\d+)\/(\d+) /u.exec(rest)) : 0;
+      return { status, coreTitle: rest.slice(count) };
+    }
+  }
+}
+
+export function isStatusTitle(title, core, requiredStatus) {
+  if (!core || !title || title === core) return false;
+  const marker = title.endsWith(` ${core}`) ? title.slice(0, -core.length - 1)
+    : title.startsWith(`${core} `) ? title.slice(core.length + 1) : '';
+  if (!marker) return false;
+  const count = countLength(/ (\d+)\/(\d+)$/u.exec(marker));
+  const stage = count ? marker.slice(0, -count) : marker;
+  return DEFAULT_MARKERS.some(([status, value]) => (!requiredStatus || requiredStatus === status) &&
+    (marker === value || (status === 'running' && stage === value)));
+}
+
+export function isRunningEcho(record, title, titleSource) {
+  const core = record?.lastWrittenCore;
+  return Boolean(core && title && titleSource !== 'manual' && record.desktopTurn && record.desktopRunningTitles?.includes(title) &&
+    (title === core || title.startsWith(`${core} `) || title.endsWith(` ${core}`)));
+}
+
+export function isWrittenTitle(record, title, titleSource) {
+  if (!record || !title) return false;
+  if (title === record.lastWrittenTitle) return true;
+  if (titleSource === 'manual') return false;
+  if (isRunningEcho(record, title) || Object.values(record.desktopTitles || {}).includes(title)) return true;
+  const core = record.lastWrittenCore;
+  return Boolean(core && record.desktopPrefixes?.some(prefix => title === `${prefix} ${core}`));
+}
 
 export function parseTitlePrefix(rawTitle, config) {
   let title = String(rawTitle || '').trim();
   let detectedStatus = '';
   const entries = config?.prefixes || PREFIX_PRESETS[config?.prefixStyle];
-  const markers = entries ? Object.entries(entries).filter(([, marker]) => marker).sort((left, right) => right[1].length - left[1].length) : DEFAULT_MARKERS;
-  for (let pass = 0; pass < 3; pass++) {
-    const suffix = config?.prefixPosition === 'suffix';
-    const match = markers.find(([, marker]) => suffix ? title.endsWith(` ${marker}`) : title.startsWith(`${marker} `));
+  const markers = entries ? markerEntries(config.prefixStyle, entries).sort(longestFirst) : DEFAULT_MARKERS;
+  const suffix = config?.prefixPosition === 'suffix';
+  while (title) {
+    const match = splitMarker(title, markers, suffix, config?.progressMode);
     if (match) {
-      const [status, marker] = match;
-      detectedStatus ||= BASE_STATUS[status] || status;
-      title = (suffix ? title.slice(0, -marker.length) : title.slice(marker.length)).trim();
-      if (config?.prefixStyle === 'custom' || suffix) break;
+      detectedStatus ||= BASE_STATUS[match.status] || match.status;
+      title = match.coreTitle.trim();
+      if (config?.prefixStyle === 'custom') break;
       continue;
     }
+    if (suffix && detectedStatus) break;
     const legacy = ALL_PREFIX_PATTERNS.find(entry => entry.rx.test(title));
     if (!legacy) break;
     detectedStatus ||= legacy.status;
@@ -43,21 +109,13 @@ export function getPrefixForStatus(status, config) {
   return map[status] ?? map[base] ?? presets[status] ?? presets[base] ?? '';
 }
 
-const phaseMarkers = { investigate: '🔍', edit: '🔧', test: '🧪', publish: '📦' };
-
 export function withProgress(config, progress) {
   if (!progress || !['stage', 'detailed'].includes(config.progressMode)) return config;
   const marker = getPrefixForStatus('running', config);
   if (!marker) return config;
-  const label = Object.hasOwn(PHASES, progress.phase) ? PHASES[progress.phase] : '';
   const count = config.progressMode === 'detailed' ? planCount(progress) : '';
-  if (!label && !count) return config;
-  let stage = marker;
-  if (label) {
-    if (config.prefixStyle === 'bracket') stage = `[${label}]`;
-    else if (config.prefixStyle === 'emoji') stage = `${phaseMarkers[progress.phase]} ${label}`;
-    else stage = `${marker} ${label}`;
-  }
+  const stage = stageMarker(config.prefixStyle, marker, progress.phase);
+  if (stage === marker && !count) return config;
   const running = count ? `${stage} ${count}` : stage;
   return { ...config, prefixes: { ...config.prefixes, running } };
 }
@@ -76,12 +134,11 @@ export function resolveTitleProtection(record, { rawTitle, titleSource } = {}, {
   const live = String(rawTitle ?? '');
   const previous = record?.lastWrittenCore || '';
   const written = record?.lastWrittenTitle || '';
-  const ownTitle = live === written || Object.values(record?.desktopTitles || {}).includes(live);
   let core = live;
-  if (previous && (ownTitle || record?.desktopPrefixes?.some(prefix => live === `${prefix} ${previous}`))) core = previous;
-  else if (previous && written !== previous && written.endsWith(previous) && live.startsWith(written.slice(0, -previous.length))) {
+  if (previous && isWrittenTitle(record, live, titleSource)) core = previous;
+  else if (titleSource !== 'manual' && previous && written !== previous && written.endsWith(previous) && live.startsWith(written.slice(0, -previous.length))) {
     core = live.slice(written.length - previous.length) || live;
-  } else if (previous && written !== previous && written.startsWith(previous) && live.endsWith(written.slice(previous.length))) {
+  } else if (titleSource !== 'manual' && previous && written !== previous && written.startsWith(previous) && live.endsWith(written.slice(previous.length))) {
     core = live.slice(0, previous.length - written.length) || live;
   } else if (titleSource === 'automatic') core = parseTitlePrefix(live).coreTitle || live;
   const automatic = titleSource === 'automatic' || (fresh && titleSource === 'prompt');
@@ -100,7 +157,9 @@ export function composeTitle(status, coreTitle, config, usePrefix = true, preser
   if (!usePrefix || !status || status === 'none') return cleanedCore;
   const prefix = getPrefixForStatus(status, config);
   if (!prefix) return cleanedCore;
-  return config?.prefixPosition === 'suffix' ? `${cleanedCore} ${prefix}` : `${prefix} ${cleanedCore}`;
+  const suffix = config?.prefixPosition === 'suffix';
+  if (preserve && (suffix ? cleanedCore.endsWith(` ${prefix}`) : cleanedCore.startsWith(`${prefix} `))) return cleanedCore;
+  return suffix ? `${cleanedCore} ${prefix}` : `${prefix} ${cleanedCore}`;
 }
 
 export function titleWidths(config) {

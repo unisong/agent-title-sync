@@ -1,6 +1,6 @@
 import { forAgent, loadConfig, loadState } from './config.mjs';
 import { listLifecycle } from './adapters/codex.mjs';
-import { composeTitle, heuristicInferFinalState, resolveTitleProtection, statusDetail } from './title-utils.mjs';
+import { composeTitle, heuristicInferFinalState, isRunningEcho, resolveTitleProtection, statusDetail } from './title-utils.mjs';
 import { attentionReason } from './progress.mjs';
 
 export async function planReconciliation({ since = Date.now() - 24 * 60 * 60 * 1000, limit = 80, auto = false, events } = {}) {
@@ -21,8 +21,9 @@ export async function planReconciliation({ since = Date.now() - 24 * 60 * 60 * 1
     const { sessionId, event, transcriptPath, rawTitle, at, turnId, assistantMessage, progress } = entry;
     const record = sessions[`codex:${sessionId}`];
     if (entry.offline || entry.internal || !record?.lastWrittenTitle || !record.lastWrittenCore || record.fullyLocked) continue;
-    if (rawTitle !== record.lastWrittenTitle || !['start', 'stop', 'error'].includes(event)) continue;
     const sameTurn = turnId && turnId === record.turnId;
+    if (!['start', 'stop', 'error'].includes(event)) continue;
+    if (rawTitle !== record.lastWrittenTitle && !(sameTurn && isRunningEcho(record, rawTitle, entry.titleSource))) continue;
     const lastChange = Math.max(record.lastHookAt || 0, record.manualAt || 0, record.lastReconciledAt || 0);
     const newTurn = turnId && !sameTurn && entry.startedAt > lastChange && entry.startedAt <= at;
     const waiting = event === 'start' && ['permission', 'waiting', 'review'].includes(progress?.waiting) && progress.waitingAt >= at;

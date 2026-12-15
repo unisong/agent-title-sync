@@ -66,6 +66,18 @@ test('reconciliation never infers a terminal state from age or stale data', asyn
   assert.equal((await planReconciliation({ events: [{ ...event, turnId: 'turn-2' }] })).length, 1);
 });
 
+test('a missed stop can reconcile an earlier running title only for the same desktop turn', async () => {
+  config.upsertSessionRecord('codex', event.sessionId, {
+    desktopTurn: 'original', desktopRunningTitles: [event.rawTitle], lastWrittenTitle: `🔍 排查中 ${name}`,
+  });
+  const [preview] = await planReconciliation({ events: [event], auto: true });
+  assert.equal(preview.expectedTitle, event.rawTitle);
+  assert.equal(preview.newTitle, `✅ ${name}`);
+  for (const patch of [{ rawTitle: '⏳ 已手动改名' }, { turnId: 'other' }, { titleSource: 'manual' }]) {
+    assert.deepEqual(await planReconciliation({ events: [{ ...event, ...patch }], auto: true }), []);
+  }
+});
+
 test('optional background reconciliation respects agent and global controls', async () => {
   config.updateConfig({ agents: { codex: { reconcile: false } } });
   assert.deepEqual(await planReconciliation({ events: [event], auto: true }), []);
@@ -189,6 +201,60 @@ test('progress, permission and explicit resumption retain the desktop turn until
     assert.equal(title(), `📋 ${name}`);
     assert.equal(await sync(), undefined);
     assert.equal(config.getSessionRecord('codex', sessionId).locked, true);
+  } finally { database.close(); }
+});
+
+test('delayed Desktop echoes of basic and detailed progress keep the original text and lock across turns', async () => {
+  const { getDesktopSync, handleHookEvent, syncRunningProgress } = await import('../src/engine.mjs');
+  fs.mkdirSync(codex.CODEX_DIR, { recursive: true });
+  const database = new DatabaseSync(codex.CODEX_DB_PATH);
+  const core = '💬 更新  游戏数据！';
+  try {
+    database.exec('CREATE TABLE IF NOT EXISTS threads (id TEXT, name TEXT, rollout_path TEXT, updated_at_ms INTEGER)');
+    for (const locked of [true, false]) {
+      const sessionId = locked ? '33332222-1111-4444-8888-111122223333' : '33332222-1111-4444-8888-111122224444';
+      const transcriptPath = path.join(home, `${sessionId}.jsonl`);
+      fs.writeFileSync(transcriptPath, JSON.stringify({ type: 'session_meta', payload: { id: sessionId, originator: 'Codex Desktop' } }) + '\n');
+      database.prepare('INSERT INTO threads VALUES (?,?,?,?)').run(sessionId, core, transcriptPath, now);
+      config.upsertSessionRecord('codex', sessionId, { coreTitle: core, lastWrittenCore: core, lastWrittenTitle: core, locked });
+      config.updateConfig({ agents: { codex: { desktopSync: true } }, protectionMode: locked ? 'strict' : 'status-only', llm: { enabled: false } });
+      for (const detailed of [false, true]) {
+        const turnId = detailed ? 'second' : 'first';
+        const payload = { session_id: sessionId, turn_id: turnId, transcript_path: transcriptPath, prompt: '继续' };
+        const append = (type, data = {}) => fs.appendFileSync(transcriptPath, JSON.stringify({
+          timestamp: new Date().toISOString(), type: 'event_msg', payload: { type, turn_id: turnId, ...data },
+        }) + '\n');
+        config.updateConfig({ progressMode: detailed ? 'detailed' : 'stage', prefixPosition: detailed ? 'suffix' : 'prefix' });
+        await handleHookEvent('codex', 'UserPromptSubmit', payload, assert.fail);
+        const basic = await getDesktopSync(sessionId);
+        assert.equal(basic.running, detailed ? `${core} ⏳` : `⏳ ${core}`);
+        assert.deepEqual(config.getSessionRecord('codex', sessionId).desktopRunningTitles, [basic.running]);
+        append('task_started');
+        append('plan_updated', { plan: [{ status: 'completed' }, { status: 'pending' }] });
+        append('exec_command_begin', { call_id: 'inspect', command: 'git status' });
+        assert.equal(await syncRunningProgress(), 1);
+        const stage = await getDesktopSync(sessionId);
+        assert.equal(stage.running, detailed ? `${core} 🔍 排查中 1/2` : `🔍 排查中 ${core}`);
+        assert.equal((await codex.writeTitle(sessionId, basic.running)).ok, true);
+        assert.equal(await getDesktopSync(sessionId), undefined);
+        assert.equal(await syncRunningProgress({ now: Date.now() + 20000 }), 1);
+        assert.equal(codex.readTitle(sessionId).rawTitle, stage.running);
+        if (detailed) {
+          append('exec_command_end', { call_id: 'inspect' });
+          append('patch_apply_begin', { call_id: 'edit' });
+          assert.equal(await syncRunningProgress({ now: Date.now() + 40000 }), 1);
+          assert.equal((await getDesktopSync(sessionId)).running, `${core} 🔧 修改中 1/2`);
+        }
+        assert.equal((await codex.writeTitle(sessionId, detailed ? stage.running : basic.running)).ok, true);
+        await handleHookEvent('codex', 'Stop', { ...payload, last_assistant_message: '已完成' }, assert.fail);
+        const saved = config.getSessionRecord('codex', sessionId);
+        assert.equal(codex.readTitle(sessionId).rawTitle, detailed ? `${core} ✅` : `✅ ${core}`);
+        assert.equal(saved.coreTitle, core);
+        assert.equal(saved.lastWrittenCore, core);
+        assert.equal(saved.locked, locked);
+        assert.equal(config.listTitleHistory('codex', sessionId).some(item => item.source === 'external'), false);
+      }
+    }
   } finally { database.close(); }
 });
 

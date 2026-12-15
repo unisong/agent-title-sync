@@ -279,6 +279,42 @@ test('an impossible marker and keyword combination is reported before requesting
   assert.equal(mock.mock.callCount(), 0);
 });
 
+test('stage and count markers round-trip without consuming a manual core on delayed Desktop writes', () => {
+  const base = defaultConfig();
+  const manual = '✅ 自定  名称！';
+  for (const prefixStyle of ['emoji', 'bracket', 'plain', 'focus', 'custom']) {
+    for (const prefixPosition of ['prefix', 'suffix']) {
+      const config = forAgent({ ...base, prefixStyle, prefixPosition, progressMode: 'detailed', prefixes: { running: '忙.' } }, 'codex');
+      const current = runningTitle(manual, config, { phase: 'test', completed: 2, total: 4 });
+      const record = { desktopTurn: 'turn', lastWrittenCore: manual, coreTitle: manual, lastWrittenTitle: current,
+        desktopTitles: { running: current }, desktopRunningTitles: [] };
+      for (const progress of [undefined, { phase: 'investigate' }, { phase: 'edit', completed: 1, total: 4 },
+        { phase: 'publish' }, { completed: 0, total: 4 }]) {
+        const rawTitle = runningTitle(manual, config, progress);
+        record.desktopRunningTitles.push(rawTitle);
+        assert.deepEqual(resolveTitleProtection(record, { rawTitle }), { coreTitle: manual, locked: false });
+        const displayed = runningTitle('排查问题', config, progress);
+        assert.deepEqual(parseTitlePrefix(displayed, config), { status: 'running', coreTitle: '排查问题' });
+      }
+      for (const rawTitle of ['💬 另一个  标题！', `${manual} ?`, `✓ ${manual}`]) {
+        assert.deepEqual(resolveTitleProtection(record, { rawTitle }), { coreTitle: rawTitle, locked: true });
+      }
+      const original = record.desktopRunningTitles[0];
+      assert.equal(resolveTitleProtection(record, { rawTitle: original, titleSource: 'manual' }).locked, true);
+      const renamed = current.replace(manual, '用户  新名称！');
+      assert.deepEqual(resolveTitleProtection(record, { rawTitle: renamed, titleSource: 'manual' }), { coreTitle: renamed, locked: true });
+      const stale = { ...record, coreTitle: '新项目', lastWrittenCore: '新项目', lastWrittenTitle: '新项目' };
+      assert.deepEqual(resolveTitleProtection(stale, { rawTitle: original }), { coreTitle: original, locked: true });
+      const decorated = composeTitle('done', '项目', config);
+      assert.equal(composeTitle('done', decorated, config, true, true), decorated);
+    }
+  }
+  assert.deepEqual(parseTitlePrefix('🔍 排查中 ⏳ ⏳ ⏳ ⏳ 更新游戏数据'), { status: 'running', coreTitle: '更新游戏数据' });
+  assert.equal(parseTitlePrefix('🔍 排查中的资料').coreTitle, '🔍 排查中的资料');
+  assert.equal(parseTitlePrefix('⏳ 12/15 游戏').coreTitle, '12/15 游戏');
+  assert.equal(parseTitlePrefix('🔍 排查中 12/15 游戏', { ...base, progressMode: 'stage' }).coreTitle, '12/15 游戏');
+});
+
 test('custom suffixes, silent and disabled states respect manual punctuation and desktop echoes', () => {
   const config = defaultConfig();
   const custom = { ...config, prefixPosition: 'suffix', prefixStyle: 'custom', prefixes: { waiting: '[?]', done: '', running: '...' } };
