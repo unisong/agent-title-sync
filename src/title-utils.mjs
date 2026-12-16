@@ -399,7 +399,12 @@ export function extractFallbackCoreTitle(userText, maxChars = DEFAULT_TITLE_CHAR
 
 const INTERRUPTION = /interrupted by user|request cancel(?:l)?ed|user cancel(?:l)?ed|aborted by user|用户(?:已|主动)?(?:中断|取消|终止)|已被用户中断/i;
 const APPROVAL = /(?:请|需要|等待|待)(?:你|用户)?(?:先)?(?:批准|授权|审批)|permission required|awaiting approval|please (?:approve|authorize)/i;
-const REVIEW = /(?:请|需要|等待|待)(?:你|用户)?(?:先)?(?:验收|审阅|复核)|ready for review|please review/i;
+const REVIEW = /(?<!不|无需|不用|等)(?:请|需要|等待|待|可以)(?:你|用户)?(?:先)?\s*(?:[pv]\d+(?:\.\d+)*\s*)?(?:本阶段|整阶段|本轮|本次|集中|统一|最终)?(?:验收|审阅|复核)|(?<!not )ready for review|please review/i;
+const RETRY_PASSED = /(?:重跑|重试|复测|重测|复验|重新(?:运行|执行|测试))(?:\s*[一二三四五六七八九十\d]+\s*次)?(?:后|并|结果)?(?:已|均|都|全部|全部已)?(?:通过|成功)(?!率)|\b(?:rerun|retry|retest)\s+(?:passed|succeeded)\b/i;
+const FAILURE = /失败|报错阻塞|连接被中断|请求超时|HTTP\s*[45]\d\d|socket hang up|\b(?:failed|timed out|fatal error)\b/i;
+const DELIVERY = /推送|发布|部署|上传|提交|\b(?:push|deploy(?:ment)?|publish)\b/i;
+const TEST_RESULT = /本地|复测|重测|测试|\b(?:retest|tests?)\b/i;
+const BLOCKER = /(?:未能|无法)(?:执行|连接|部署|完成|通过|恢复)|(?:依然|依旧|仍然?|最终)(?:失败|报错)|(?:未|没(?:有)?|不)(?:通过|成功)|still failing|failed with exit code|did not pass/i;
 
 export function statusDetail(status, text = '') {
   if (status === 'error' && INTERRUPTION.test(text)) return 'interrupted';
@@ -408,23 +413,42 @@ export function statusDetail(status, text = '') {
   return status;
 }
 
+export function desktopOutcome(detail, text = '') {
+  const tail = text.slice(-1200);
+  const inferred = heuristicInferFinalState(tail);
+  if (inferred === 'error' && (BLOCKER.test(tail) || INTERRUPTION.test(tail))) {
+    return { status: 'error', statusDetail: statusDetail('error', tail) };
+  }
+  if (inferred === 'waiting' && detail === 'done') return { status: 'waiting', statusDetail: statusDetail('waiting', tail) };
+  return { status: BASE_STATUS[detail] || detail, statusDetail: detail };
+}
+
 export function heuristicInferFinalState(assistantText, eventName = 'stop', defaultState = 'done') {
   if (['error', 'cancel', 'interrupt', 'interrupted', 'stopfailure'].includes(eventName)) return 'error';
   if (['wait', 'permission', 'review'].includes(eventName)) return 'waiting';
-  const tail = String(assistantText || '').trim().slice(-520);
+  const tail = String(assistantText || '').trim().slice(-1200).replace(/\]\([^\n)]*\)/g, ']').slice(-520);
   if (!tail) return 'done';
-  const clauses = tail.split(/[。！!；;\n，,]+/u).reverse();
-  let polite = false;
-  for (const clause of clauses) {
+  const clauses = tail.replace(/(?<!\d)0\s*(?:项|个|次)?\s*失败|失败\s*[:：]?\s*0(?!\d)|\b0\s+(?:tests?\s+)?failed\b/gi, '')
+    .split(/[。！!；;\n，,]+|\.(?=\s|$)/u).map(part => part.trim()).filter(Boolean);
+  let resolved = false;
+  for (let index = clauses.length - 1; index >= 0; index--) {
+    const clause = clauses[index];
     if (/(?:还需要|还要我|是否需要我|有需要|如有需要|如果你愿意|如需|anything else|let me know if)/i.test(clause)) {
-      polite = true;
+      resolved = true;
       continue;
     }
     if (APPROVAL.test(clause) || REVIEW.test(clause) || /(?:请|需要|等待)(?:你|用户)?(?:先|手动)?(?:选择|确认|提供|告诉我|补充|回复|决定|测试)|(?:确认|选择)后(?:我)?才能|please (?:choose|confirm|provide|select)|which (?:one|option)/i.test(clause)) return 'waiting';
-    if (/(?:未能|无法)(?:执行|连接|部署|完成|通过|恢复)|(?:依然|依旧|仍然?|最终)(?:失败|报错)|still failing|failed with exit code/i.test(clause)) return 'error';
+    if (BLOCKER.test(clause)) return 'error';
+    const previous = clauses[index - 1] || '';
+    if (FAILURE.test(previous) && DELIVERY.test(previous) && TEST_RESULT.test(clause) && !DELIVERY.test(clause)) continue;
+    if (RETRY_PASSED.test(clause) && !FAILURE.test(clause) && !INTERRUPTION.test(clause)) {
+      if (FAILURE.test(previous) && !INTERRUPTION.test(previous)) index--;
+      resolved = true;
+      continue;
+    }
     if (/(?:已(?:经)?(?:完成|修复|解决|通过|部署|恢复|更新|创建)|全部通过|测试通过|不再(?:报错|出现|复现)|\b(?:fixed|resolved|passed|succeeded|completed)\b)/i.test(clause)) return 'done';
-    if (INTERRUPTION.test(clause) || /失败|报错阻塞|连接被中断|请求超时|HTTP\s*[45]\d\d|socket hang up|\b(?:failed|timed out|fatal error)\b/i.test(clause)) return 'error';
+    if (INTERRUPTION.test(clause) || FAILURE.test(clause)) return 'error';
     if (/[？?]\s*$|你希望|你想|要不要|是否需要|可以吗|先确认|需要我.*吗/.test(clause)) return 'waiting';
   }
-  return polite ? 'done' : defaultState;
+  return resolved ? 'done' : defaultState;
 }

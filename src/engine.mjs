@@ -39,7 +39,7 @@ import {
 } from './title-utils.mjs';
 import { generatedTitleFields, summarizeTitleAndState, titleRuleId } from './llm.mjs';
 import { getAdapter } from './adapters/index.mjs';
-import { readLifecycle } from './adapters/codex-rollout.mjs';
+import { confirmedDesktopStop, readLifecycle } from './adapters/codex-rollout.mjs';
 import { ATTENTION_TYPES, PROGRESS_INTERVAL, attentionReason, currentActivity, describeSession, stageFields } from './progress.mjs';
 import { planReconciliation } from './reconcile.mjs';
 import { applyProjectAliases, generatedDisplay, markDuplicates, modelCurrentTitle } from './naming.mjs';
@@ -385,6 +385,9 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   const prev = getSessionRecord(agent, info.sessionId);
   if (prev?.fullyLocked) return hookSuccessOutput(agent, rawEvent);
   if (info.turnId && prev?.turnId && info.turnId !== prev.turnId && info.event !== 'start') return hookSuccessOutput(agent, rawEvent);
+  if (agent === 'codex' && info.turnId && info.turnId === prev?.turnId && prev.lastHookEvent === 'error' && info.event === 'stop') {
+    return hookSuccessOutput(agent, rawEvent);
+  }
   if (info.turnId && info.turnId === prev?.turnId && !prev.lastWriteError &&
       (info.event === prev.lastHookEvent || info.event === 'start' || (info.event === 'wait' && ['stop', 'error'].includes(prev.lastHookEvent)))) {
     return hookSuccessOutput(agent, rawEvent);
@@ -425,6 +428,8 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   const firstTask = starting && prev?.greeting && !greeting;
   const preserve = locked || agentCfg.autoRename === false || cfg.protectionMode === 'status-only';
   const turnCount = starting ? (firstTask ? 1 : (prev?.turnCount || 0) + 1) : prev?.turnCount || 1;
+  const desktopStop = agent === 'codex' && agentCfg.desktopSync && info.event === 'stop'
+    ? confirmedDesktopStop(prev, { ...info, ...live }) : undefined;
   const immediateStatus =
     info.event === 'start'
       ? 'running'
@@ -432,10 +437,10 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
         ? 'waiting'
         : info.event === 'error'
           ? 'error'
-          : heuristicInferFinalState(info.assistantMessage, 'stop');
+          : desktopStop?.status ?? heuristicInferFinalState(info.assistantMessage, 'stop');
   const detail = info.event === 'wait' && /permission/i.test(rawEvent) ? 'permission'
     : /interrupt|cancel|abort/i.test(`${rawEvent} ${info.terminationReason}`) ? 'interrupted'
-      : statusDetail(immediateStatus, info.assistantMessage);
+      : desktopStop?.statusDetail ?? statusDetail(immediateStatus, info.assistantMessage);
   const budget = titleBudget(cfg, agent, detail);
   const knownCore = live.desktopPreview ? coreTitle : initialTitleCandidate ? parseTitlePrefix(live.rawTitle, cfg).coreTitle
     : preserve || (prev?.coreTitle && !firstTask) || !info.prompt
@@ -481,7 +486,7 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     agent, event: info.event, sessionId: info.sessionId, eventId, turnCount,
     transcriptPath: updatedRec.transcriptPath, cwd: updatedRec.cwd,
     prompt: info.prompt.slice(0, 3000), coreTitle: knownCore, status: immediateStatus, statusDetail: detail,
-    assistantMessage: info.assistantMessage.slice(-1200), canRename,
+    assistantMessage: info.assistantMessage.slice(-1200), canRename, desktopStop,
     mode: refine ? 'refine' : 'apply-only',
     checkFirstTitle: firstPromptPending && ['start', 'stop'].includes(info.event) && !locked,
     initialTitlePending,
@@ -627,8 +632,8 @@ async function processWorker(job) {
     }
   }
   const active = forAgent(loadConfig(), job.agent);
-  const finalStatus = job.event === 'stop' ? llmRes.state : job.status;
-  const detail = statusDetail(finalStatus, assistantMessage);
+  const finalStatus = job.event === 'stop' ? job.desktopStop?.status ?? llmRes.state : job.status;
+  const detail = job.desktopStop?.statusDetail ?? statusDetail(finalStatus, assistantMessage);
   const display = llmRes.source === 'llm' && !llmRes.keepTitle ? generatedDisplay(llmRes.titles, active, job.agent, detail, ctx.cwd || rec.cwd) : {};
   const candidate = display.coreTitle;
   const accepted = allowTitle && llmRes.source === 'llm' && (llmRes.keepTitle || candidate) && active.llm.enabled && active.agents[job.agent].autoRename &&

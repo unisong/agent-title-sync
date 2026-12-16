@@ -219,9 +219,9 @@ export function listLifecycle({ limit = 80, since = 0 } = {}) {
     try {
       const recent = readLifecycle(row.transcriptPath, since);
       if (!recent) continue;
-      const { rawTitle, titleSource, promptFallback } = titleInfo(row, indexMap.get(row.id));
+      const { rawTitle, titleSource, promptFallback, needsSync } = titleInfo(row, indexMap.get(row.id));
       if (!recent.prompt && recent.firstStartedAt === recent.at) recent.prompt = cleanCodexUserText(row.first_user_message).slice(0, 500);
-      result.push({ sessionId: row.id, ...recent, rawTitle, titleSource, promptFallback, internal: row.internal,
+      result.push({ sessionId: row.id, ...recent, rawTitle, titleSource, promptFallback, needsSync, internal: row.internal,
         transcriptPath: row.transcriptPath, cwd: stripWinLongPrefix(row.cwd) });
     } catch {}
   }

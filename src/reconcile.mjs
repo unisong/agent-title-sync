@@ -1,5 +1,6 @@
 import { forAgent, loadConfig, loadState } from './config.mjs';
 import { listLifecycle } from './adapters/codex.mjs';
+import { confirmedDesktopStop } from './adapters/codex-rollout.mjs';
 import { composeTitle, heuristicInferFinalState, isRunningEcho, resolveTitleProtection, statusDetail } from './title-utils.mjs';
 import { attentionReason } from './progress.mjs';
 
@@ -23,7 +24,9 @@ export async function planReconciliation({ since = Date.now() - 24 * 60 * 60 * 1
     if (entry.offline || entry.internal || !record?.lastWrittenTitle || !record.lastWrittenCore || record.fullyLocked) continue;
     const sameTurn = turnId && turnId === record.turnId;
     if (!['start', 'stop', 'error'].includes(event)) continue;
-    if (rawTitle !== record.lastWrittenTitle && !(sameTurn && isRunningEcho(record, rawTitle, entry.titleSource))) continue;
+    if (sameTurn && record.lastHookEvent === 'error' && event === 'stop') continue;
+    const desktopStop = options.desktopSync ? confirmedDesktopStop(record, entry) : undefined;
+    if (!desktopStop && rawTitle !== record.lastWrittenTitle && !(sameTurn && isRunningEcho(record, rawTitle, entry.titleSource))) continue;
     const lastChange = Math.max(record.lastHookAt || 0, record.manualAt || 0, record.lastReconciledAt || 0);
     const newTurn = turnId && !sameTurn && entry.startedAt > lastChange && entry.startedAt <= at;
     const waiting = event === 'start' && ['permission', 'waiting', 'review'].includes(progress?.waiting) && progress.waitingAt >= at;
@@ -36,11 +39,12 @@ export async function planReconciliation({ since = Date.now() - 24 * 60 * 60 * 1
     if (event !== 'start' && record.lastHookEvent === 'start' && record.turnId && turnId && !sameTurn && !newTurn) continue;
     if (record.statusDetail === 'permission' && (!turnId || !record.turnId || sameTurn) && !answered &&
         !(sameTurn && entry.progress && (event !== 'start' || waiting))) continue;
-    if (event === 'stop' && !assistantMessage?.trim()) continue;
+    if (event === 'stop' && !desktopStop && !assistantMessage?.trim()) continue;
     const protection = resolveTitleProtection(record, entry);
     if (protection.coreTitle !== record.lastWrittenCore) continue;
-    const status = waiting ? 'waiting' : event === 'start' ? 'running' : heuristicInferFinalState(assistantMessage, event);
-    const detail = waiting ? progress.waiting : event === 'error' ? (entry.interrupted === false ? 'error' : 'interrupted') : statusDetail(status, assistantMessage);
+    const status = waiting ? 'waiting' : event === 'start' ? 'running' : desktopStop?.status ?? heuristicInferFinalState(assistantMessage, event);
+    const detail = waiting ? progress.waiting : event === 'error' ? (entry.interrupted === false ? 'error' : 'interrupted')
+      : desktopStop?.statusDetail ?? statusDetail(status, assistantMessage);
     const missedStart = event === 'start' && newTurn && record.turnId;
     if (auto && !missedStart && status === record.status && detail === (record.statusDetail || record.status)) continue;
     const newTitle = composeTitle(detail, record.lastWrittenCore, config, true, true);

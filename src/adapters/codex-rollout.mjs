@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { isGreeting } from '../title-utils.mjs';
+import { desktopOutcome, isGreeting } from '../title-utils.mjs';
 import { toolPhase } from '../progress.mjs';
 import { decompressZstdFrames } from './dsh.mjs';
 
@@ -200,6 +200,22 @@ function activeSession(output) {
   return /^(?:Chunk ID: [\w-]+\r?\n)?(?:Wall time: [\d.]+ seconds\r?\n)?Process running with session ID (\d+)(?:\r?\n|$)/.exec(output.slice(0, 256))?.[1];
 }
 
+function desktopReceipt(payload) {
+  const { item, thread_id: sessionId } = payload;
+  if (item?.type !== 'McpToolCall' || item.server !== 'codex_app' || item.tool !== 'set_thread_title' ||
+      item.status !== 'completed' || item.result?.isError !== false || !Array.isArray(item.result.content) ||
+      !sessionId || item.arguments?.threadId !== sessionId || typeof item.arguments.title !== 'string') return;
+  for (const content of item.result.content) {
+    if (typeof content?.text !== 'string') continue;
+    try {
+      const result = JSON.parse(content.text);
+      if (result?.ok !== false && result?.threadId === sessionId && result.title === item.arguments.title) {
+        return { sessionId, title: result.title };
+      }
+    } catch {}
+  }
+}
+
 function trackActivity(state, entry, role) {
   const { payload } = entry;
   const { progress, pending } = state;
@@ -220,6 +236,10 @@ function trackActivity(state, entry, role) {
   const waiting = REQUESTS.get(type) || (started && REQUESTS.get(name));
   const at = eventTime(entry);
   if (at && at < state.current.at) return;
+  if (started || waiting || role === 'user') delete state.desktopWrite;
+  if (type === 'item_completed' && item?.tool === 'set_thread_title' && payload.turn_id && payload.turn_id === state.current.turnId) {
+    state.desktopWrite = desktopReceipt(payload);
+  }
   if (started || completed || waiting) {
     const args = started ? argumentsOf(payload) : {};
     const command = args.cmd ?? args.command ?? payload.command ?? item?.command;
@@ -294,6 +314,7 @@ function latestLifecycle(filePath, previous) {
       if (event === 'start' || (turnId && current?.turnId && turnId !== current.turnId)) {
         state.prompt = '';
         state.assistantMessage = '';
+        delete state.desktopWrite;
         state.startedAt = event === 'start' ? at : undefined;
         state.progress = state.startedAt ? { activityAt: at, phase: '', step: '开始任务', inFlight: false } : undefined;
         state.pending = new Map();
@@ -351,7 +372,25 @@ export function readLifecycle(filePath, since = 0) {
     if (lifecycleCache.size > 80) lifecycleCache.delete(lifecycleCache.keys().next().value);
   }
   if (cached.state?.current.at >= since) {
-    const { current, startedAt, firstStartedAt, prompt, assistantMessage, progress } = cached.state;
-    return { ...current, startedAt, firstStartedAt, prompt, assistantMessage, ...(progress ? { progress: { ...progress } } : {}) };
+    const { current, startedAt, firstStartedAt, prompt, assistantMessage, progress, desktopWrite } = cached.state;
+    return { ...current, startedAt, firstStartedAt, prompt, assistantMessage, ...(progress ? { progress: { ...progress } } : {}),
+      ...(desktopWrite ? { desktopWrite: { ...desktopWrite } } : {}) };
   }
+}
+
+export function confirmedDesktopStop(record, live) {
+  const { sessionId, turnId, rawTitle } = live;
+  if (!['stop', 'error'].includes(live.event) || !sessionId || !record?.desktopTurn || !turnId || turnId !== record.turnId || record.fullyLocked || live.needsSync ||
+      live.titleSource === 'manual' || !rawTitle || !record.lastWrittenCore || record.lastWrittenCore !== record.coreTitle) return;
+  const matches = Object.keys(record.desktopTitles || {}).filter(key => record.desktopTitles[key] === rawTitle);
+  const [statusDetail] = matches;
+  if (matches.length !== 1 || !['done', 'waiting', 'review', 'error'].includes(statusDetail)) return;
+  let lifecycle = live;
+  if (live.at === undefined) {
+    try { lifecycle = readLifecycle(live.transcriptPath || record.transcriptPath); } catch { return; }
+  }
+  if (lifecycle?.turnId !== turnId || lifecycle.desktopWrite?.sessionId !== sessionId ||
+      lifecycle.desktopWrite.title !== rawTitle) return;
+  if (lifecycle.event === 'error') return { status: 'error', statusDetail: lifecycle.interrupted === false ? 'error' : 'interrupted' };
+  return desktopOutcome(statusDetail, live.assistantMessage || lifecycle.assistantMessage);
 }
