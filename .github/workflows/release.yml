@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node-version: [22, 24]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Verify release tag and data compatibility
+        run: node -e "const pkg = require('./package.json'); if (!/^v[0-9]+[.][0-9]+[.][0-9]+$/.test(process.env.GITHUB_REF_NAME) || process.env.GITHUB_REF_NAME !== 'v' + pkg.version || pkg.titleSyncDataVersion !== 2) throw Error('Release tag or data version mismatch')"
+      - run: npm test
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Package and verify the extracted ZIP
+        run: |
+          zip="agent-title-sync-$GITHUB_REF_NAME.zip"
+          mkdir "$RUNNER_TEMP/unpacked"
+          node scripts/package-release.mjs --output "$zip" --extract-to "$RUNNER_TEMP/unpacked"
+          sha256sum "$zip" > "$zip.sha256"
+          cd "$RUNNER_TEMP/unpacked"
+          npm test
+          node --input-type=module -e "import {verifyInstallation} from './src/update-archive.mjs'; if (verifyInstallation(process.cwd()).commit !== process.env.GITHUB_SHA) throw Error('Archive commit mismatch')"
+      - name: Publish the tagged version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<< "$tags"; then
+            echo "Release $GITHUB_REF_NAME already exists"
+            exit 1
+          fi
+          zip="agent-title-sync-$GITHUB_REF_NAME.zip"
+          notes="$RUNNER_TEMP/release-notes.md"
+          awk -v version="$GITHUB_REF_NAME" '/^## v/ { active = ($2 == version); next } active { print }' RELEASE_NOTES.md > "$notes"
+          grep -q '[^[:space:]]' "$notes" || { echo 'Add this tag to RELEASE_NOTES.md'; exit 1; }
+          printf '\n[下载正式版 ZIP / Download ZIP](https://github.com/%s/releases/download/%s/%s)\n\nSHA-256\n\n    %s\n' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$zip" "$(cat "$zip.sha256")" >> "$notes"
+          gh release create "$GITHUB_REF_NAME" "$zip" "$zip.sha256" --verify-tag --target "$GITHUB_SHA" --title "Agent Title Sync $GITHUB_REF_NAME" --notes-file "$notes"

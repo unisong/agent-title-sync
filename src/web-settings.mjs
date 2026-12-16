@@ -186,6 +186,11 @@ export const settingsForm = `
             <p class="note" id="uiIdleHint">默认 45 分钟。更改保存后生效；退出按钮仍可随时手动关闭管理台。</p>
           </section>
           <section class="settings-group">
+            <h3>版本更新</h3>
+            <label class="check"><input type="checkbox" id="cfgAutoCheckUpdates" aria-describedby="autoCheckHint" /> 打开管理台时自动检查更新</label>
+            <p class="note" id="autoCheckHint">每天最多查询一次 GitHub 正式版。发现新版仅在页眉提示，由你决定是否安装。</p>
+          </section>
+          <section class="settings-group">
             <h3>项目简称</h3>
             <p class="note">所有客户端共用。按项目名或目录设置简称，只影响之后生成的标题。</p>
             <div class="toolbar"><button type="button" id="addProjectAlias">添加简称</button></div>
@@ -260,6 +265,7 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
   const maxChars = get('cfgMaxChars');
   const stallMinutes = get('cfgStallMinutes');
   const uiIdleMinutes = get('cfgUiIdleMinutes');
+  const autoCheckUpdates = get('cfgAutoCheckUpdates');
   const aliases = get('projectAliases');
   const clearPreferences = get('clearPreferences');
   for (const [key, label] of Object.entries({ all: '全局默认', ...agents })) agentSelect.add(new Option(label, key));
@@ -618,6 +624,7 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
     stallMinutes.setCustomValidity('');
     uiIdleMinutes.value = draft.ui?.idleShutdownMinutes ?? Number(uiIdleMinutes.defaultValue);
     uiIdleMinutes.setCustomValidity('');
+    autoCheckUpdates.checked = draft.ui?.autoCheckUpdates === true;
     get('cfgRetitleTurns').value = draft.llm.retitleOnTurns.join(', ');
     get('cfgCustomInstr').value = draft.llm.customInstruction;
     otherChanges = false;
@@ -724,15 +731,16 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
     }
     if (input.id === 'previewAgent' || input.id === 'modelSearch' || input.id === 'availableModels') return;
     if (input.id === 'previewWidth') return resizePreview();
-    if (input === maxChars || input === stallMinutes || input === uiIdleMinutes) {
+    if (input === maxChars || input === stallMinutes || input === uiIdleMinutes || input === autoCheckUpdates) {
       const minutes = stallMinutes.valueAsNumber;
       const idleMinutes = uiIdleMinutes.valueAsNumber;
       stallMinutes.setCustomValidity(minutes > 0 && minutes < 5 ? '请输入 5–1440 分钟，或输入 0 关闭。' : '');
       uiIdleMinutes.setCustomValidity(idleMinutes > 0 && idleMinutes < 5 ? '请输入 5–1440 分钟，或输入 0 始终运行。' : '');
       setDirty(otherChanges || !maxChars.validity.valid || maxChars.valueAsNumber !== savedMaxChars ||
         !stallMinutes.validity.valid || minutes !== draft.stallMinutes ||
-        !uiIdleMinutes.validity.valid || idleMinutes !== draft.ui?.idleShutdownMinutes);
-      if (input === stallMinutes || input === uiIdleMinutes) return;
+        !uiIdleMinutes.validity.valid || idleMinutes !== draft.ui?.idleShutdownMinutes ||
+        autoCheckUpdates.checked !== (draft.ui?.autoCheckUpdates === true));
+      if (input !== maxChars) return;
       if (!input.validity.valid) return;
       draft.llm.maxTitleChars = input.valueAsNumber;
       return preview();
@@ -777,7 +785,7 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
       retitleOnTurns: turns, customInstruction: get('cfgCustomInstr').value.trim() };
     if (llm.enabled && (!get('cfgBaseUrl').value.trim() || !get('cfgModel').value.trim())) return toast('启用 AI 摘要时，请填写接口地址与模型名称。');
     const patch = { enabled: draft.enabled, agents: draft.agents, llm, prefixes: draft.prefixes, stallMinutes: stallMinutes.valueAsNumber,
-      ui: { ...draft.ui, idleShutdownMinutes: uiIdleMinutes.valueAsNumber },
+      ui: { ...draft.ui, idleShutdownMinutes: uiIdleMinutes.valueAsNumber, autoCheckUpdates: autoCheckUpdates.checked },
       projectAliases: draft.projectAliases, learnPreferences: draft.learnPreferences === true };
     for (const key of Object.keys(choices)) patch[key] = draft[key];
     saving = true;

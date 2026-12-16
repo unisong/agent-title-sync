@@ -217,7 +217,7 @@ async function main() {
 
   if (cmd === 'ui') {
     const openBrowser = !flags['no-open'];
-    const { url } = await startWebUi({ port: flags.port, openBrowser });
+    const { url } = await startWebUi({ port: flags.port, openBrowser, restartId: flags['update-restart'] });
     if (!openBrowser || process.stdout.isTTY) {
       console.log(`Agent Title Sync Web UI listening on ${url}`);
     }

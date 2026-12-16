@@ -128,6 +128,7 @@ export function defaultConfig() {
       host: '127.0.0.1',
       port: 38425,
       idleShutdownMinutes: 45,
+      autoCheckUpdates: false,
     },
     agents: {
       claude: { enabled: true, autoRename: true, statusPrefix: true },
@@ -219,6 +220,7 @@ export function loadConfig() {
     merged.ui.idleShutdownMinutes = Number.isInteger(idleShutdownMinutes) &&
       (idleShutdownMinutes === 0 || (idleShutdownMinutes >= 5 && idleShutdownMinutes <= 1440))
       ? idleShutdownMinutes : base.ui.idleShutdownMinutes;
+    merged.ui.autoCheckUpdates = merged.ui.autoCheckUpdates === true;
     merged.learnPreferences = merged.learnPreferences === true;
     merged.keywordSeparator = resolveKeywordSeparator(merged.keywordSeparator);
     for (const options of Object.values(merged.agents || {})) {
@@ -249,6 +251,7 @@ export function saveConfig(cfg) {
   const merged = deepMerge(base, cfg);
   merged.version = base.version;
   if (typeof merged.learnPreferences !== 'boolean') throw new Error('命名偏好学习开关须为布尔值');
+  if (typeof merged.ui?.autoCheckUpdates !== 'boolean') throw new Error('每日检查更新开关须为布尔值');
   merged.projectAliases = validateProjectAliases(merged.projectAliases);
   if (!Number.isInteger(merged.stallMinutes) || (merged.stallMinutes !== 0 && (merged.stallMinutes < 5 || merged.stallMinutes > 1440))) {
     throw new Error('疑似停滞时间须为 5–1440 之间的整数，设为 0 可关闭');

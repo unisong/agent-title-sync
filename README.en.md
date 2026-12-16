@@ -12,16 +12,18 @@
 
 [简体中文](./README.md) | **English**
 
-**[Download the latest release](https://github.com/unisong/agent-title-sync/releases/latest)** · [Upgrading](#upgrading-and-checking-for-updates) · [CLI setup](#cli-setup)
+**[Download the latest release](https://github.com/unisong/agent-title-sync/releases/latest)** · [Updates and rollback](#upgrading-and-checking-for-updates) · [CLI setup](#cli-setup)
 
 </div>
 
 ## Download and start
 
-1. Install [Node.js](https://nodejs.org/) (**24 LTS** recommended). Under **Assets** on the [latest release page](https://github.com/unisong/agent-title-sync/releases/latest), download `agent-title-sync-vX.Y.Z.zip`. Extract the entire ZIP to a permanent folder and keep it there. No Git or `npm install` required.
+1. Install [Node.js](https://nodejs.org/). We recommend **24 LTS**. In-app updates require **22.15.0** or later. Under **Assets** on the [official release page](https://github.com/unisong/agent-title-sync/releases/latest), download `agent-title-sync-vX.Y.Z.zip`. Extract the entire ZIP to its own permanent folder. No Git or `npm install` required. GitHub's automatic `Source code` archives lack the manifest needed for in-app updates.
 2. On **Windows**, double-click `launch-ui.vbs`. On **macOS or Linux**, or if Windows scripting is unavailable, run `node --no-warnings ./bin/agent-title-sync.mjs ui` in the extracted `agent-title-sync` directory.
 3. Under **设置 → AI 摘要模型** (Settings → AI summary model), enter an OpenAI-compatible endpoint and model ID. Set the title language and save. Under **诊断** (Diagnostics), select **挂载 / 修复** (Install / Repair) for each client you use.
 4. **For Codex**, type `/hooks` in the CLI. Review and trust the four Agent Title Sync hooks. Once the console shows **4/4**, start a new chat with a specific task. Progress may appear first. The title awaits the model's response, and the client controls when the sidebar refreshes.
+
+**Already installed?** Starting with v1.6.0, select **检查更新** (Check for updates) in the console header. Users on v1.5.4 or earlier need a [one-time manual upgrade](#upgrading-and-checking-for-updates).
 
 Automatic naming works with the console closed. Strict protection preserves manual names and titles of uncertain origin by default. To freeze progress too, choose **更多 → 完全锁定** (More → Full lock) on the session row.
 
@@ -70,12 +72,17 @@ Choose progress detail under **Settings → Adjust title and progress** (设置 
 
 ## Upgrading and checking for updates
 
-Before updating, consider backing up `config.json` and `state.sqlite` in `~/.agent-title-sync/`. For older installations that use `state.json`, the first database access imports it into SQLite and leaves the original file in place.
+**Upgrading from v1.5.4 or earlier?** Exit the old console via **诊断 → 高级操作** (Diagnostics → Advanced actions). Follow [Download and start](#download-and-start) to extract and launch the new ZIP in a separate folder. Keep the old folder if it contains local changes. Git users can update their checkout to the release tag manually. If MCP or a persistent plugin points directly to the old folder, update its path and reconnect or reload it.
 
-- **When moving from v1.5.3 or earlier to v1.5.4 or later**, exit the old console and launch it once from the new folder. Reconnect `agent-titles` if you use MCP, and reload any persistent client plugins. Update MCP paths that point directly to the previous directory.
-- **Starting with v1.5.4**, the MCP tools and the console's background sync check for local source changes about every 20 seconds. When you update the same folder, they try to reload after two consecutive checks see the same new files. Restart the relevant service for changes to the watcher or MCP transport itself.
-- **本机版本一致** means the page, running console and files on disk match. For **页面可刷新**, reload the browser page. For **需重启面板**, exit and reopen the console. Reloading the background sync leaves the open page unchanged.
-- Under **诊断 → 版本与更新** (Diagnostics → Version and updates), expand **本机版本详情** for source fingerprints and the commit ID when available. The console queries GitHub for the latest stable release only when you select **检查更新** (Check for updates). You choose when to download and install it.
+**On v1.6.0 or later**, save settings and let any batch jobs finish. Select **检查更新** in the local console header and read the summary or open **完整更新日志** (Full release notes). Confirm with **立即更新** (Update now). The console downloads the official Release ZIP, verifies the SHA-256 digest, version and file manifest, then installs, restarts and checks the running version. If Windows reports the folder is in use, close terminals using that folder and retry.
+
+- **Automatic checks are off by default.** Enable and save the option under **设置 → 更多设置 → 版本更新** (Settings → More settings → Version updates). When you open the console or enable the option, the console checks GitHub only if this is the first check or the last one was at least 24 hours ago. The header shows available updates. Installation always requires your confirmation.
+- **ZIP installations** update in place only when the original folder contains `.agent-title-release.json` and its files are unchanged. If files were added, removed or edited, keep the folder and extract the new release separately.
+- **Git installations** require a clean local `main` tracking `origin/main` on the official HTTPS repository. The branch must be able to fast-forward to the verified release tag. Use Git manually if you have local changes, additional commits or divergent history.
+- **Verify the update.** **本机版本一致** means only that the page, console and local files match. Check the background sync and MCP reports under **诊断 → 版本与更新** (Diagnostics → Version and updates). Allow about 40 seconds for background services to reload. Reconnect `agent-titles` if versions still differ or the MCP transport changed. Reload persistent plugins.
+- **Rollback.** The console keeps the previous working version and attempts to restore it if the new version fails to start. To restore it yourself, select **回退至 v…** (Roll back) under **诊断 → 版本与更新** and confirm. A Git rollback requires an unchanged checkout and moves only the local branch. It never pushes to the remote.
+
+Updates and rollbacks preserve settings and session history in `~/.agent-title-sync/`. Consider backing up `config.json` and `state.sqlite` first. If the data format is incompatible, installation stops. Follow the release notes for migration instructions. Older installations using `state.json` import it into SQLite on first access and keep the original file.
 
 ---
 
@@ -285,10 +292,12 @@ npm test
 node --no-warnings ./bin/agent-title-sync.mjs hooks uninstall all
 ```
 
-To package a source release, replace `vX.Y.Z` with the verified release tag. `git archive` includes only committed files. Extract the ZIP and run `npm test` inside it before uploading the archive to GitHub Releases.
+For maintainers, update the version in `package.json` and add a matching `## vX.Y.Z` section to [RELEASE_NOTES.md](./RELEASE_NOTES.md). Once the release is approved, tag the intended commit and push that tag. The [release workflow](./.github/workflows/release.yml) checks the version and data format, runs tests on Windows, Linux and macOS with Node 22 and 24, then packages and retests the extracted ZIP. It publishes the ZIP with its manifest, a SHA-256 checksum file and release notes.
+
+To verify a local build, substitute the actual release tag and a new output filename. The script packages only committed files and adds the manifest required for online updates.
 
 ```bash
-git archive --format=zip --prefix=agent-title-sync/ --output=../agent-title-sync-vX.Y.Z.zip vX.Y.Z
+node scripts/package-release.mjs --ref vX.Y.Z --output ../agent-title-sync-vX.Y.Z.zip
 ```
 
 ## License

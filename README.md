@@ -12,16 +12,18 @@
 
 **简体中文** | [English](./README.en.md)
 
-**[下载最新正式版](https://github.com/unisong/agent-title-sync/releases/latest)** · [升级说明](#升级与版本检查) · [命令行安装](#命令行安装)
+**[下载最新正式版](https://github.com/unisong/agent-title-sync/releases/latest)** · [更新与回退](#升级与版本检查) · [命令行安装](#命令行安装)
 
 </div>
 
 ## 下载与启动
 
-1. 安装 [Node.js](https://nodejs.org/)（推荐 **24 LTS**）。在[正式版页面](https://github.com/unisong/agent-title-sync/releases/latest)的 **Assets** 下载 `agent-title-sync-vX.Y.Z.zip`，完整解压到固定目录并保留该目录。无需 Git 或 `npm install`。
+1. 安装 [Node.js](https://nodejs.org/)（推荐 **24 LTS**，在线更新至少需要 **22.15.0**）。在[官方 Release](https://github.com/unisong/agent-title-sync/releases/latest) 的 **Assets** 下载 `agent-title-sync-vX.Y.Z.zip`，完整解压到单独的固定目录。无需 Git 或 `npm install`。GitHub 自动生成的 `Source code` 压缩包缺少在线更新所需的清单。
 2. **Windows** 双击 `launch-ui.vbs`。**macOS / Linux** 或 Windows 脚本不可用时，在解压后的 `agent-title-sync` 目录运行 `node --no-warnings ./bin/agent-title-sync.mjs ui`。
 3. 在「设置 → AI 摘要模型」填写 OpenAI 兼容接口地址和模型 ID，保存设置。在「诊断」里为要用的客户端点「挂载 / 修复」。
 4. **Codex 用户**在 CLI 中输入 `/hooks`，核对并信任 Agent Title Sync 的 4 个钩子。管理台显示 **4/4** 后，新建会话发送一条具体任务。进度可以先出现，标题要等模型返回，侧栏刷新时间由客户端决定。
+
+**已安装？** 从 v1.6.0 起，在管理台页眉点「检查更新」。v1.5.4 及更早版本请先[手动升级一次](#升级与版本检查)。
 
 日常自动命名无需一直打开管理台。默认严格保护会保留手动名称和来源不明的标题。要连进度一起保留，在会话行的「更多」里选择「完全锁定」。
 
@@ -77,12 +79,17 @@
 
 ## 升级与版本检查
 
-升级前建议备份 `~/.agent-title-sync/` 下的 `config.json` 和 `state.sqlite`。仍使用 `state.json` 的旧版在首次访问时会把它导入 SQLite，保留原文件。
+**从 v1.5.4 或更早版本升级**时，请先在「诊断 → 高级操作」中退出旧面板。按[下载与启动](#下载与启动)将新版 ZIP 解压到新目录并启动，保留有本地改动的旧目录。Git 用户可在自己的仓库中手动更新到正式版标签。如果 MCP 或常驻插件直接引用旧路径，请更新路径后重新连接或加载。
 
-- **从 v1.5.3 或更早版本升级到 v1.5.4 及以上**，先退出旧管理台，再从新版目录启动一次。使用 MCP 时重新连接 `agent-titles`，使用常驻插件时重新加载插件。如果在 MCP 配置中直接指定了旧目录，也请更新路径。
-- **从 v1.5.4 起**，在同一目录更新源码后，运行中的 MCP 工具和管理台后台同步会每隔约 20 秒检查一次文件。连续两次检测到相同的新版本后尝试切换。更新监听或 MCP 通信代码本身仍需重启相应服务。
-- **「本机版本一致」**表示页面、管理台服务和本机文件一致。看到「页面可刷新」就重新加载浏览器页面。看到「需重启面板」就退出并重新打开管理台。后台同步切换不会替换已打开的页面。
-- **「诊断 → 版本与更新」**中可展开「本机版本详情」查看源码指纹和可用的提交号。只有点击「检查更新」才会查询 GitHub 最新正式版。下载、安装由你决定。
+**从 v1.6.0 起**，先保存设置并等批量任务结束。在本机管理台页眉点「检查更新」，查看摘要或打开「完整更新日志」。确认「立即更新」后，管理台会下载官方 Release ZIP、校验 SHA-256、版本和文件清单，完成切换后自动重启并核对版本。Windows 若提示安装目录被占用，请关闭仍在使用该目录的终端后重试。
+
+- **自动检查默认关闭。** 在「设置 → 更多设置 → 版本更新」开启并保存。打开管理台或刚启用时，首次或距上次检查已满 24 小时才自动查询。发现新版只在页眉提示，安装仍需你确认。
+- **ZIP 安装**只在带有 `.agent-title-release.json` 清单且文件未变动的原目录更新。目录有增删或修改时，请保留原目录，另行解压安装。
+- **Git 安装**只支持跟踪官方 HTTPS 仓库 `origin/main` 的本地 `main` 分支。工作区须干净且能快进到已核实的正式版标签。存在本地改动、额外提交或分叉时，请用 Git 手动处理。
+- **核对结果。** 「本机版本一致」仅表示页面、服务和本机文件一致。到「诊断 → 版本与更新」查看后台同步和 MCP 报告。后台切换约需 40 秒，仍不一致或通信层有更新时，请重新连接 `agent-titles`。常驻插件需重新加载。
+- **回退。** 管理台保留上一个可用版本。新版启动异常时会尝试自动恢复，也可在「诊断 → 版本与更新」选择「回退至 v…」并确认。Git 回退只调整更新后仍未变化的本地分支，不推送远端。
+
+更新和回退保留 `~/.agent-title-sync/` 下的设置与会话历史。建议事先备份 `config.json` 和 `state.sqlite`。数据格式不兼容时，在线安装会停止，请按发布说明手动迁移。仍使用 `state.json` 的旧版首次访问时会将其导入 SQLite，保留原文件。
 
 ---
 
@@ -371,10 +378,12 @@ npm test
 
 使用 Node 内置 `node:test`，零依赖覆盖前缀解析、可见字符与字节上限、全对话弧线抽样、多帧 Zstd 读写、README 配图校验以及临时目录隔离的 8 大 Agent 钩子幂等挂载/卸载测试。
 
-维护者可把下面的 `vX.Y.Z` 换成已验证的发布标签，从该标签打包。`git archive` 只包含提交内的文件。上传到 GitHub Release 前，解压并在包内再运行一次 `npm test`。
+维护者发布时，更新 `package.json` 的版本并在 [RELEASE_NOTES.md](./RELEASE_NOTES.md) 添加对应的 `## vX.Y.Z` 章节。确认发布后，给目标提交打上同版本标签并推送标签。[发布工作流](./.github/workflows/release.yml) 会校验版本和数据格式，在 Windows、Linux、macOS 上分别用 Node 22 和 24 测试，再打包、解压复测并发布带清单的 ZIP、SHA-256 校验文件和更新日志。
+
+本地复核时，把 `vX.Y.Z` 换成实际标签，指定一个新文件名。脚本只打包该提交中的文件，并生成在线更新所需的清单。
 
 ```bash
-git archive --format=zip --prefix=agent-title-sync/ --output=../agent-title-sync-vX.Y.Z.zip vX.Y.Z
+node scripts/package-release.mjs --ref vX.Y.Z --output ../agent-title-sync-vX.Y.Z.zip
 ```
 
 ## License

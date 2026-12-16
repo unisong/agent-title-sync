@@ -101,6 +101,93 @@ test('GitHub release checks compare numeric versions and reject unstable or malf
   await assert.rejects(checkRelease('1.5.9', async () => new Response(null, { status: 403 })), /GitHub 请求受限/);
 });
 
+async function updateApi(route, body, expected = 200, origin = url) {
+  const response = await fetch(url + '/api/update/' + route, {
+    method: body ? 'POST' : 'GET', headers: { Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
+  });
+  const result = await response.json();
+  assert.equal(response.status, expected, result.error);
+  return result;
+}
+
+test('update endpoints require the console origin and reject unconfirmed installation and rollback', async context => {
+  const localFetch = globalThis.fetch;
+  context.mock.method(globalThis, 'fetch', (request, options) => {
+    assert.ok(String(request).startsWith(url + '/'));
+    return localFetch(request, options);
+  });
+  for (const route of ['status', 'health', 'check', 'install', 'rollback']) {
+    const body = ['status', 'health'].includes(route) ? undefined : { automatic: false };
+    await updateApi(route, body, 403, 'https://other.invalid');
+  }
+  await updateApi('check', { automatic: 'false' }, 400);
+  for (const action of ['install', 'rollback']) {
+    await api('update/' + action, { version: '1.6.1' }, 403);
+    assert.match((await updateApi(action, { version: '1.6.1' }, 409)).error, /确认已过期/);
+    assert.match((await updateApi(action, { version: '1.6.1', token: 'invalid' }, 409)).error, /确认已过期/);
+  }
+  const health = await updateApi('health');
+  assert.equal(health.pid, process.pid);
+  assert.equal(health.version, (await api('version')).running.version);
+  assert.equal(health.backgroundReady, true);
+});
+
+test('daily release checks are opt-in, throttle retries for 24 hours and never install automatically', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  const exists = fs.existsSync;
+  const metadata = new Set(['.git', '.agent-title-release.json'].map(name => path.join(config.PROJECT_ROOT, name)));
+  context.mock.method(fs, 'existsSync', file => !metadata.has(file) && exists(file));
+  const localFetch = globalThis.fetch;
+  const requests = [];
+  let offline = false;
+  context.mock.method(globalThis, 'fetch', (request, options) => {
+    if (String(request).startsWith(url + '/')) return localFetch(request, options);
+    requests.push(String(request));
+    if (offline) throw new TypeError('offline');
+    return Response.json({ tag_name: 'v90.0.0', target_commitish: 'a'.repeat(40) });
+  });
+  let now = Date.now();
+  context.mock.method(Date, 'now', () => now);
+  const check = automatic => updateApi('check', { automatic });
+  assert.equal(config.defaultConfig().ui.autoCheckUpdates, false);
+  assert.equal((await updateApi('status')).autoCheckUpdates, false);
+  await api('config', { ui: { autoCheckUpdates: 'true' } }, 500);
+  assert.equal((await check(true)).release, undefined);
+  assert.equal(requests.length, 0);
+  await api('config', { ui: { autoCheckUpdates: true } });
+  assert.equal(config.loadConfig().ui.autoCheckUpdates, true);
+  const first = await check(true);
+  assert.equal(first.release.status, 'update');
+  assert.equal(first.installation.kind, 'unknown');
+  assert.equal(first.release.installable, false);
+  assert.equal(first.autoDue, false);
+  assert.deepEqual(requests, ['https://api.github.com/repos/unisong/agent-title-sync/releases/latest']);
+  now += 86400000 - 1;
+  await check(true);
+  assert.equal(requests.length, 1);
+  now++;
+  offline = true;
+  const failure = await check(true);
+  assert.match(failure.checkError, /无法连接 GitHub/);
+  assert.equal(failure.release, undefined);
+  await check(true);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(await api('ping'), { ok: true, pid: process.pid });
+  offline = false;
+  const manual = await check(false);
+  assert.equal(manual.checkError, '');
+  assert.notEqual(manual.token, first.token);
+  const stale = await updateApi('install', { token: first.token, version: first.release.latest }, 409);
+  assert.match(stale.error, /确认已过期/);
+  await api('config', { ui: { autoCheckUpdates: false } });
+  assert.equal((await check(false)).autoCheckUpdates, false);
+  const final = await updateApi('status');
+  assert.equal(final.progress, null);
+  assert.equal(requests.length, 4);
+});
+
 test('UI idle timeout is configurable, zero disables shutdown, and stale runtime metadata is rejected', async () => {
   const page = await fetch(url, { signal: AbortSignal.timeout(5000) });
   assert.equal(page.status, 200);

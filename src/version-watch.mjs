@@ -1,6 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { appendEventLog } from './config.mjs';
 import { startReconciliation } from './engine.mjs';
+import { reportService } from './service-health.mjs';
 import { readLocalVersion } from './version.mjs';
 
 export function watchLocalVersion(onChange, { intervalMs = 20000, currentVersion } = {}) {
@@ -75,10 +76,11 @@ function prepareWorker(mcp, onExit) {
 }
 
 export function startReloadableService(request, options) {
-  const fingerprint = readLocalVersion()?.fingerprint;
+  const initial = readLocalVersion();
   let stopReconciliation = startReconciliation();
+  const health = reportService(request ? 'mcp' : 'web', initial);
   const local = {
-    fingerprint,
+    fingerprint: initial?.fingerprint,
     request,
     start() { stopReconciliation = startReconciliation(); },
     stop: () => stopReconciliation(),
@@ -91,6 +93,7 @@ export function startReloadableService(request, options) {
       if (current !== next || closed) return;
       current = local;
       local.start();
+      health.update(initial);
       appendEventLog({ event: 'reload', action: 'fallback', ok: false, error: error.message });
     });
     let timeout;
@@ -110,6 +113,7 @@ export function startReloadableService(request, options) {
       await Promise.race([next.start(), deadline]);
       if (current !== previous || closed) return;
       current = next;
+      health.update(loaded);
     } finally {
       clearTimeout(timeout);
       if (current !== next) {
@@ -125,6 +129,7 @@ export function startReloadableService(request, options) {
     async stop() {
       if (closed) return;
       closed = true;
+      health.stop();
       await stopWatching();
       try {
         await current.stop();

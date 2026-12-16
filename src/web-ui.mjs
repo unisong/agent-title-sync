@@ -44,9 +44,13 @@ import { CODEX_DIR } from './adapters/codex.mjs';
 import { settingsForm, settingsStyles, mountSettings, previewStyle } from './web-settings.mjs';
 import { preferenceSummary } from './naming.mjs';
 import { titleDialog, mountTitleDialog } from './web-history.mjs';
+import { updateDialog, updateStyles, mountUpdates } from './web-update.mjs';
 import { openTitlePreviews, previewKey, writable } from './web-previews.mjs';
 import { PACKAGE_VERSION, checkRelease, readCommit, readLocalVersion } from './version.mjs';
 import { startReloadableReconciliation } from './version-watch.mjs';
+import { createUpdateManager } from './update-manager.mjs';
+import { restartConsole } from './update-restart.mjs';
+import { serviceHealth } from './service-health.mjs';
 import { enrichEventLogs } from './log-enrichment.mjs';
 
 function openBrowserUrl(url) {
@@ -404,6 +408,7 @@ const renderPage = pageVersion => `<!doctype html>
     #customFields { grid-template-columns: minmax(0, 1fr); }
   }
   ${settingsStyles}
+  ${updateStyles}
 </style>
 </head>
 <body>
@@ -411,7 +416,9 @@ const renderPage = pageVersion => `<!doctype html>
   <header>
     <div class="brand">
       <h1>Agent Title Sync</h1>
-      <p>${pageVersion.version === 'unknown' ? '版本未知' : 'v' + pageVersion.version} · <span id="versionStatus" role="status">正在核对本机版本…</span></p>
+      <p>${pageVersion.version === 'unknown' ? '版本未知' : 'v' + pageVersion.version} · <span id="versionStatus" role="status">正在核对本机版本…</span>
+        <button id="headerUpdate" type="button" aria-haspopup="dialog">检查更新</button>
+      </p>
     </div>
     <div class="header-actions">
       <span id="globalBadge" class="pill"><span class="dot muted"></span><span>加载中...</span></span>
@@ -540,10 +547,14 @@ const renderPage = pageVersion => `<!doctype html>
         <h2>版本与更新</h2>
         <div class="switch-row">
           <a id="releaseLink" href="https://github.com/unisong/agent-title-sync/releases/latest" target="_blank" rel="noopener noreferrer">下载正式版</a>
-          <button id="releaseCheck" type="button" title="查询 GitHub 最新正式版">检查更新</button>
+          <button id="rollbackOpen" type="button" aria-haspopup="dialog" hidden>回退版本</button>
+          <button id="releaseCheck" type="button" aria-haspopup="dialog" title="查询 GitHub 最新正式版">检查更新</button>
         </div>
       </div>
       <div class="note" id="releaseResult" role="status">尚未检查 GitHub 正式版</div>
+      <div class="note" id="updateHealth"></div>
+      <div class="notice" id="updateNotice" hidden></div>
+      <div class="note" id="updateHistory" hidden></div>
       <details class="note" id="versionDetails"><summary>本机版本详情</summary><div class="results mono" id="buildInfo"></div></details>
     </div>
     <details class="card" ontoggle="if (this.open) loadLogs()"><summary>最近的同步记录</summary><div class="results mono" id="logsContainer"></div></details>
@@ -622,6 +633,7 @@ const renderPage = pageVersion => `<!doctype html>
   </section>
 </div>
 ${titleDialog}
+${updateDialog}
 <dialog id="candidateDialog" aria-labelledby="candidateHeading">
   <h2 id="candidateHeading">采用新标题？</h2>
   <div class="title-comparison"><div class="note">当前标题</div><div class="title-main" id="candidateOriginal"></div></div>
@@ -636,7 +648,7 @@ const ATTENTION_LABELS = ${JSON.stringify(attentionLabels)};
 const STATUS_LABELS = { running:'⏳ 进行中', waiting:'⏸️ 待确认', permission:'🔐 待授权', review:'📋 待验收', done:'✅ 已完成', error:'❌ 异常', interrupted:'⏹️ 已中断', unknown:'⚪ 未知状态', none:'无标记' };
 const get = id => document.getElementById(id);
 const openTitleDialog = (${mountTitleDialog})({ get, esc, api, toast, reload: refreshAfterSessionEdit, rename: promptRename });
-const { loadConfigUI, hasUnsavedSettings } = (${mountSettings})({api, toast, updateGlobalBadge, onSaved() { invalidateTitlePreview(); loadHooks(); }, agents:AGENT_NAMES, presets:${JSON.stringify(PREFIX_PRESETS)}});
+const { loadConfigUI, hasUnsavedSettings } = (${mountSettings})({api, toast, updateGlobalBadge, onSaved() { invalidateTitlePreview(); loadHooks(); refreshUpdateStatus(true); }, agents:AGENT_NAMES, presets:${JSON.stringify(PREFIX_PRESETS)}});
 let pageOffset = 0;
 let requestVersion = 0;
 let attention = '';
@@ -726,7 +738,7 @@ function switchTab(name) {
   const parent = name === 'backfill' ? 'sessions' : name === 'hooks' ? 'config' : name;
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === parent));
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
-  if (name === 'hooks') { checkVersion(); loadHooks(); }
+  if (name === 'hooks') { checkVersion(); loadHooks(); refreshUpdateStatus(); }
   if (name === 'config') loadConfigUI();
   if (name === 'backfill') openBatch();
   if (name === 'sessions') return loadSessions();
@@ -1767,6 +1779,7 @@ async function shutdownPanel() {
 }
 
 const pageVersion = ${JSON.stringify(pageVersion)};
+const { refreshUpdateStatus } = (${mountUpdates})({api, toast, hasUnsavedSettings, pageVersion});
 let versionCheck = 0;
 async function checkVersion() {
   const status = get('versionStatus');
@@ -1789,7 +1802,7 @@ async function checkVersion() {
       } else if (valid(pageVersion)) {
         const matches = same(pageVersion, running);
         message = matches ? '本机版本一致' : '页面可刷新';
-        hint = matches ? '仅核对本机，可在诊断中检查 GitHub 正式版。' : '请用浏览器重新加载本页。';
+        hint = matches ? '仅表示页面、管理台与本机文件一致。点击检查更新可查询 GitHub 正式版。' : '请用浏览器重新加载本页。';
       }
     }
   } catch (error) {
@@ -1806,27 +1819,11 @@ async function checkVersion() {
   status.classList.toggle('notice', message !== '本机版本一致');
 }
 
-get('releaseCheck').onclick = async () => {
-  const button = get('releaseCheck');
-  const result = get('releaseResult');
-  button.disabled = true;
-  result.textContent = '正在检查 GitHub 正式版…';
-  try {
-    const release = await api('/api/version/release', { method: 'POST', signal: AbortSignal.timeout(8000) });
-    const labels = { update: '有可用更新', current: '已是最新版本', ahead: '本机版本较新' };
-    result.textContent = 'GitHub 最新正式版 v' + release.latest + ' · ' + labels[release.status];
-  } catch (error) {
-    result.textContent = '检查失败，' + error.message;
-  } finally {
-    button.disabled = false;
-  }
-};
-
 async function refreshAll() {
   checkVersion();
   loadHooks();
   const active = document.querySelector('.panel.active')?.id.slice(4);
-  if (active === 'hooks') return;
+  if (active === 'hooks') return refreshUpdateStatus();
   if (active === 'config') return loadConfigUI();
   if (active === 'backfill') return openBatch();
   loadSessions();
@@ -1865,18 +1862,19 @@ document.addEventListener('visibilitychange', () => {
 });
 const sessionRefreshTimer = setInterval(refreshSessionsIfIdle, 20000);
 refreshAll();
+refreshUpdateStatus(true);
 </script>
 </body>
 </html>`;
 
-export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs = 60 * 1000 } = {}) {
+export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs = 60 * 1000, restartId, updateRequest } = {}) {
   ensureDataDirs();
   const cfg = loadConfig();
   const host = cfg.ui?.host || '127.0.0.1';
   const desiredPort = Number(port || cfg.ui?.port || 38425);
 
   // Reuse already-running Web UI instance instead of spawning a duplicate server on a random port
-  const existing = await findRunningUi();
+  const existing = restartId ? null : await findRunningUi();
   if (existing && (!port || Number(existing.port) === desiredPort)) {
     if (openBrowser) openBrowserUrl(existing.url);
     return { url: existing.url, port: existing.port, server: null, alreadyRunning: true };
@@ -1911,6 +1909,22 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
   let openingCli = false;
   let cliPid;
   const localConsole = ['127.0.0.1', 'localhost'].includes(host);
+  let writes = 0;
+  let closing = false;
+  const busy = () => closing || writes > 0 || Boolean(updating) || applyingPreviews.size > 0 || openingCli;
+  const updates = createUpdateManager({ running, commit, busy, request: updateRequest,
+    async restart(target, id) {
+      if (!closing) {
+        closing = true;
+        const closed = new Promise(resolve => server.close(resolve));
+        const drain = setTimeout(() => server.closeAllConnections(), 3000);
+        try { await Promise.all([closed, stopBackground()]); }
+        finally { clearTimeout(drain); }
+      }
+      await restartConsole(url, target, id);
+    },
+    finish: () => process.exit(0),
+  });
 
   function setupState() {
     const revision = files => files.map(file => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0).join('/');
@@ -2047,11 +2061,39 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
   server = http.createServer(async (req, res) => {
     const u = new URL(req.url || '/', `http://${host}`);
     const pathname = u.pathname;
-    const automatic = pathname === '/api/codex/setup-state' ||
+    const automatic = pathname === '/api/codex/setup-state' || pathname === '/api/update/status' ||
       (['/api/sessions', '/api/status'].includes(pathname) && u.searchParams.get('auto') === 'true');
     if (!automatic) lastActivity = Date.now();
 
+    let writing = false;
     try {
+      if (pathname.startsWith('/api/update/')) {
+        if (!localConsole || req.headers.host !== new URL(url).host || (req.headers.origin && req.headers.origin !== url) ||
+            (req.method === 'POST' && (req.headers.origin !== url || req.headers['content-type'] !== 'application/json'))) {
+          return sendJson(res, 403, { error: '请从本机管理台操作更新。' });
+        }
+        if (req.method === 'GET' && pathname === '/api/update/health') {
+          return sendJson(res, 200, { pid: process.pid, operation: restartId, version: running.version, commit,
+            backgroundReady: serviceHealth(running).backgroundReady });
+        }
+        if (req.method === 'GET' && pathname === '/api/update/status') return sendJson(res, 200, await updates.status());
+        if (req.method === 'POST' && pathname === '/api/update/check') {
+          const body = await readJsonBody(req);
+          if (typeof body.automatic !== 'boolean') return sendJson(res, 400, { error: '缺少检查方式。' });
+          return sendJson(res, 200, await updates.check(body.automatic));
+        }
+        if (req.method === 'POST' && ['/api/update/install', '/api/update/rollback'].includes(pathname)) {
+          const body = await readJsonBody(req);
+          try { return sendJson(res, 202, await updates.start(pathname.split('/').pop(), body)); }
+          catch (error) { return sendJson(res, 409, { error: error.message }); }
+        }
+        return sendJson(res, 404, { error: 'Not Found' });
+      }
+      if (req.method === 'POST') {
+        if (closing || updates.active()) return sendJson(res, 409, { error: '管理台正在切换版本，请稍后再试。' });
+        writing = true;
+        writes++;
+      }
       if (req.method === 'GET' && pathname === '/') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(html);
@@ -2294,7 +2336,8 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
         return sendJson(res, 200, { logs: enrichEventLogs(readEventLogs(limit), BACKUPS_DIR) });
       }
       if (req.method === 'POST' && pathname === '/api/shutdown') {
-        if (updating || applyingPreviews.size) return sendJson(res, 409, { error: '标题仍在处理中，请完成后再退出' });
+        if (updating || applyingPreviews.size || writes > 1) return sendJson(res, 409, { error: '还有操作在处理中，请完成后再退出。' });
+        closing = true;
         sendJson(res, 200, { ok: true });
         setTimeout(shutdown, 150);
         return;
@@ -2302,12 +2345,14 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
       sendJson(res, 404, { error: 'Not Found' });
     } catch (err) {
       sendJson(res, 500, { error: String(err?.message || err) });
+    } finally {
+      if (writing) writes--;
     }
   });
 
   await new Promise((resolve, reject) => {
     server.once('error', (err) => {
-      if (err.code === 'EADDRINUSE') {
+      if (!restartId && err.code === 'EADDRINUSE') {
         server.listen(0, host, resolve);
       } else {
         reject(err);
@@ -2321,7 +2366,8 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
   let stopping;
   const stopBackground = () => stopping ??= stopReconciliation();
   function shutdown() {
-    if (stopping) return;
+    if (stopping || (updates.active() && !restartId)) return;
+    closing = true;
     setTimeout(() => process.exit(0), 12000).unref();
     const closed = new Promise(resolve => server.close(resolve));
     void Promise.allSettled([stopBackground(), closed]).then(() => process.exit(0));
@@ -2332,7 +2378,7 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
 
   const idleTimer = setInterval(() => {
     const idleMinutes = loadConfig().ui?.idleShutdownMinutes ?? 45;
-    if (idleMinutes > 0 && !updating && !applyingPreviews.size && Date.now() - lastActivity > idleMinutes * 60 * 1000) shutdown();
+    if (idleMinutes > 0 && !busy() && Date.now() - lastActivity > idleMinutes * 60 * 1000) shutdown();
   }, idleCheckIntervalMs);
   idleTimer.unref();
 
