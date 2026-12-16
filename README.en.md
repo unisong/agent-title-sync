@@ -23,7 +23,7 @@
 3. Under **设置 → AI 摘要模型** (Settings → AI summary model), enter an OpenAI-compatible endpoint and model ID. Set the title language and save. Under **诊断** (Diagnostics), select **挂载 / 修复** (Install / Repair) for each client you use.
 4. **For Codex**, type `/hooks` in the CLI. Review and trust the four Agent Title Sync hooks. Once the console shows **4/4**, start a new chat with a specific task. Progress may appear first. The title awaits the model's response, and the client controls when the sidebar refreshes.
 
-**Already installed?** Starting with v1.6.0, select **检查更新** (Check for updates) in the console header. Users on v1.5.4 or earlier need a [one-time manual upgrade](#upgrading-and-checking-for-updates).
+**Already installed?** Starting with the v1.6.1 release, select **检查更新** (Check for updates) in the console header. Users on v1.5.4 or earlier need a [one-time manual upgrade](#upgrading-and-checking-for-updates).
 
 Automatic naming works with the console closed. Strict protection preserves manual names and titles of uncertain origin by default. To freeze progress too, choose **更多 → 完全锁定** (More → Full lock) on the session row.
 
@@ -74,7 +74,7 @@ Choose progress detail under **Settings → Adjust title and progress** (设置 
 
 **Upgrading from v1.5.4 or earlier?** Exit the old console via **诊断 → 高级操作** (Diagnostics → Advanced actions). Follow [Download and start](#download-and-start) to extract and launch the new ZIP in a separate folder. Keep the old folder if it contains local changes. Git users can update their checkout to the release tag manually. If MCP or a persistent plugin points directly to the old folder, update its path and reconnect or reload it.
 
-**On v1.6.0 or later**, save settings and let any batch jobs finish. Select **检查更新** in the local console header and read the summary or open **完整更新日志** (Full release notes). Confirm with **立即更新** (Update now). The console downloads the official Release ZIP, verifies the SHA-256 digest, version and file manifest, then installs, restarts and checks the running version. If Windows reports the folder is in use, close terminals using that folder and retry.
+**On v1.6.1 or later**, save settings and let any batch jobs finish. Select **检查更新** in the local console header and read the summary or open **完整更新日志** (Full release notes). Confirm with **立即更新** (Update now). The console downloads the official Release ZIP, verifies the SHA-256 digest, version and file manifest, then installs, restarts and checks the running version. If Windows reports the folder is in use, close terminals using that folder and retry.
 
 - **Automatic checks are off by default.** Enable and save the option under **设置 → 更多设置 → 版本更新** (Settings → More settings → Version updates). When you open the console or enable the option, the console checks GitHub only if this is the first check or the last one was at least 24 hours ago. The header shows available updates. Installation always requires your confirmation.
 - **ZIP installations** update in place only when the original folder contains `.agent-title-release.json` and its files are unchanged. If files were added, removed or edited, keep the folder and extract the new release separately.

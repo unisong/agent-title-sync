@@ -37,7 +37,9 @@ export async function inspectGit(root) {
       return blocked('关联工作树或子模块请用 Git 手动更新。');
     }
     const [folder, commit] = (await git(root, ['rev-parse', '--show-toplevel', '--verify', 'HEAD'])).split(/\r?\n/);
-    if (!commitId.test(commit) || path.relative(path.resolve(root), folder)) return blocked('未识别安装仓库根目录。');
+    if (!commitId.test(commit) || !path.isAbsolute(folder) || path.relative(fs.realpathSync.native(root), fs.realpathSync.native(folder))) {
+      return blocked('未识别安装仓库根目录。');
+    }
     info.commit = commit;
     const pending = ['index.lock', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'BISECT_START',
       'rebase-merge', 'rebase-apply', 'sequencer', 'info/grafts'];

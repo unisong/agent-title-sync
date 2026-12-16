@@ -31,7 +31,7 @@ function fixture(context) {
     return git(['hash-object', '-w', '-t', 'commit', '--stdin'], 'tree ' + tree + '\n' + parents + 'author ' + identity + '\ncommitter ' + identity + '\n\n' + version + '\n');
   };
   write('.git/HEAD', 'ref: refs/heads/main\n');
-  write('.git/config', '[core]\n  autocrlf = false\n[remote "origin"]\n  url = https://github.com/unisong/agent-title-sync.git\n' +
+  write('.git/config', '[core]\n  repositoryformatversion = 0\n  autocrlf = false\n[remote "origin"]\n  url = https://github.com/unisong/agent-title-sync.git\n' +
     '  fetch = +refs/heads/*:refs/remotes/origin/*\n[branch "main"]\n  remote = origin\n  merge = refs/heads/main\n');
   for (const directory of ['objects', 'refs']) fs.mkdirSync(path.join(root, '.git', directory));
   write('.gitignore', 'notes.local\n');
@@ -66,6 +66,9 @@ gitTest('Git only updates to the checked release and rolls back a clean, unchang
 
 gitTest('Git refuses forks, private changes and rollback after an edit', async context => {
   const { root, from, to, git, write } = fixture(context);
+  git(['config', 'core.worktree', path.dirname(root)]);
+  assert.match((await inspectGit(root)).reason, /仓库根目录/);
+  git(['config', '--unset', 'core.worktree']);
   write('.git/refs/remotes/origin/main', from + '\n');
   await assert.rejects(switchGit(root, from, to), /不一致/);
   write('.git/refs/remotes/origin/main', to + '\n');
