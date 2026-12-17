@@ -81,6 +81,45 @@ export const STYLE_OPTIONS = {
   protectionMode: ['strict', 'smart', 'status-only', 'manual'],
 };
 
+export const PROVIDER_PRESETS = Object.freeze({
+  nebius: Object.freeze({
+    id: 'nebius',
+    label: 'Nebius Token Factory',
+    baseUrl: 'https://api.tokenfactory.nebius.com/v1',
+    model: 'meta-llama/Meta-Llama-3.3-70B-Instruct',
+    envKey: 'NEBIUS_API_KEY',
+  }),
+  ollama: Object.freeze({
+    id: 'ollama',
+    label: 'Ollama (Local)',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    model: 'qwen2.5:3b',
+    envKey: '',
+  }),
+  deepseek: Object.freeze({
+    id: 'deepseek',
+    label: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+    envKey: 'DEEPSEEK_API_KEY',
+  }),
+  openrouter: Object.freeze({
+    id: 'openrouter',
+    label: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'qwen/qwen-2.5-72b-instruct',
+    envKey: 'OPENROUTER_API_KEY',
+  }),
+});
+
+export function resolveProviderPreset(name) {
+  const key = String(name || '').trim().toLowerCase();
+  if (!Object.hasOwn(PROVIDER_PRESETS, key)) {
+    throw new Error(`无效的接口预设 "${name}"，可选: ${Object.keys(PROVIDER_PRESETS).join(', ')}`);
+  }
+  return PROVIDER_PRESETS[key];
+}
+
 export function forAgent(config, agent) {
   const options = config.agents?.[agent] || {};
   const merged = { ...config };

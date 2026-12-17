@@ -1,4 +1,4 @@
-import { forAgent, validateProjectAliases, DEFAULT_TITLE_CHARS, MIN_TITLE_CHARS, MAX_TITLE_CHARS, DSH_TITLE_BYTES } from './config.mjs';
+import { forAgent, validateProjectAliases, DEFAULT_TITLE_CHARS, MIN_TITLE_CHARS, MAX_TITLE_CHARS, DSH_TITLE_BYTES, PROVIDER_PRESETS } from './config.mjs';
 import { resolveKeywordSeparator } from './keyword-separators.mjs';
 import { composeTitle, runningTitle } from './title-utils.mjs';
 import { generatedDisplay } from './naming.mjs';
@@ -73,6 +73,7 @@ export const settingsStyles = `
   #tab-config #settingsForm .model-browser { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 8px; }
   #tab-config #settingsForm .model-browser input { min-width: 0; }
   #tab-config #settingsForm .model-browser select { grid-column: 1 / -1; width: 100%; min-height: 128px; }
+  #tab-config #settingsForm .provider-presets { display: flex; flex-wrap: wrap; gap: 6px; }
   @media (max-width: 900px) {
     #tab-config #settingsForm .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
     #tab-config #settingsForm .preview-pane { position: static; }
@@ -151,7 +152,16 @@ export const settingsForm = `
               <option value="zh-CN">简体中文</option><option value="ja">日本語</option>
               <option value="ko">한국어</option><option value="en">English</option>
             </select></div>
+            <div class="form-row"><label>快捷预设</label>
+              <div class="provider-presets" id="providerPresets" role="group" aria-label="接口快捷预设">
+                <button type="button" class="sm" data-provider-preset="nebius" data-provider-url="${PROVIDER_PRESETS.nebius.baseUrl}" data-provider-model="${PROVIDER_PRESETS.nebius.model}" data-provider-label="Nebius Token Factory">Nebius Open Models</button>
+                <button type="button" class="sm" data-provider-preset="ollama" data-provider-url="${PROVIDER_PRESETS.ollama.baseUrl}" data-provider-model="${PROVIDER_PRESETS.ollama.model}" data-provider-label="Ollama (Local)">Ollama 本地</button>
+                <button type="button" class="sm" data-provider-preset="deepseek" data-provider-url="${PROVIDER_PRESETS.deepseek.baseUrl}" data-provider-model="${PROVIDER_PRESETS.deepseek.model}" data-provider-label="DeepSeek">DeepSeek</button>
+                <button type="button" class="sm" data-provider-preset="openrouter" data-provider-url="${PROVIDER_PRESETS.openrouter.baseUrl}" data-provider-model="${PROVIDER_PRESETS.openrouter.model}" data-provider-label="OpenRouter">OpenRouter</button>
+              </div>
+            </div>
             <div class="form-row"><label for="cfgBaseUrl">接口地址</label><input type="text" id="cfgBaseUrl" placeholder="http://127.0.0.1:11434/v1" /></div>
+            <div class="form-row"><label for="cfgApiKey">API 密钥（可选）</label><input type="password" id="cfgApiKey" autocomplete="off" placeholder="留空则保持已保存密钥或使用环境变量" /></div>
             <div class="form-row"><label for="modelSearch">可用模型</label>
               <div class="model-browser">
                 <input type="search" id="modelSearch" aria-label="搜索可用模型" placeholder="按名称或 ID 搜索" autocomplete="off" />
@@ -615,6 +625,7 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
     get('cfgLlmEnabled').checked = draft.llm.enabled;
     get('cfgLanguage').value = draft.llm.language;
     get('cfgBaseUrl').value = draft.llm.baseUrl;
+    get('cfgApiKey').value = '';
     get('cfgModel').value = draft.llm.model;
     get('testModelResult').textContent = '';
     renderAvailableModels();
@@ -650,6 +661,18 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
       setDirty(true);
       renderScope();
       toast(`已选择「${presetLabels[button.dataset.titlePreset]}」，保存后生效。`);
+    });
+  });
+
+  document.querySelectorAll('[data-provider-preset]').forEach(button => {
+    button.addEventListener('click', () => {
+      get('cfgBaseUrl').value = button.dataset.providerUrl || '';
+      get('cfgModel').value = button.dataset.providerModel || '';
+      get('testModelResult').textContent = '';
+      otherChanges = true;
+      setDirty(true);
+      updateModelControls();
+      toast(`已填入 ${button.dataset.providerLabel || button.dataset.providerPreset} 预设，保存设置后生效。`);
     });
   });
 
@@ -745,6 +768,10 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
       draft.llm.maxTitleChars = input.valueAsNumber;
       return preview();
     }
+    if (input.id === 'cfgApiKey') {
+      otherChanges = true;
+      return setDirty(true);
+    }
     otherChanges = true;
     if (input.id === 'cfgLearnPreferences') {
       draft.learnPreferences = input.checked;
@@ -783,6 +810,8 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
     if (!turns.every(turn => Number.isInteger(turn) && turn > 0)) return toast('请用逗号分隔正整数轮次，例如 1, 3。');
     const llm = { ...draft.llm, baseUrl: get('cfgBaseUrl').value.trim() || draft.llm.baseUrl, model: get('cfgModel').value.trim() || draft.llm.model,
       retitleOnTurns: turns, customInstruction: get('cfgCustomInstr').value.trim() };
+    const nextApiKey = get('cfgApiKey').value.trim();
+    if (nextApiKey) llm.apiKey = nextApiKey;
     if (llm.enabled && (!get('cfgBaseUrl').value.trim() || !get('cfgModel').value.trim())) return toast('启用 AI 摘要时，请填写接口地址与模型名称。');
     const patch = { enabled: draft.enabled, agents: draft.agents, llm, prefixes: draft.prefixes, stallMinutes: stallMinutes.valueAsNumber,
       ui: { ...draft.ui, idleShutdownMinutes: uiIdleMinutes.valueAsNumber, autoCheckUpdates: autoCheckUpdates.checked },

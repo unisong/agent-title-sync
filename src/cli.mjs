@@ -3,6 +3,8 @@ import {
   MIN_TITLE_CHARS,
   MAX_TITLE_CHARS,
   AGENT_LABELS,
+  PROVIDER_PRESETS,
+  resolveProviderPreset,
   loadConfig,
   publicConfig,
   updateConfig,
@@ -108,8 +110,16 @@ async function runInit(flags) {
 
   const patch = {};
   const llmPatch = {};
+  if (flags.preset) {
+    const preset = resolveProviderPreset(flags.preset);
+    llmPatch.baseUrl = preset.baseUrl;
+    llmPatch.model = preset.model;
+    if (!flags['api-key'] && preset.envKey && process.env[preset.envKey]) {
+      llmPatch.apiKey = process.env[preset.envKey];
+    }
+  }
   if (flags['base-url']) llmPatch.baseUrl = flags['base-url'];
-  else if (!loadConfig().llm?.baseUrl && gateways.length > 0) llmPatch.baseUrl = gateways[0].baseUrl;
+  else if (!llmPatch.baseUrl && !loadConfig().llm?.baseUrl && gateways.length > 0) llmPatch.baseUrl = gateways[0].baseUrl;
   if (flags.model) llmPatch.model = flags.model;
   if (flags['api-key']) llmPatch.apiKey = flags['api-key'];
   if (flags.lang) llmPatch.language = flags.lang;
@@ -337,8 +347,14 @@ async function main() {
     if (flags.agent && !SUPPORTED_AGENTS.includes(flags.agent)) throw new Error('无效的 Agent');
     const patch = {};
     const llmPatch = {};
+    if (flags.preset) {
+      const preset = resolveProviderPreset(flags.preset);
+      llmPatch.baseUrl = preset.baseUrl;
+      llmPatch.model = preset.model;
+    }
     if (flags.model) llmPatch.model = flags.model;
     if (flags['base-url']) llmPatch.baseUrl = flags['base-url'];
+    if (flags['api-key'] !== undefined) llmPatch.apiKey = flags['api-key'] === true ? '' : String(flags['api-key']);
     if (flags.lang) llmPatch.language = flags.lang;
     if (flags['max-title-chars'] !== undefined) llmPatch.maxTitleChars = Number(flags['max-title-chars']);
     if (flags['stall-minutes'] !== undefined) patch.stallMinutes = Number(flags['stall-minutes']);
@@ -366,7 +382,7 @@ async function main() {
 内置支持 Agent (${SUPPORTED_AGENTS.length}): ${SUPPORTED_AGENTS.map((a) => `${a} (${AGENT_LABELS[a]})`).join(', ')}
 
 用法:
-  init [--base-url URL] [--model ID] [--lang zh-CN|ja|ko|en] [--install-hooks]
+  init [--preset ${Object.keys(PROVIDER_PRESETS).join('|')}] [--base-url URL] [--model ID] [--api-key KEY] [--lang zh-CN|ja|ko|en] [--install-hooks]
                                             探测本地网关与已装 Agent 并输出 MCP 配置
   status [--test-llm]                       查看全局状态、各 Agent 钩子健康度与连通性
   test-llm                                  测试摘要模型连通性与防跑偏效果
@@ -382,7 +398,7 @@ async function main() {
                                             默认预览，--outdated-only 仅更新旧版标题，--apply 写回前保存快照
   backfill --outdated-only --scan-only      只读扫描，不调用模型。--limit 0 扫描全部
   restore <snapshot.json>                   从快照一键还原历史旧标题
-  config [--base-url URL] [--model ID] [--lang zh-CN] [--max-title-chars ${MIN_TITLE_CHARS}..${MAX_TITLE_CHARS}]
+  config [--preset ${Object.keys(PROVIDER_PRESETS).join('|')}] [--base-url URL] [--model ID] [--api-key KEY] [--lang zh-CN] [--max-title-chars ${MIN_TITLE_CHARS}..${MAX_TITLE_CHARS}]
   config [--agent <ag>] [--length short|standard|detailed] [--title-style topic|action|question|result|natural|keywords|project]
          [--style emoji|plain|bracket|focus|off|custom] [--position prefix|suffix] [--protection strict|smart|status-only|manual]
          [--progress-mode basic|stage|detailed] [--stall-minutes 0|5..1440]

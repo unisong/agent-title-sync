@@ -42,6 +42,7 @@ import { listProviderModels, testLlmConnection } from './llm.mjs';
 import { pingEndpoint as pingAgy } from './adapters/antigravity.mjs';
 import { CODEX_DIR } from './adapters/codex.mjs';
 import { settingsForm, settingsStyles, mountSettings, previewStyle } from './web-settings.mjs';
+import { mountWebI18n } from './web-i18n.mjs';
 import { preferenceSummary } from './naming.mjs';
 import { titleDialog, mountTitleDialog } from './web-history.mjs';
 import { updateDialog, updateStyles, mountUpdates } from './web-update.mjs';
@@ -424,6 +425,7 @@ const renderPage = pageVersion => `<!doctype html>
       <span id="globalBadge" class="pill"><span class="dot muted"></span><span>加载中...</span></span>
       <button onclick="refreshAll()">刷新</button>
       <button onclick="switchTab('hooks')">诊断</button>
+      <button id="langToggle" type="button" title="Switch language / 切换语言">EN</button>
       <a href="https://github.com/unisong/agent-title-sync" target="_blank" rel="noopener noreferrer" title="在新标签页打开 unisong/agent-title-sync">GitHub 仓库 <span aria-hidden="true">↗</span></a>
     </div>
   </header>
@@ -1863,6 +1865,7 @@ document.addEventListener('visibilitychange', () => {
 const sessionRefreshTimer = setInterval(refreshSessionsIfIdle, 20000);
 refreshAll();
 refreshUpdateStatus(true);
+(${mountWebI18n})();
 </script>
 </body>
 </html>`;

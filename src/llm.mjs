@@ -258,6 +258,22 @@ function parseJsonResponse(choice, widths, structured, nameOnly, keywordSeparato
   return { keepTitle, titles, state };
 }
 
+function resolveApiKey(llmCfg, baseUrl) {
+  if (llmCfg?.apiKey) return llmCfg.apiKey;
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    if (host === 'tokenfactory.nebius.com' || host.endsWith('.tokenfactory.nebius.com') ||
+        host === 'studio.nebius.com' || host.endsWith('.studio.nebius.com')) {
+      return process.env.NEBIUS_API_KEY || '';
+    }
+    if (host === 'api.deepseek.com') return process.env.DEEPSEEK_API_KEY || '';
+    if (host === 'openrouter.ai') return process.env.OPENROUTER_API_KEY || '';
+  } catch {
+    // ignore malformed baseUrl
+  }
+  return '';
+}
+
 export async function summarizeTitleAndState(context, config) {
   const llmCfg = config?.llm || {};
   const language = llmCfg.language || 'zh-CN';
@@ -313,7 +329,8 @@ export async function summarizeTitleAndState(context, config) {
   });
 
   const headers = { 'Content-Type': 'application/json' };
-  if (llmCfg.apiKey) headers.Authorization = `Bearer ${llmCfg.apiKey}`;
+  const apiKey = resolveApiKey(llmCfg, baseUrl);
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
   const body = {
     model,
@@ -385,7 +402,8 @@ export async function summarizeTitleAndState(context, config) {
 export async function listProviderModels({ llm }) {
   const endpoint = new URL(`${llm.baseUrl.trim().replace(/\/+$/, '')}/models`);
   const headers = { Accept: 'application/json' };
-  if (llm.apiKey) headers.Authorization = `Bearer ${llm.apiKey}`;
+  const apiKey = resolveApiKey(llm, endpoint.href);
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   const signal = AbortSignal.timeout(25000);
   const models = new Map();
   const cursors = new Set();

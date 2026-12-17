@@ -4,7 +4,7 @@
 
 **用你的语言为 Codex、Claude Code、Antigravity 等客户端的会话命名，在标题里查看任务进度。**
 
-[![Node.js >= 22.5](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Node.js >= 22.15](https://img.shields.io/badge/Node.js-%3E%3D22.15-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-0ea5e9)](#核心特性)
 [![Agents 8+ Built-in](https://img.shields.io/badge/Agents-8%2B%20Built--in%20%7C%2015%2B%20Compatible-8b5cf6)](#支持的主流-agent-矩阵)
 [![MCP Ready](https://img.shields.io/badge/MCP-9%20Tools-10b981)](#方式二mcp-工具与-magpie-统一接入)
@@ -12,7 +12,7 @@
 
 **简体中文** | [English](./README.en.md)
 
-**[下载最新正式版](https://github.com/unisong/agent-title-sync/releases/latest)** · [更新与回退](#升级与版本检查) · [命令行安装](#命令行安装)
+**[在线交互体验](https://unisong.github.io/agent-title-sync/)** · **[下载最新正式版](https://github.com/unisong/agent-title-sync/releases/latest)** · [更新与回退](#升级与版本检查) · [命令行安装](#命令行安装)
 
 </div>
 
@@ -20,7 +20,7 @@
 
 1. 安装 [Node.js](https://nodejs.org/)（推荐 **24 LTS**，在线更新至少需要 **22.15.0**）。在[官方 Release](https://github.com/unisong/agent-title-sync/releases/latest) 的 **Assets** 下载 `agent-title-sync-vX.Y.Z.zip`，完整解压到单独的固定目录。无需 Git 或 `npm install`。GitHub 自动生成的 `Source code` 压缩包缺少在线更新所需的清单。
 2. **Windows** 双击 `launch-ui.vbs`。**macOS / Linux** 或 Windows 脚本不可用时，在解压后的 `agent-title-sync` 目录运行 `node --no-warnings ./bin/agent-title-sync.mjs ui`。
-3. 在「设置 → AI 摘要模型」填写 OpenAI 兼容接口地址和模型 ID，保存设置。在「诊断」里为要用的客户端点「挂载 / 修复」。
+3. 在「设置 → AI 摘要模型」可直接点选 **Nebius Open Models / Ollama 本地 / DeepSeek / OpenRouter** 快捷预设，或手动填写 OpenAI 兼容接口地址、可选 API 密钥与模型 ID，保存设置。管理台页眉右上角支持一键切换 **`EN / 中文`** 界面语言。在「诊断」里为要用的客户端点「挂载 / 修复」。
 4. **Codex 用户**在 CLI 中输入 `/hooks`，核对并信任 Agent Title Sync 的 4 个钩子。管理台显示 **4/4** 后，新建会话发送一条具体任务。进度可以先出现，标题要等模型返回，侧栏刷新时间由客户端决定。
 
 **已安装？** 从正式版 v1.6.1 起，在管理台页眉点「检查更新」。v1.5.4 及更早版本请先[手动升级一次](#升级与版本检查)。
@@ -104,7 +104,7 @@
 - **进度可放在标题前或后**。默认用 `⏳` 进行中、`⏸️` 等回复、`🔐` 待授权、`📋` 待验收、`✅` 已完成、`❌` 异常、`⏹️` 已中断、`⚪` 未知。实际可识别的状态取决于客户端事件和回复内容。
 - **标题和进度分别更新**。摘要模型参考开篇诉求、中间轮次抽样和最新输入。对临时追问，模型可返回 `keepTitle` 保留原主线。默认在第 1、3 轮尝试生成标题，开场寒暄会推迟到首个实际任务。
 - **手动改名保护**。默认开启严格保护。工具写入前会核对现名和上次写入记录，保留外部改名或来源不明的正文。客户端没有提供来源时，也可能保护其自动生成的名称。
-- **零第三方依赖、跨平台运行**：纯 Node.js（`>= 22.5`）标准库构建（内置 `node:sqlite` + 原生 `zlib.zstd` + `fetch` + `http`），支持 **Windows / macOS / Linux**，无需编译 C++ 扩展。
+- **零第三方依赖、跨平台运行**：纯 Node.js（`>= 22.15`）标准库构建（内置 `node:sqlite` + 原生 `zlib.zstd` + `fetch` + `http`），支持 **Windows / macOS / Linux**，无需编译 C++ 扩展。
 - **按标记安装钩子**。安装器管理 `agent-title-sync` 条目，保留其他钩子，已有配置的备份位于 `~/.agent-title-sync/backups/`。
 - **历史会话批量修复**。预览后选择要写入的会话，写入前保存标题快照，撤销时跳过后来有改动的会话。
 - **多语言标题可切换**：支持 `zh-CN`（默认简体中文）、`ja`（日本語）、`ko`（한국어）、`en`（English）。
@@ -172,6 +172,9 @@ node --no-warnings ./bin/agent-title-sync.mjs init \
   --api-key sk-your-key \
   --lang zh-CN \
   --install-hooks
+# 示例 C：使用一键预设接入 Nebius Token Factory 开源模型（支持 nebius / ollama / deepseek / openrouter）
+export NEBIUS_API_KEY="your-key"
+node --no-warnings ./bin/agent-title-sync.mjs init --preset nebius --lang zh-CN --install-hooks
 ```
 
 > 配置保存在 `~/.agent-title-sync/config.json`。后续钩子读取已保存规则。下文的 `agent-title-sync` 是 `node --no-warnings ./bin/agent-title-sync.mjs` 的简写。
@@ -385,6 +388,10 @@ npm test
 ```bash
 node scripts/package-release.mjs --ref vX.Y.Z --output ../agent-title-sync-vX.Y.Z.zip
 ```
+
+## 社区友链
+
+- [LINUX DO](https://linux.do/) — 新的理想型社区
 
 ## License
 

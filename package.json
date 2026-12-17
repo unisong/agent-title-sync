@@ -1,6 +1,6 @@
 {
   "name": "agent-title-sync",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "titleSyncDataVersion": 2,
   "description": "Unified native-language session titles & live lifecycle status (⏳/⏸️/✅/❌) across Claude Code, OpenAI Codex, Antigravity, OpenCode, Cursor, Gemini CLI, DeepSeek Harness & WorkBuddy — Hooks + MCP + On-Demand Web Console.",
   "type": "module",
@@ -32,7 +32,7 @@
     "type": "git",
     "url": "https://github.com/unisong/agent-title-sync.git"
   },
-  "homepage": "https://github.com/unisong/agent-title-sync#readme",
+  "homepage": "https://unisong.github.io/agent-title-sync/",
   "bugs": {
     "url": "https://github.com/unisong/agent-title-sync/issues"
   },
@@ -48,6 +48,6 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.15.0"
   }
 }

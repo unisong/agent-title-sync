@@ -1,0 +1,150 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import { execFileSync } from 'node:child_process';
+
+const temporary = fs.realpathSync(os.tmpdir());
+const home = fs.mkdtempSync(path.join(temporary, 'ats-pi-'));
+const previous = {
+  HOME: process.env.HOME,
+  USERPROFILE: process.env.USERPROFILE,
+  CODEX_HOME: process.env.CODEX_HOME,
+  NEBIUS_API_KEY: process.env.NEBIUS_API_KEY,
+};
+Object.assign(process.env, { HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex') });
+delete process.env.NEBIUS_API_KEY;
+
+const config = await import('../src/config.mjs');
+const { summarizeTitleAndState } = await import('../src/llm.mjs');
+const { startWebUi } = await import('../src/web-ui.mjs');
+const { mountWebI18n } = await import('../src/web-i18n.mjs');
+config.saveConfig({ ui: { idleShutdownMinutes: 0 }, agents: { codex: { reconcile: false } } });
+const { url, server } = await startWebUi({ port: '0', openBrowser: false, idleCheckIntervalMs: 10 });
+
+test.after(async () => {
+  await new Promise(resolve => server.close(resolve));
+  for (const [key, value] of Object.entries(previous)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('PROVIDER_PRESETS and resolveProviderPreset cover nebius, ollama, deepseek and openrouter', () => {
+  for (const key of ['nebius', 'ollama', 'deepseek', 'openrouter']) {
+    const preset = config.resolveProviderPreset(key.toUpperCase());
+    assert.equal(preset.id, key);
+    assert.ok(preset.baseUrl.startsWith('http'));
+    assert.ok(preset.model.length > 0);
+  }
+  assert.equal(config.PROVIDER_PRESETS.nebius.baseUrl, 'https://api.tokenfactory.nebius.com/v1');
+  assert.throws(() => config.resolveProviderPreset('unknown-provider'), /无效的接口预设/);
+});
+
+test('llm.mjs falls back to NEBIUS_API_KEY only for Nebius endpoints and ignores unrelated hosts', async context => {
+  process.env.NEBIUS_API_KEY = 'nebius-env-secret';
+  context.after(() => { delete process.env.NEBIUS_API_KEY; });
+  const seen = [];
+  const originalFetch = globalThis.fetch;
+  context.mock.method(globalThis, 'fetch', async (request, options) => {
+    const target = String(request);
+    if (target.startsWith(url + '/')) return originalFetch(request, options);
+    seen.push({ target, auth: options.headers.Authorization || '' });
+    return Response.json({
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            keepTitle: false,
+            state: 'done',
+            titles: { short: '修复测试', standard: '修复连接池测试', detailed: '修复连接池超时测试' },
+          }),
+        },
+      }],
+    });
+  });
+
+  await summarizeTitleAndState(
+    { userMessages: ['修复连接池测试'], assistantMessage: '已完成。' },
+    { llm: { enabled: true, baseUrl: 'https://api.tokenfactory.nebius.com/v1', model: 'meta-llama/Meta-Llama-3.3-70B-Instruct', apiKey: '' } },
+  );
+  await summarizeTitleAndState(
+    { userMessages: ['修复连接池测试'], assistantMessage: '已完成。' },
+    { llm: { enabled: true, baseUrl: 'https://mock.invalid/v1', model: 'mock', apiKey: '' } },
+  );
+
+  assert.equal(seen[0].auth, 'Bearer nebius-env-secret');
+  assert.equal(seen[1].auth, '');
+});
+
+test('CLI config --preset nebius and --api-key update isolated config without leaking apiKey', () => {
+  const cliHome = fs.mkdtempSync(path.join(temporary, 'ats-cli-'));
+  try {
+    const env = { ...process.env, HOME: cliHome, USERPROFILE: cliHome };
+    const out = execFileSync(
+      process.execPath,
+      ['--no-warnings', path.join(config.PROJECT_ROOT, 'bin', 'agent-title-sync.mjs'), 'config', '--preset', 'nebius', '--api-key', 'cli-secret-123'],
+      { env, encoding: 'utf8' },
+    );
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.llm.baseUrl, config.PROVIDER_PRESETS.nebius.baseUrl);
+    assert.equal(parsed.llm.model, config.PROVIDER_PRESETS.nebius.model);
+    assert.equal(Object.hasOwn(parsed.llm, 'apiKey'), false);
+    const stored = JSON.parse(fs.readFileSync(path.join(cliHome, '.agent-title-sync', 'config.json'), 'utf8'));
+    assert.equal(stored.llm.apiKey, 'cli-secret-123');
+  } finally {
+    fs.rmSync(cliHome, { recursive: true, force: true });
+  }
+});
+
+test('Web UI exposes unique #langToggle, #cfgApiKey, #providerPresets and preserves write-only apiKey', async () => {
+  const html = await (await fetch(url, { signal: AbortSignal.timeout(5000) })).text();
+  const ids = [...html.split('<script>')[0].matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(ids.filter((id, i) => ids.indexOf(id) !== i), []);
+  for (const required of ['langToggle', 'cfgApiKey', 'providerPresets']) {
+    assert.ok(ids.includes(required), `Missing required id="${required}"`);
+  }
+  assert.equal(html.match(/<script>/g)?.length, 1);
+  assert.doesNotThrow(() => new vm.Script(html.match(/<script>([\s\S]+?)<\/script>/)[1]));
+  assert.doesNotThrow(() => new vm.Script(`(${mountWebI18n})`));
+
+  const setResp = await (await fetch(url + '/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ llm: { apiKey: 'web-secret-xyz' } }),
+    signal: AbortSignal.timeout(5000),
+  })).json();
+  assert.equal(Object.hasOwn(setResp.config.llm, 'apiKey'), false);
+  assert.equal(config.loadConfig().llm.apiKey, 'web-secret-xyz');
+
+  const keepResp = await (await fetch(url + '/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ llm: { language: 'en' } }),
+    signal: AbortSignal.timeout(5000),
+  })).json();
+  assert.equal(keepResp.config.llm.language, 'en');
+  assert.equal(Object.hasOwn(keepResp.config.llm, 'apiKey'), false);
+  assert.equal(config.loadConfig().llm.apiKey, 'web-secret-xyz');
+});
+
+test('site/ live playground assets exist, parse cleanly as ES modules, and satisfy archive path rules', async () => {
+  const siteDir = path.join(config.PROJECT_ROOT, 'site');
+  const expected = ['index.html', 'styles.css', 'app.mjs', 'scenarios.mjs'];
+  for (const file of expected) {
+    assert.ok(fs.existsSync(path.join(siteDir, file)), `Missing site/${file}`);
+  }
+  const files = fs.readdirSync(siteDir);
+  assert.ok(files.length > 0);
+  for (const name of files) {
+    const rel = `site/${name}`;
+    assert.ok(rel.length <= 240 && /^[A-Za-z0-9_.-]+$/.test(name) && !name.endsWith('.'), `Invalid archive path ${rel}`);
+  }
+  const scenarios = await import('../site/scenarios.mjs');
+  assert.equal(scenarios.HERO_SESSIONS.length, 8);
+  assert.equal(scenarios.SCENARIOS.length, 4);
+  assert.equal(scenarios.PROVIDER_CONFIGS.nebius.baseUrl, 'https://api.tokenfactory.nebius.com/v1');
+  await import('../site/app.mjs');
+});

@@ -4,7 +4,7 @@
 
 **Name sessions in your language and see task progress in the titles of Codex, Claude Code, Antigravity and other coding agents.**
 
-[![Node.js >= 22.5](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Node.js >= 22.15](https://img.shields.io/badge/Node.js-%3E%3D22.15-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-0ea5e9)](#key-features)
 [![Agents 8+ Built-in](https://img.shields.io/badge/Agents-8%2B%20Built--in%20%7C%2015%2B%20Compatible-8b5cf6)](#supported-agents-matrix)
 [![MCP Ready](https://img.shields.io/badge/MCP-9%20Tools-10b981)](#mcp-integration-9-tools)
@@ -12,7 +12,7 @@
 
 [简体中文](./README.md) | **English**
 
-**[Download the latest release](https://github.com/unisong/agent-title-sync/releases/latest)** · [Updates and rollback](#upgrading-and-checking-for-updates) · [CLI setup](#cli-setup)
+**[Live Playground](https://unisong.github.io/agent-title-sync/)** · **[Download the latest release](https://github.com/unisong/agent-title-sync/releases/latest)** · [Updates and rollback](#upgrading-and-checking-for-updates) · [CLI setup](#cli-setup)
 
 </div>
 
@@ -20,7 +20,7 @@
 
 1. Install [Node.js](https://nodejs.org/). We recommend **24 LTS**. In-app updates require **22.15.0** or later. Under **Assets** on the [official release page](https://github.com/unisong/agent-title-sync/releases/latest), download `agent-title-sync-vX.Y.Z.zip`. Extract the entire ZIP to its own permanent folder. No Git or `npm install` required. GitHub's automatic `Source code` archives lack the manifest needed for in-app updates.
 2. On **Windows**, double-click `launch-ui.vbs`. On **macOS or Linux**, or if Windows scripting is unavailable, run `node --no-warnings ./bin/agent-title-sync.mjs ui` in the extracted `agent-title-sync` directory.
-3. Under **设置 → AI 摘要模型** (Settings → AI summary model), enter an OpenAI-compatible endpoint and model ID. Set the title language and save. Under **诊断** (Diagnostics), select **挂载 / 修复** (Install / Repair) for each client you use.
+3. Click **`EN`** in the console header (or open `/?lang=en`) to switch the UI between English and Chinese (auto-detected from browser locale). Under **Settings → AI Summary Model**, pick a one-click preset (**Nebius Open Models**, **Ollama**, **DeepSeek**, or **OpenRouter**) or enter any OpenAI-compatible Base URL, optional API key, and model ID. Under **Diagnostics**, select **Install / Repair** for each client you use.
 4. **For Codex**, type `/hooks` in the CLI. Review and trust the four Agent Title Sync hooks. Once the console shows **4/4**, start a new chat with a specific task. Progress may appear first. The title awaits the model's response, and the client controls when the sidebar refreshes.
 
 **Already installed?** Starting with the v1.6.1 release, select **检查更新** (Check for updates) in the console header. Users on v1.5.4 or earlier need a [one-time manual upgrade](#upgrading-and-checking-for-updates).
@@ -97,7 +97,7 @@ Updates and rollbacks preserve settings and session history in `~/.agent-title-s
 - **Status before or after the title**. Default markers cover `⏳` running, `⏸️` awaiting a reply, `🔐` awaiting permission, `📋` awaiting review, `✅` done, `❌` error, `⏹️` interrupted and `⚪` unknown. Detection depends on client events and the assistant's reply.
 - **Independent topic and progress updates**. The model samples the opening request, intermediate turns and latest prompt. It can return `keepTitle` for a side question. By default, it attempts a title on turns 1 and 3. An opening greeting defers generation until the first task.
 - **Manual rename protection**. Strict protection is on by default. Before writing, the tool checks the current name against its last write. It preserves external edits and names of uncertain origin. When a client omits the source, native auto-generated names may also be protected.
-- **Zero npm Dependencies & Cross-Platform**: Built solely on Node.js `>= 22.5` standard library (`node:sqlite`, native `zlib.zstd`, `fetch`, `http`) for **macOS, Linux, and Windows**.
+- **Zero npm Dependencies & Cross-Platform**: Built solely on Node.js `>= 22.15` standard library (`node:sqlite`, native `zlib.zstd`, `fetch`, `http`) for **macOS, Linux, and Windows**.
 - **Scoped hook installation**. The installer manages entries tagged `agent-title-sync` and keeps backups of existing configurations in `~/.agent-title-sync/backups/`.
 - **Selective batch updates**. Preview, select sessions and apply. The tool saves a title snapshot before writing and skips subsequent edits on undo.
 - **Multi-Language Support**: Configurable output language (`zh-CN`, `ja`, `ko`, `en`) using any OpenAI-compatible fast model (Ollama, LM Studio, Magpie, DeepSeek, Gemini Flash, Claude Haiku, GPT-4o-mini).
@@ -142,6 +142,10 @@ node --no-warnings ./bin/agent-title-sync.mjs init \
   --model qwen2.5:3b \
   --lang en \
   --install-hooks
+
+# Or use a built-in provider preset (nebius | ollama | deepseek | openrouter)
+export NEBIUS_API_KEY="your-key"
+node --no-warnings ./bin/agent-title-sync.mjs init --preset nebius --lang en --install-hooks
 
 # Verify model connectivity & hook health
 node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
@@ -299,6 +303,10 @@ To verify a local build, substitute the actual release tag and a new output file
 ```bash
 node scripts/package-release.mjs --ref vX.Y.Z --output ../agent-title-sync-vX.Y.Z.zip
 ```
+
+## Community Links
+
+- [LINUX DO](https://linux.do/) — Developer & tech community
 
 ## License
 

@@ -1,3 +1,14 @@
+## v1.6.2
+
+- 本地 Web 管理台新增页眉 `EN / 中文` 界面语言切换（支持 `?lang=en|zh`、本地记忆与浏览器语言自动识别），同时保留现有会话标题和严格保护逻辑不变。
+- 新增 **Nebius Token Factory**、**Ollama (Local)**、**DeepSeek**、**OpenRouter** 一键接口预设与可选只写 API 密钥输入：支持在 Web 管理台「设置 → AI 摘要模型」一键填充，也支持 CLI `init --preset <name>` 与 `config --preset <name> --api-key <key>`，并自动识别 `NEBIUS_API_KEY` / `DEEPSEEK_API_KEY` / `OPENROUTER_API_KEY` 环境变量。
+- 新增零依赖双语在线交互演练场（`site/`，配套 GitHub Pages 自动部署工作流），支持 8 客户端前后对比、免 Key 即时演示、Nebius / Ollama 真实开源模型实测、侧栏宽度自适应预览与纯本地 `.jsonl` 会话解析。
+- 统一 `package.json` 与文档中的 Node.js 版本声明为 `>=22.15.0`，并更新项目主页链接为在线演练场。
+
+**English**
+
+The local Web Console now includes an `EN / 中文` header language toggle (supporting `?lang=en|zh`, saved preference, and automatic browser locale detection) without altering session titles or existing protection rules. Added one-click provider presets for **Nebius Token Factory**, **Ollama (Local)**, **DeepSeek**, and **OpenRouter** plus an optional write-only API key field in **Settings → AI Summary Model** and CLI flags (`init --preset`, `config --preset --api-key`), along with automatic environment-variable fallback for `NEBIUS_API_KEY`, `DEEPSEEK_API_KEY`, and `OPENROUTER_API_KEY`. Also added a self-contained bilingual Live Playground (`site/` with a GitHub Pages workflow) and aligned the declared Node.js engine requirement to `>=22.15.0`.
+
 ## v1.6.1
 
 - 管理台可以检查正式版，确认后下载安装、重启并核对版本。每日检查可在「设置 → 更多设置」中开启，默认关闭。
