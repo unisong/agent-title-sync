@@ -20,6 +20,7 @@
       </div>
       <nav class="nav-links" aria-label="Primary">
         <a href="#playground" data-i18n="navPlayground">Playground</a>
+        <a href="#batch" data-i18n="navBatch">Batch Cleaner</a>
         <a href="#studio" data-i18n="navStudio">Sidebar Studio</a>
         <a href="#jsonl" data-i18n="navJsonl">JSONL Preview</a>
         <a href="#quickstart" data-i18n="navStart">Quickstart</a>
@@ -59,6 +60,10 @@
           <button class="pill-btn" type="button" data-filter="permission" aria-pressed="false"><span data-i18n="filterPermission">🔐 Approval</span><span class="cnt">1</span></button>
           <button class="pill-btn" type="button" data-filter="waiting" aria-pressed="false"><span data-i18n="filterWaiting">⏸️ Waiting</span><span class="cnt">1</span></button>
           <button class="pill-btn" type="button" data-filter="review" aria-pressed="false"><span data-i18n="filterReview">📋 Review</span><span class="cnt">1</span></button>
+        </div>
+        <div id="heroCountRow" class="hero-count-row">
+          <span id="heroChangedBadge" class="status-badge info"></span>
+          <a href="#batch" class="muted" data-i18n="heroTryBatch">Paste your own titles ↓</a>
         </div>
         <p id="heroSidebarHint" class="muted" style="margin:0 0 10px"></p>
         <div id="heroList" class="session-list"></div>
@@ -170,6 +175,42 @@
             <div id="lifecyclePreview" class="lifecycle-title"></div>
             <div id="lifecycleMeta" class="muted"></div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="batch" class="section">
+      <h2 data-i18n="batchTitle">Try Your Own Session Titles (Batch Preview)</h2>
+      <p class="section-sub" data-i18n="batchSub">Paste raw titles from Claude Code, Codex, Cursor, or any agent (one per line) to preview cleaned titles and the exact before/after count changed. Runs 100% locally — zero bytes uploaded.</p>
+      <div class="card pg-grid">
+        <div>
+          <div class="field">
+            <label for="batchInput" data-i18n="batchInputLabel">Your session titles (one per line)</label>
+            <textarea id="batchInput" rows="9" data-i18n-placeholder="batchPlaceholder" placeholder="Paste one messy session title per line…"></textarea>
+          </div>
+          <label class="check-row">
+            <input id="batchHintsToggle" type="checkbox" checked />
+            <span data-i18n="batchHintsLabel">Add status hints (❌ error / ⏸️ question / 📋 review)</span>
+          </label>
+          <div class="inline-row" style="margin-top:10px">
+            <button id="batchRunBtn" class="btn primary" type="button" data-i18n="batchRun">Preview Changes</button>
+            <button id="batchSampleBtn" class="btn sm" type="button" data-i18n="batchSample">Load Sample Titles</button>
+            <button id="batchClearBtn" class="btn sm" type="button" data-i18n="batchClear">Clear</button>
+          </div>
+          <p class="muted" style="margin:10px 0 0" data-i18n="batchNote">Instant engine runs deterministic cleanup in your browser. The local CLI/MCP app uses an LLM over the full conversation so titles stay locked to the main goal.</p>
+        </div>
+
+        <div>
+          <div class="batch-head">
+            <div id="batchSummary" class="batch-stats" aria-live="polite"></div>
+            <button id="batchCopyBtn" class="btn sm" type="button" data-i18n="batchCopy">Copy Cleaned</button>
+          </div>
+          <div id="batchFilters" class="filter-row" role="group" aria-label="Filter batch titles">
+            <button class="pill-btn" type="button" data-batch-filter="all" aria-pressed="true"><span data-i18n="batchFilterAll">All</span><span class="cnt">0</span></button>
+            <button class="pill-btn" type="button" data-batch-filter="changed" aria-pressed="false"><span data-i18n="batchFilterChanged">Changed</span><span class="cnt">0</span></button>
+            <button class="pill-btn" type="button" data-batch-filter="kept" aria-pressed="false"><span data-i18n="batchFilterKept">Kept</span><span class="cnt">0</span></button>
+          </div>
+          <div id="batchList" class="batch-list"></div>
         </div>
       </div>
     </section>

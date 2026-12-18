@@ -1,4 +1,4 @@
-import { COPY, HERO_SESSIONS, SCENARIOS, LIFECYCLE_STEPS, STUDIO_STYLES, PROVIDER_CONFIGS, SAMPLE_JSONL } from './scenarios.mjs';
+import { COPY, HERO_SESSIONS, SCENARIOS, LIFECYCLE_STEPS, STUDIO_STYLES, PROVIDER_CONFIGS, SAMPLE_JSONL, SAMPLE_BATCH_TITLES } from './scenarios.mjs';
 
 const $ = id => document.getElementById(id);
 const STATE_MARKERS = {
@@ -22,6 +22,10 @@ const state = {
   studioStyle: 'keywords',
   studioPos: 'prefix',
   studioWidth: 280,
+  batchFilter: 'all',
+  batchHints: true,
+  batchIsSample: true,
+  batchResult: null,
 };
 
 function utf8Bytes(str) {
@@ -63,6 +67,7 @@ function applyUiCopy() {
   renderHeroSidebar();
   renderScenarioButtons();
   renderLifecycleSteps();
+  renderBatch(true);
   renderStudio();
 }
 
@@ -73,6 +78,14 @@ function renderHeroSidebar() {
   $('btnAfter').setAttribute('aria-pressed', String(isAfter));
   $('heroFilters').hidden = !isAfter;
   $('heroSidebarHint').textContent = isAfter ? dict.sidebarHintAfter : dict.sidebarHintBefore;
+  const heroChanged = HERO_SESSIONS.filter(s => s.before !== (state.uiLang === 'zh' ? s.afterZh : s.afterEn)).length;
+  const badgeEl = $('heroChangedBadge');
+  if (badgeEl) {
+    badgeEl.textContent = isAfter
+      ? (state.uiLang === 'zh' ? `已改名 ${heroChanged} / ${HERO_SESSIONS.length} 条` : `${heroChanged} / ${HERO_SESSIONS.length} titles changed`)
+      : (state.uiLang === 'zh' ? `待优化 ${heroChanged} / ${HERO_SESSIONS.length} 条` : `${heroChanged} / ${HERO_SESSIONS.length} noisy titles`);
+    badgeEl.className = 'status-badge ' + (isAfter ? 'ok' : 'info');
+  }
 
   const counts = {
     all: HERO_SESSIONS.length,
@@ -397,6 +410,192 @@ function parseJsonlTranscript(rawText, filename) {
     </div>`;
 }
 
+const BATCH_CATEGORIES = [
+  { re: /\b(oauth2?|pkce|jwt|rbac|auth|login|sign[- ]?in|sso|token)\b|权限|登录|鉴权|认证|令牌/i, en: 'Auth', zh: '权限' },
+  { re: /\b(postgres(?:ql)?|mysql|sqlite|node:sqlite|mongo|prisma|drizzle|sql|pool|migration|schema|redis|rds|5432)\b|数据库|连接池|迁移/i, en: 'Database', zh: '数据库' },
+  { re: /\b(stripe|webhook|billing|payment|invoice|checkout|refund)\b|支付|计费|结算/i, en: 'Payments', zh: '支付' },
+  { re: /\b(github actions?|ci|cd|workflow|release|sha-?256|docker|deploy|build|pipeline)\b|打包|发布|部署|流水线/i, en: 'CI', zh: 'CI' },
+  { re: /\b(css|grid|flex|tailwind|drawer|modal|mobile|viewport|layout|sidebar|button|dark mode|ui)\b|样式|界面|布局|侧栏|移动端/i, en: 'UI', zh: '界面' },
+  { re: /\b(tests?|spec|jest|vitest|playwright|pytest|coverage|assert)\b|测试|单测|验收/i, en: 'Tests', zh: '测试' },
+  { re: /\b(api|endpoint|cors|sse|websocket|graphql|rest|fetch|http|econnrefused|econnreset|timeout|retry)\b|接口|请求|超时|重试/i, en: 'API', zh: '接口' },
+  { re: /\b(readme|docs?|changelog|markdown)\b|文档|说明/i, en: 'Docs', zh: '文档' },
+  { re: /\b(perf|slow|latency|memory|leak|cache|optimi[sz](?:e|ing)|benchmark)\b|性能|优化|缓存|内存/i, en: 'Perf', zh: '性能' },
+  { re: /\b(error|exception|typeerror|referenceerror|syntaxerror|bug|crash|fail(?:ed|ing)?|fix)\b|报错|异常|崩溃|修复|排查/i, en: 'Fix', zh: '修复' },
+];
+
+const LEADING_STATUS_RE = /^(?:⏳|⏸️|⏸|🔐|📋|✅|❌|🧪|🔧)\s*/u;
+const STRUCTURED_RE = /^[^\s•·]{1,18}\s+[•·]\s+\S+/u;
+const PLACEHOLDER_RE = /^(?:untitled(?:\s+(?:session|chat|conversation))?(?:\s+[a-z0-9_-]+)?|new\s+(?:session|chat|conversation)(?:\s+\d+)?|未命名(?:会话|对话)?(?:\s*[a-z0-9_-]+)?|新(?:会话|对话)(?:\s*\d+)?)$/i;
+const RAW_NOISE_RE = /\b(?:at|in)\s+[\w.$./\\-]+(?::\d+){1,2}|\([\w./\\-]+(?::\d+){1,2}\)|\b(?:Error|TypeError|ReferenceError|SyntaxError|ECONNREFUSED|ECONNRESET|UnhandledPromiseRejection)\b|https?:\/\/\S+|^\s*(?:#+|>|[-*•]|\d+[.)]|\[[^\]]{1,24}\])\s*|[`“”"']|\.\.\.$/i;
+const FILLER_PREFIX_RE = /^(?:(?:hi|hello|hey|please|pls|can you|could you|would you|help me(?: to)?|i need you to|i want(?: you)? to|let['’]?s|quick question)\b[,:!\s]*|(?:你好|您好|嗨|请帮我|麻烦帮我|麻烦|帮我|请|能不能|可以帮我|我想|帮忙)[，,：:\s]*)/i;
+const FILLER_SUFFIX_RE = /(?:[\s,，]*(?:please|thanks|thank you|thx|asap|谢谢|感谢|辛苦了?))+[.!?。！？]*$/i;
+
+function trimAtBoundary(text, isZh) {
+  const clean = text.trim();
+  if (isZh) {
+    const segs = Array.from(clean);
+    return segs.length <= 26 ? clean : segs.slice(0, 25).join('').replace(/[，,、；;：:\s]+$/, '');
+  }
+  if (clean.length <= 44) return clean;
+  const cut = clean.slice(0, 44);
+  const lastSpace = cut.lastIndexOf(' ');
+  const trimmed = lastSpace >= 18 ? cut.slice(0, lastSpace) : cut;
+  return trimmed.replace(/[,;:—–\-\s]+$/, '');
+}
+
+export function cleanBatchTitle(rawLine, options = {}) {
+  const before = String(rawLine || '').trim();
+  const uiLang = options.uiLang === 'zh' ? 'zh' : 'en';
+  const statusHints = options.statusHints !== false;
+  const hasCjk = /[\u4e00-\u9fff]/.test(before);
+  const lineZh = hasCjk || (uiLang === 'zh' && /^[\d\s#.,!?()-]+$/.test(before));
+
+  const reason = (en, zh) => (uiLang === 'zh' ? zh : en);
+  const withoutStatus = before.replace(LEADING_STATUS_RE, '').trim();
+  const hasLeadingStatus = withoutStatus.length < before.length;
+
+  // Keep already-structured titles (emoji + separator or "Topic • Summary") untouched.
+  if (
+    !RAW_NOISE_RE.test(withoutStatus) &&
+    ((hasLeadingStatus && /[•·]/.test(withoutStatus) && withoutStatus.length <= 68) ||
+      (STRUCTURED_RE.test(withoutStatus) && withoutStatus.length <= 64))
+  ) {
+    return { before, after: before, changed: false, category: '', reason: reason('Already structured', '已规范，保留') };
+  }
+
+  // Flag generic placeholder titles explicitly.
+  if (PLACEHOLDER_RE.test(withoutStatus)) {
+    const after = lineZh ? '会话 • 等待首轮对话摘要' : 'Session • Needs first-turn summary';
+    return { before, after, changed: after !== before, category: lineZh ? '会话' : 'Session', reason: reason('Placeholder title', '占位符标题') };
+  }
+
+  const isPoliteRequest = /^(?:hi|hello|hey)?[\s,]*(?:can|could|would)\s+you\s+(?:please\s+)?(?:fix|refactor|add|update|help|check|write|build|remove|create|implement|optimize)\b/i.test(withoutStatus);
+  const isError = /\b(?:Error|TypeError|ReferenceError|SyntaxError|ECONNREFUSED|ECONNRESET|UnhandledPromiseRejection|exception|failed|crash)\b|报错|异常|崩溃/i.test(withoutStatus);
+  const isReview = /\b(?:ready for review|for review|please review)\b|待验收|等待验收|请验收/i.test(withoutStatus);
+  const isQuestion = !isPoliteRequest && (/[?？]$/.test(withoutStatus) || /\b(?:should i|why is|why does|how do|how to|is it)\b|为什么|怎么|是否|要不要/i.test(withoutStatus));
+
+  const hasNoise = RAW_NOISE_RE.test(before) || FILLER_PREFIX_RE.test(withoutStatus) || FILLER_SUFFIX_RE.test(withoutStatus);
+  const maxConcise = lineZh ? 22 : 38;
+  if (!hasNoise && !isError && !isReview && !isQuestion && Array.from(before).length <= maxConcise) {
+    return { before, after: before, changed: false, category: '', reason: reason('Already concise', '已足够精简，保留') };
+  }
+
+  const matchedCat = BATCH_CATEGORIES.find(c => c.re.test(withoutStatus));
+  const category = matchedCat ? (lineZh ? matchedCat.zh : matchedCat.en) : (lineZh ? '任务' : 'Task');
+
+  let cleaned = withoutStatus
+    .replace(/^\s*(?:#+|>)\s*/, '')
+    .replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '')
+    .replace(/^\s*\[[^\]]{1,24}\]\s*/, '')
+    .replace(/^[`“”"']+|[`“”"']+$/g, '')
+    .replace(/\bat\s+[\w.$]+\s*\([^)]*\)/gi, '')
+    .replace(/\b(?:at|in)\s+[\w.$./\\-]+(?::\d+){1,2}/gi, '')
+    .replace(/\([\w./\\-]+(?::\d+){1,2}\)/g, '')
+    .replace(/\b(?:TypeError|ReferenceError|SyntaxError|UnhandledPromiseRejection|Error):\s*/gi, '')
+    .replace(/\s*—\s*ready for review\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Strip stacked conversational prefixes (e.g. "Hi, can you please help me ...").
+  for (let i = 0; i < 4; i++) {
+    const next = cleaned.replace(FILLER_PREFIX_RE, '').trim();
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  cleaned = cleaned
+    .replace(FILLER_SUFFIX_RE, '')
+    .replace(/[。.!?！？…]+$/, '')
+    .replace(/\.{2,}$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!lineZh && /^[a-z][a-z\s]/.test(cleaned)) {
+    cleaned = cleaned[0].toUpperCase() + cleaned.slice(1);
+  }
+  if (!cleaned) cleaned = withoutStatus.replace(/\s+/g, ' ').trim();
+
+  const core = trimAtBoundary(cleaned, lineZh);
+  let marker = '';
+  if (statusHints) {
+    if (isError) marker = '❌';
+    else if (isReview) marker = '📋';
+    else if (isQuestion) marker = '⏸️';
+  }
+  const structured = STRUCTURED_RE.test(core) ? core : `${category} • ${core}`;
+  const after = marker ? `${marker} ${structured}` : structured;
+  const changed = after !== before;
+
+  let why = reason('Cleaned & tagged', '已清洗并归类');
+  if (!changed) why = reason('Already clean', '无需改动');
+  else if (isError) why = reason('Stripped stack trace', '已精简报错堆栈');
+  else if (isReview) why = reason('Tagged for review', '已标记待验收');
+  else if (FILLER_PREFIX_RE.test(withoutStatus) || FILLER_SUFFIX_RE.test(withoutStatus)) why = reason('Removed filler words', '已去除口语客套');
+  else if (before.length > 44) why = reason('Trimmed for sidebar', '已适配侧栏宽度');
+
+  return { before, after, changed, category, reason: why };
+}
+
+export function cleanBatchTitles(rawText, options = {}) {
+  const lines = String(rawText || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const items = lines.map((line, index) => ({ index: index + 1, ...cleanBatchTitle(line, options) }));
+  const total = items.length;
+  const changed = items.filter(item => item.changed).length;
+  const unchanged = total - changed;
+  const pctChanged = total ? Math.round((changed / total) * 100) : 0;
+  return { total, changed, unchanged, pctChanged, items };
+}
+
+function renderBatch(fromLangSwitch = false) {
+  const input = $('batchInput');
+  if (!input) return;
+  const dict = COPY[state.uiLang];
+  if (fromLangSwitch && state.batchIsSample) {
+    input.value = SAMPLE_BATCH_TITLES[state.uiLang].join('\n');
+  }
+  const result = cleanBatchTitles(input.value, { uiLang: state.uiLang, statusHints: state.batchHints });
+  state.batchResult = result;
+
+  const summaryEl = $('batchSummary');
+  summaryEl.innerHTML = result.total
+    ? `<span class="batch-stat">${esc(dict.batchStatTotal)} <strong>${result.total}</strong></span>` +
+      `<span class="batch-stat is-changed">${esc(dict.batchStatChanged)} <strong>${result.changed} / ${result.total} (${result.pctChanged}%)</strong></span>` +
+      `<span class="batch-stat is-kept">${esc(dict.batchStatKept)} <strong>${result.unchanged}</strong></span>`
+    : `<span class="batch-stat">${esc(dict.batchStatTotal)} <strong>0</strong></span>`;
+
+  $('batchCopyBtn').disabled = result.total === 0;
+  const counts = { all: result.total, changed: result.changed, kept: result.unchanged };
+  $('batchFilters').querySelectorAll('button[data-batch-filter]').forEach(btn => {
+    const f = btn.dataset.batchFilter;
+    btn.setAttribute('aria-pressed', String(state.batchFilter === f));
+    const cnt = btn.querySelector('.cnt');
+    if (cnt) cnt.textContent = String(counts[f] ?? 0);
+  });
+
+  const listEl = $('batchList');
+  if (!result.total) {
+    listEl.innerHTML = `<div class="batch-empty">${esc(dict.batchEmpty)}</div>`;
+    return;
+  }
+  const visible = result.items.filter(item => {
+    if (state.batchFilter === 'changed') return item.changed;
+    if (state.batchFilter === 'kept') return !item.changed;
+    return true;
+  });
+  if (!visible.length) {
+    listEl.innerHTML = `<div class="batch-empty">${esc(dict.batchEmptyFilter)}</div>`;
+    return;
+  }
+  listEl.innerHTML = visible.map(item => `
+    <div class="batch-row ${item.changed ? 'is-changed' : 'is-kept'}">
+      <div class="batch-row-top">
+        <span class="status-badge ${item.changed ? 'info' : 'ok'}">${esc(item.changed ? dict.batchBadgeChanged : dict.batchBadgeKept)}</span>
+        <span class="muted">${esc(item.reason)}</span>
+      </div>
+      ${item.changed ? `<div class="batch-before">${esc(item.before)}</div>` : ''}
+      <div class="batch-after">${esc(item.after)}</div>
+    </div>`).join('');
+}
+
 function syncProviderPreset(key) {
   const cfg = PROVIDER_CONFIGS[key] || PROVIDER_CONFIGS.nebius;
   $('pgBaseUrl').value = cfg.baseUrl;
@@ -461,6 +660,44 @@ function init() {
     renderLifecycleSteps();
   });
 
+  $('batchInput').addEventListener('input', () => { state.batchIsSample = false; });
+  $('batchInput').addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') renderBatch();
+  });
+  $('batchHintsToggle').addEventListener('change', e => {
+    state.batchHints = Boolean(e.target.checked);
+    renderBatch();
+  });
+  $('batchRunBtn').addEventListener('click', () => renderBatch());
+  $('batchSampleBtn').addEventListener('click', () => {
+    state.batchIsSample = true;
+    $('batchInput').value = SAMPLE_BATCH_TITLES[state.uiLang].join('\n');
+    state.batchFilter = 'all';
+    renderBatch();
+  });
+  $('batchClearBtn').addEventListener('click', () => {
+    state.batchIsSample = false;
+    $('batchInput').value = '';
+    state.batchFilter = 'all';
+    renderBatch();
+    $('batchInput').focus();
+  });
+  $('batchFilters').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-batch-filter]');
+    if (!btn) return;
+    state.batchFilter = btn.dataset.batchFilter;
+    renderBatch();
+  });
+  $('batchCopyBtn').addEventListener('click', async () => {
+    const items = state.batchResult?.items || [];
+    if (!items.length) return;
+    try {
+      await navigator.clipboard.writeText(items.map(i => i.after).join('\n'));
+      $('batchCopyBtn').textContent = COPY[state.uiLang].batchCopied;
+      setTimeout(() => { $('batchCopyBtn').textContent = COPY[state.uiLang].batchCopy; }, 1600);
+    } catch {}
+  });
+
   document.querySelectorAll('[data-studio-preset]').forEach(btn => {
     btn.addEventListener('click', () => {
       state.studioPreset = btn.dataset.studioPreset;
@@ -501,6 +738,7 @@ function init() {
   });
 
   syncProviderPreset('nebius');
+  $('batchInput').value = SAMPLE_BATCH_TITLES[state.uiLang].join('\n');
   applyUiCopy();
   loadScenario('stacktrace');
 }

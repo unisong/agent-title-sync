@@ -146,5 +146,42 @@ test('site/ live playground assets exist, parse cleanly as ES modules, and satis
   assert.equal(scenarios.HERO_SESSIONS.length, 8);
   assert.equal(scenarios.SCENARIOS.length, 4);
   assert.equal(scenarios.PROVIDER_CONFIGS.nebius.baseUrl, 'https://api.tokenfactory.nebius.com/v1');
-  await import('../site/app.mjs');
+  const app = await import('../site/app.mjs');
+
+  // Verify site/index.html has unique IDs and every data-i18n key exists in both en and zh.
+  const siteHtml = fs.readFileSync(path.join(siteDir, 'index.html'), 'utf8');
+  const siteIds = [...siteHtml.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(siteIds.filter((id, i) => siteIds.indexOf(id) !== i), []);
+  for (const m of siteHtml.matchAll(/data-i18n(?:-placeholder)?="([^"]+)"/g)) {
+    assert.ok(scenarios.COPY.en[m[1]], `Missing COPY.en.${m[1]}`);
+    assert.ok(scenarios.COPY.zh[m[1]], `Missing COPY.zh.${m[1]}`);
+  }
+
+  // Verify batch title cleaner (v2 playground feature) and accurate before/after counts.
+  const sampleEn = app.cleanBatchTitles(scenarios.SAMPLE_BATCH_TITLES.en.join('\n'), { uiLang: 'en' });
+  assert.equal(sampleEn.total, scenarios.SAMPLE_BATCH_TITLES.en.length);
+  assert.equal(sampleEn.changed + sampleEn.unchanged, sampleEn.total);
+  assert.equal(sampleEn.unchanged, 2);
+  assert.equal(sampleEn.changed, 6);
+  assert.equal(sampleEn.items[0].after, '❌ Database • ECONNREFUSED 127.0.0.1:5432');
+  assert.equal(sampleEn.items[0].changed, true);
+  assert.match(sampleEn.items[1].after, /^Auth • Refactor our OAuth2 PKCE/);
+  assert.equal(sampleEn.items[4].after, 'Session • Needs first-turn summary');
+  assert.match(sampleEn.items[5].after, /^📋 Tests • /);
+  assert.equal(sampleEn.items[6].changed, false);
+  assert.equal(sampleEn.items[7].changed, false);
+
+  const sampleZh = app.cleanBatchTitles(scenarios.SAMPLE_BATCH_TITLES.zh.join('\n'), { uiLang: 'zh' });
+  assert.equal(sampleZh.total, scenarios.SAMPLE_BATCH_TITLES.zh.length);
+  assert.equal(sampleZh.changed, 6);
+  assert.equal(sampleZh.unchanged, 2);
+
+  // Blank lines ignored; statusHints toggle respected; concise clean titles kept.
+  const custom = app.cleanBatchTitles('\n  Fix login timeout  \n\nError: boom at app.js:12:3\n', { statusHints: false });
+  assert.equal(custom.total, 2);
+  assert.equal(custom.unchanged, 1);
+  assert.equal(custom.changed, 1);
+  assert.equal(custom.pctChanged, 50);
+  assert.equal(custom.items[0].after, 'Fix login timeout');
+  assert.equal(custom.items[1].after, 'Fix • Boom');
 });
