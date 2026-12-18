@@ -6,7 +6,7 @@
   <title>Agent Title Sync — Live Playground</title>
   <meta name="description" content="Readable native-language session titles and live task progress across Claude Code, OpenAI Codex, Antigravity, OpenCode, Cursor, Gemini CLI, DeepSeek Harness, and WorkBuddy. Zero npm dependencies." />
   <meta property="og:title" content="Agent Title Sync — Live Playground" />
-  <meta property="og:description" content="Name AI coding agent sessions in your language and track live progress (⏳/🔐/📋/✅) across 8+ clients. Zero dependencies, Nebius open models ready." />
+  <meta property="og:description" content="Turn messy AI chat sidebars into a clear status board across 8+ tools. Zero npm dependencies, 100% local." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://unisong.github.io/agent-title-sync/" />
   <link rel="stylesheet" href="./styles.css" />
@@ -19,8 +19,8 @@
         <span class="brand-sub" data-i18n="brandSub">v1.6.2 · Zero Dependencies · MIT</span>
       </div>
       <nav class="nav-links" aria-label="Primary">
-        <a href="#playground" data-i18n="navPlayground">Playground</a>
         <a href="#batch" data-i18n="navBatch">Batch Cleaner</a>
+        <a href="#playground" data-i18n="navPlayground">Playground</a>
         <a href="#studio" data-i18n="navStudio">Sidebar Studio</a>
         <a href="#jsonl" data-i18n="navJsonl">JSONL Preview</a>
         <a href="#quickstart" data-i18n="navStart">Quickstart</a>
@@ -33,20 +33,19 @@
   <main class="wrap">
     <section class="hero">
       <div>
-        <div class="hero-badge" data-i18n="badge">Merry Shipmas 2026 · Nebius Open Models Ready</div>
-        <h1 data-i18n="heroTitle">Readable titles &amp; live progress inside every AI coding agent sidebar.</h1>
-        <p class="hero-desc" data-i18n="heroDesc">Automatically rename messy sessions in your native language and show real-time task status across Claude Code, OpenAI Codex, Antigravity, OpenCode, Cursor, Gemini CLI, DeepSeek Harness, and WorkBuddy — using pure Node.js standard library.</p>
+        <div class="hero-badge" data-i18n="badge">Merry Shipmas 2026 · Open Build · MIT</div>
+        <h1 data-i18n="heroTitle">Turn messy AI chat sidebars into a clear status board.</h1>
+        <p class="hero-desc" data-i18n="heroDesc">Automatically rename chats in plain language with live status tags (⏳/🔐/✅) across Claude Code, Codex, Cursor, and 5 more tools — 100% local.</p>
         <div class="hero-cta">
-          <a class="btn primary" href="#playground" data-i18n="ctaTry">Try Live Playground</a>
-          <a class="btn" href="https://github.com/unisong/agent-title-sync/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="ctaDownload">Download Release ZIP</a>
-          <a class="btn" id="ctaNebius" href="#playground" data-i18n="ctaNebius">Run on Nebius Open Models</a>
+          <a class="btn primary" href="#batch" data-i18n="ctaTry">Try Your Own Titles</a>
+          <a class="btn" href="https://github.com/unisong/agent-title-sync/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="ctaDownload">Download ZIP</a>
         </div>
-        <div class="stats-grid">
-          <div class="stat-pill" data-i18n="statDeps">0 npm dependencies</div>
-          <div class="stat-pill" data-i18n="statAgents">8+ built-in agents</div>
-          <div class="stat-pill" data-i18n="statMcp">9 MCP tools</div>
-          <div class="stat-pill" data-i18n="statPrivacy">100% local &amp; private</div>
+        <div class="steps-strip" aria-label="How to use">
+          <div class="step-card"><span class="step-num">1</span><div><strong data-i18n="step1Title">Compare</strong><span class="muted" data-i18n="step1Desc">Toggle Before / After</span></div></div>
+          <a class="step-card" href="#batch"><span class="step-num">2</span><div><strong data-i18n="step2Title">Test yours</strong><span class="muted" data-i18n="step2Desc">Paste messy titles below</span></div></a>
+          <a class="step-card" href="#quickstart"><span class="step-num">3</span><div><strong data-i18n="step3Title">Install</strong><span class="muted" data-i18n="step3Desc">1 command, 100% local</span></div></a>
         </div>
+        <p class="muted hero-specs" data-i18n="heroSpecs">0 npm deps · 8+ agents · 9 MCP tools · MIT · 100% local</p>
       </div>
 
       <div class="card sidebar-shell" aria-label="Before and after multi-agent sidebar">
@@ -67,12 +66,49 @@
         </div>
         <p id="heroSidebarHint" class="muted" style="margin:0 0 10px"></p>
         <div id="heroList" class="session-list"></div>
+        <button id="heroMoreBtn" class="btn sm hero-more" type="button"></button>
+      </div>
+    </section>
+
+    <section id="batch" class="section">
+      <h2 data-i18n="batchTitle">Try Your Own Session Titles</h2>
+      <p class="section-sub" data-i18n="batchSub">Paste raw titles (one per line) to see cleaned results and how many changed — 100% local, nothing uploaded.</p>
+      <div class="card pg-grid">
+        <div>
+          <div class="field">
+            <label for="batchInput" data-i18n="batchInputLabel">Your session titles (one per line)</label>
+            <textarea id="batchInput" rows="9" data-i18n-placeholder="batchPlaceholder" placeholder="Paste one messy session title per line…"></textarea>
+          </div>
+          <label class="check-row">
+            <input id="batchHintsToggle" type="checkbox" checked />
+            <span data-i18n="batchHintsLabel">Add status hints (❌ error / ⏸️ question / 📋 review)</span>
+          </label>
+          <div class="inline-row" style="margin-top:10px">
+            <button id="batchRunBtn" class="btn primary" type="button" data-i18n="batchRun">Preview Changes</button>
+            <button id="batchSampleBtn" class="btn sm" type="button" data-i18n="batchSample">Load Sample Titles</button>
+            <button id="batchClearBtn" class="btn sm" type="button" data-i18n="batchClear">Clear</button>
+          </div>
+          <p class="muted" style="margin:10px 0 0" data-i18n="batchNote">Instant engine runs deterministic cleanup in your browser. The local CLI/MCP app uses an LLM over the full conversation so titles stay locked to the main goal.</p>
+        </div>
+
+        <div>
+          <div class="batch-head">
+            <div id="batchSummary" class="batch-stats" aria-live="polite"></div>
+            <button id="batchCopyBtn" class="btn sm" type="button" data-i18n="batchCopy">Copy Cleaned</button>
+          </div>
+          <div id="batchFilters" class="filter-row" role="group" aria-label="Filter batch titles">
+            <button class="pill-btn" type="button" data-batch-filter="all" aria-pressed="true"><span data-i18n="batchFilterAll">All</span><span class="cnt">0</span></button>
+            <button class="pill-btn" type="button" data-batch-filter="changed" aria-pressed="false"><span data-i18n="batchFilterChanged">Changed</span><span class="cnt">0</span></button>
+            <button class="pill-btn" type="button" data-batch-filter="kept" aria-pressed="false"><span data-i18n="batchFilterKept">Kept</span><span class="cnt">0</span></button>
+          </div>
+          <div id="batchList" class="batch-list"></div>
+        </div>
       </div>
     </section>
 
     <section id="playground" class="section">
       <h2 data-i18n="pgTitle">Interactive Title &amp; Anti-Drift Playground</h2>
-      <p class="section-sub" data-i18n="pgSub">Test immediately with zero API key, or connect Nebius Token Factory / local Ollama to run the exact production JSON prompt live in your browser.</p>
+      <p class="section-sub" data-i18n="pgSub">Test with zero API key, or optionally connect Ollama / an OpenAI-compatible open model.</p>
 
       <div class="seg-row" role="group" aria-label="Engine mode">
         <button id="modeInstant" class="pill-btn" type="button" aria-pressed="true" data-i18n="modeInstant">⚡ Instant Engine (Zero Key)</button>
@@ -163,7 +199,10 @@
               <div id="pgReason" class="muted"></div>
             </div>
             <div id="pgCandidates" class="cand-list"></div>
-            <pre id="pgRawJson" class="json-pre"></pre>
+            <details class="json-details">
+              <summary class="muted" data-i18n="jsonToggle">View raw JSON output</summary>
+              <pre id="pgRawJson" class="json-pre"></pre>
+            </details>
           </div>
         </div>
 
@@ -175,42 +214,6 @@
             <div id="lifecyclePreview" class="lifecycle-title"></div>
             <div id="lifecycleMeta" class="muted"></div>
           </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="batch" class="section">
-      <h2 data-i18n="batchTitle">Try Your Own Session Titles (Batch Preview)</h2>
-      <p class="section-sub" data-i18n="batchSub">Paste raw titles from Claude Code, Codex, Cursor, or any agent (one per line) to preview cleaned titles and the exact before/after count changed. Runs 100% locally — zero bytes uploaded.</p>
-      <div class="card pg-grid">
-        <div>
-          <div class="field">
-            <label for="batchInput" data-i18n="batchInputLabel">Your session titles (one per line)</label>
-            <textarea id="batchInput" rows="9" data-i18n-placeholder="batchPlaceholder" placeholder="Paste one messy session title per line…"></textarea>
-          </div>
-          <label class="check-row">
-            <input id="batchHintsToggle" type="checkbox" checked />
-            <span data-i18n="batchHintsLabel">Add status hints (❌ error / ⏸️ question / 📋 review)</span>
-          </label>
-          <div class="inline-row" style="margin-top:10px">
-            <button id="batchRunBtn" class="btn primary" type="button" data-i18n="batchRun">Preview Changes</button>
-            <button id="batchSampleBtn" class="btn sm" type="button" data-i18n="batchSample">Load Sample Titles</button>
-            <button id="batchClearBtn" class="btn sm" type="button" data-i18n="batchClear">Clear</button>
-          </div>
-          <p class="muted" style="margin:10px 0 0" data-i18n="batchNote">Instant engine runs deterministic cleanup in your browser. The local CLI/MCP app uses an LLM over the full conversation so titles stay locked to the main goal.</p>
-        </div>
-
-        <div>
-          <div class="batch-head">
-            <div id="batchSummary" class="batch-stats" aria-live="polite"></div>
-            <button id="batchCopyBtn" class="btn sm" type="button" data-i18n="batchCopy">Copy Cleaned</button>
-          </div>
-          <div id="batchFilters" class="filter-row" role="group" aria-label="Filter batch titles">
-            <button class="pill-btn" type="button" data-batch-filter="all" aria-pressed="true"><span data-i18n="batchFilterAll">All</span><span class="cnt">0</span></button>
-            <button class="pill-btn" type="button" data-batch-filter="changed" aria-pressed="false"><span data-i18n="batchFilterChanged">Changed</span><span class="cnt">0</span></button>
-            <button class="pill-btn" type="button" data-batch-filter="kept" aria-pressed="false"><span data-i18n="batchFilterKept">Kept</span><span class="cnt">0</span></button>
-          </div>
-          <div id="batchList" class="batch-list"></div>
         </div>
       </div>
     </section>

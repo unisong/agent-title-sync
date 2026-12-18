@@ -14,6 +14,7 @@ const state = {
   uiLang: 'en',
   heroMode: 'after',
   heroFilter: 'all',
+  heroExpanded: false,
   pgMode: 'instant',
   scenarioId: 'stacktrace',
   outLang: 'en',
@@ -106,8 +107,16 @@ function renderHeroSidebar() {
     if (state.heroFilter === 'attention') return Boolean(s.attention);
     return s.attention === state.heroFilter;
   });
+  const canCollapse = (!isAfter || state.heroFilter === 'all') && rows.length > 4;
+  const visibleRows = canCollapse && !state.heroExpanded ? rows.slice(0, 4) : rows;
+  const moreBtn = $('heroMoreBtn');
+  if (moreBtn) {
+    moreBtn.hidden = !canCollapse;
+    moreBtn.textContent = state.heroExpanded ? dict.heroShowLess : dict.heroShowAll;
+    moreBtn.setAttribute('aria-expanded', String(state.heroExpanded));
+  }
 
-  $('heroList').innerHTML = rows.map(s => {
+  $('heroList').innerHTML = visibleRows.map(s => {
     const title = isAfter ? (state.uiLang === 'zh' ? s.afterZh : s.afterEn) : s.before;
     const meta = isAfter ? (state.uiLang === 'zh' ? s.metaZh : s.metaEn) : (state.uiLang === 'zh' ? '无状态标记 · 需点开查看' : 'No status marker · open to check');
     return `<div class="session-row ${isAfter ? 'st-' + s.status : 'st-raw'}">
@@ -617,6 +626,10 @@ function init() {
     state.heroFilter = btn.dataset.filter;
     renderHeroSidebar();
   });
+  $('heroMoreBtn')?.addEventListener('click', () => {
+    state.heroExpanded = !state.heroExpanded;
+    renderHeroSidebar();
+  });
 
   $('modeInstant').addEventListener('click', () => {
     state.pgMode = 'instant';
@@ -631,11 +644,6 @@ function init() {
     $('modeInstant').setAttribute('aria-pressed', 'false');
     $('modeLive').setAttribute('aria-pressed', 'true');
     $('liveConfig').hidden = false;
-  });
-  $('ctaNebius').addEventListener('click', () => {
-    $('modeLive').click();
-    $('pgProvider').value = 'nebius';
-    syncProviderPreset('nebius');
   });
   $('pgProvider').addEventListener('change', e => syncProviderPreset(e.target.value));
   $('pgFetchModels').addEventListener('click', fetchLiveModels);
