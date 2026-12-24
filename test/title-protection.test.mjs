@@ -763,3 +763,104 @@ for (const [alias, label, outcome] of [
     assert.equal(globalThis.fetch.mock.callCount(), 1);
   });
 }
+
+function mockAntigravityInitialRace(context, { initialTitle, initialSource, transitionTitle, transitionSource = 'unknown', prompt, transitionAfter = 2 } = {}) {
+  const session = {
+    id: `agy-race-${context.name}-${Math.random().toString(16).slice(2)}`,
+    title: initialTitle,
+    titleSource: initialSource,
+    createdAt: Date.now(),
+    userMessages: [prompt],
+  };
+  let contextReads = 0;
+  const original = ADAPTERS.antigravity;
+  context.after(() => { ADAPTERS.antigravity = original; });
+  ADAPTERS.antigravity = {
+    listSessions: async () => [{ agent: 'antigravity', id: session.id, title: session.title }],
+    readTitle: async () => ({
+      rawTitle: session.title, titleSource: session.titleSource, createdAt: session.createdAt,
+    }),
+    readContext: async () => {
+      contextReads++;
+      if (transitionTitle && contextReads >= transitionAfter) {
+        session.title = transitionTitle;
+        session.titleSource = transitionSource;
+      }
+      return {
+        sessionId: session.id, rawTitle: session.title, titleSource: session.titleSource,
+        createdAt: session.createdAt, userMessages: [...session.userMessages],
+        assistantMessage: '正在处理', runState: 'RUN_STATE_RUNNING', cwd: 'F:/Project', transcriptPath: '',
+      };
+    },
+    writeTitle: async (id, next, hint = {}) => {
+      assert.equal(id, session.id);
+      if (hint.expectedTitle !== undefined && session.title !== hint.expectedTitle) {
+        return { ok: false, titleChanged: true, error: 'Title changed before write' };
+      }
+      session.title = next;
+      session.titleSource = 'unknown';
+      return { ok: true };
+    },
+  };
+  context.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content: JSON.stringify({
+    keyword: 'Agent Title Sync',
+    summaries: { short: '修复竞态', standard: '修复 Antigravity 标题竞态', detailed: '修复 Antigravity 原生改名竞态并保护手动名称' },
+    keepTitle: false, state: 'done',
+  }) } }] }));
+  return session;
+}
+
+test('Antigravity normalizes a string invocation number and wrapped last_user_input', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleStyle: 'keywords', protectionMode: 'strict', keywordSeparator: '•' });
+  const prompt = '排查无提示字段的标题同步';
+  const session = mockAntigravityInitialRace(context, {
+    initialTitle: 'Antigravity 自动标题', initialSource: 'unknown', prompt, transitionAfter: Number.MAX_SAFE_INTEGER,
+  });
+  const jobs = [];
+  await handleHookEvent('antigravity', 'PreInvocation', {
+    conversationId: session.id, invocationNum: '0', last_user_input: `<USER_REQUEST>${prompt}</USER_REQUEST>`,
+  }, job => jobs.push(job));
+  assert.equal(jobs.length, 1);
+  await runAsyncWorker(jobs[0]);
+  assert.equal(session.title, '⏳ Agent Title Sync • 修复 Antigravity 标题竞态');
+  const record = config.getSessionRecord('antigravity', session.id);
+  assert.equal(record.locked, false);
+  assert.equal(record.llmTitledTurn, 1);
+  assert.equal(typeof record.titleRule, 'string');
+  assert.notEqual(record.titleRule, '');
+});
+
+test('Antigravity accepts its native first-turn title transition before writing the configured title', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleStyle: 'keywords', protectionMode: 'strict', keywordSeparator: '•' });
+  const prompt = '验证原生标题与规则标题的竞态';
+  const session = mockAntigravityInitialRace(context, {
+    initialTitle: prompt, initialSource: 'automatic', transitionTitle: '原生标题竞态验证', prompt, transitionAfter: 1,
+  });
+  const jobs = [];
+  await handleHookEvent('antigravity', 'PreInvocation', { conversationId: session.id, invocationNum: 0, prompt }, job => jobs.push(job));
+  await runAsyncWorker(jobs[0]);
+  assert.equal(session.title, '⏳ Agent Title Sync • 修复 Antigravity 标题竞态');
+  const record = config.getSessionRecord('antigravity', session.id);
+  assert.equal(record.locked, false);
+  assert.equal(record.llmTitledTurn, 1);
+});
+
+test('Antigravity preserves a manual first-turn rename instead of treating it as native', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleStyle: 'keywords', protectionMode: 'strict', keywordSeparator: '•' });
+  const prompt = '验证手动改名保护';
+  const manual = '用户手动设置的名称';
+  const session = mockAntigravityInitialRace(context, {
+    initialTitle: prompt, initialSource: 'automatic', transitionTitle: manual, prompt, transitionAfter: 1,
+  });
+  const jobs = [];
+  await handleHookEvent('antigravity', 'PreInvocation', { conversationId: session.id, invocationNum: 0, prompt }, job => jobs.push(job));
+  await runAsyncWorker(jobs[0]);
+  assert.equal(parseTitlePrefix(session.title).coreTitle, manual);
+  assert.equal(config.getSessionRecord('antigravity', session.id).locked, true);
+});

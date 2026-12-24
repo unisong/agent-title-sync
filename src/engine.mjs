@@ -50,6 +50,40 @@ export { generatedDisplay };
 export const RUNNER_SHIM_PATH = path.join(DATA_DIR, 'run.mjs');
 const ANTIGRAVITY_INITIAL_TITLE_WINDOW_MS = 30 * 1000;
 
+function cleanAntigravityPrompt(value) {
+  return String(value ?? '')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
+    .replace(/<\/?USER_REQUEST>/gi, '')
+    .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, '')
+    .replace(/<\/?(?:image|local_image|attachment)\b[^>]*>/gi, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+function promptsMatch(first, hookPrompt) {
+  const expected = cleanAntigravityPrompt(hookPrompt);
+  const actual = cleanAntigravityPrompt(first);
+  return Boolean(actual) && (!expected || actual === expected);
+}
+
+function titleOverlapsPrompt(title, prompt) {
+  const candidate = cleanAntigravityPrompt(parseTitlePrefix(String(title || '')).coreTitle);
+  const source = cleanAntigravityPrompt(prompt).toLowerCase();
+  if (!candidate || !source) return false;
+  const latin = candidate.match(/[A-Za-z0-9][A-Za-z0-9_-]{1,}/g) || [];
+  const hanRuns = candidate.match(/[\p{Script=Han}]{2,}/gu) || [];
+  const hanBigrams = hanRuns.flatMap(run => Array.from({ length: run.length - 1 }, (_, index) => run.slice(index, index + 2)));
+  return [...latin.map(token => token.toLowerCase()), ...hanBigrams]
+    .some(token => source.includes(token));
+}
+
+function looksLikeManualTitle(title) {
+  return /(?:手动|自定义|用户(?:设置|命名)|不要(?:改|覆盖)|保留(?:此|原)|我的(?:名称|标题)|长期项目)/iu.test(
+    cleanAntigravityPrompt(title),
+  );
+}
+
 export function ensureRunnerShim() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(RUNTIME_DIR, { recursive: true });
@@ -84,10 +118,16 @@ function normalizePayload(agent, event, rawPayload) {
     (Array.isArray(p.workspacePaths) ? p.workspacePaths[0] : '') ||
     (Array.isArray(p.workspace_roots) ? p.workspace_roots[0] : '') ||
     '';
-  const rawPrompt = p.prompt || p.lastUserInput || p.user_prompt || '';
-  const prompt = agent === 'codex' ? getAdapter(agent).cleanCodexUserText?.(rawPrompt) ?? rawPrompt : rawPrompt;
+  const rawPrompt = p.prompt || p.lastUserInput || p.last_user_input || p.user_prompt || p.user_input ||
+    p.userInput || p.user_request || p.userRequest || '';
+  const prompt = agent === 'codex'
+    ? getAdapter(agent).cleanCodexUserText?.(rawPrompt) ?? rawPrompt
+    : agent === 'antigravity' ? cleanAntigravityPrompt(rawPrompt) : rawPrompt;
   const currentTitle = p.session_name || p.sessionName || p.title || '';
-  const invocationNum = typeof p.invocationNum === 'number' ? p.invocationNum : null;
+  const invocationValue = p.invocationNum ?? p.invocation_num ?? p.invocationNumber;
+  const invocationNumber = invocationValue === '' || invocationValue === null || invocationValue === undefined
+    ? NaN : Number(invocationValue);
+  const invocationNum = Number.isFinite(invocationNumber) ? invocationNumber : null;
   const terminationReason = String(p.terminationReason || p.stop_reason || p.reason || '');
   const hasError = Boolean(p.error) || /error|fail|cancel|abort|interrupt|max_/i.test(terminationReason);
 
@@ -151,9 +191,8 @@ function resolvePolicy(record, live, cfg, fresh = false) {
 
 function initialAntigravityTitleContext(record, live, job) {
   if (job.initialTitlePending && record.initialTitlePending && !record.lastWrittenTitle && !record.locked &&
-      record.turnCount === 1 && record.initialTitleValidated && record.initialTitleObserved &&
-      record.initialTitleObserved === live.rawTitle &&
-      live.titleSource === 'unknown' && live.rawTitle === record.initialTitleObserved) {
+      record.turnCount === 1 && record.initialTitleValidated && record.initialTitleValidatedTitle &&
+      live.titleSource === 'unknown' && live.rawTitle === record.initialTitleValidatedTitle) {
     return { ...live, titleSource: 'automatic' };
   }
   return live;
@@ -189,7 +228,8 @@ function saveWrittenTitle(agent, sessionId, title, coreTitle, locked, patch, exp
     ...(patch.titles ? { aliasOriginal: patch.aliasOriginal } : {}),
     ...(locked ? {
       titles: undefined, titleRule: null, initialTitlePending: false, initialTitleValidated: false,
-      initialTitleObserved: undefined, initialTitleCreatedAt: undefined,
+      initialTitleObserved: undefined, initialTitleSource: undefined, initialTitleValidatedTitle: undefined,
+      initialTitleCreatedAt: undefined,
     } : {}),
     ...(!patch.desktopTurn && (patch.status !== 'running' && patch.statusDetail !== 'permission' || patch.eventId)
       ? { desktopPrefixes: undefined, desktopTitles: undefined, desktopTurn: undefined, desktopRunningTitles: undefined } : {}),
@@ -394,8 +434,9 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   }
   let live = { rawTitle: '' };
   let claudeReady = false;
+  const firstAntigravityInvocation = info.invocationNum === 0 || (info.invocationNum === null && !prev);
   if (agent === 'codex' || (agent === 'claude' && info.event === 'start') ||
-      (agent === 'antigravity' && info.event === 'start' && info.invocationNum === 0)) {
+      (agent === 'antigravity' && info.event === 'start' && firstAntigravityInvocation)) {
     try {
       const stored = await readLiveTitle(getAdapter(agent), info.sessionId, { ...info, immediate: true });
       if (stored.internal) return hookSuccessOutput(agent, rawEvent);
@@ -411,13 +452,15 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     : Boolean(prev?.firstPromptPending));
   const createdAt = Number(live.createdAt);
   const initialTitleCandidate = agent === 'antigravity' && !prev && info.event === 'start' &&
-    info.invocationNum === 0 && info.prompt && live.titleSource === 'unknown' && Boolean(live.rawTitle) &&
+    firstAntigravityInvocation && ['automatic', 'unknown'].includes(live.titleSource) && Boolean(live.rawTitle) &&
     Number.isFinite(createdAt) && Date.now() - createdAt >= -5000 &&
     Date.now() - createdAt <= ANTIGRAVITY_INITIAL_TITLE_WINDOW_MS;
   const initialTitlePending = agent === 'antigravity' && (initialTitleCandidate ||
     (prev?.initialTitlePending === true && prev.turnCount === 1 && info.event !== 'start'));
   const initialTitleObserved = initialTitleCandidate ? live.rawTitle
     : initialTitlePending ? prev?.initialTitleObserved : undefined;
+  const initialTitleSource = initialTitleCandidate ? live.titleSource
+    : initialTitlePending ? prev?.initialTitleSource : undefined;
   if (prev && live.previousRunningTitle) {
     prev.desktopRunningTitles = [...(prev.desktopRunningTitles || []), live.rawTitle];
   }
@@ -468,6 +511,8 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
       initialTitlePending,
       initialTitleValidated: initialTitlePending ? (initialTitleCandidate ? false : prev?.initialTitleValidated) : false,
       initialTitleObserved: initialTitlePending ? initialTitleObserved : undefined,
+      initialTitleSource: initialTitlePending ? initialTitleSource : undefined,
+      initialTitleValidatedTitle: initialTitlePending ? prev?.initialTitleValidatedTitle : undefined,
       initialTitleCreatedAt: initialTitlePending ? (live.createdAt || prev?.initialTitleCreatedAt) : undefined,
     } : {}),
     coreTitle: knownCore,
@@ -531,6 +576,27 @@ function transientTitleFailure(result) {
   return result.source === 'fallback-error' || /^HTTP (?:408|429|5\d\d)$/.test(result.error);
 }
 
+async function readWorkerContext(adapter, job, rec) {
+  const hint = {
+    event: job.event,
+    variant: job.variant ?? rec.variant,
+    transcriptPath: job.transcriptPath || rec.transcriptPath,
+    cwd: job.cwd || rec.cwd,
+    prompt: job.prompt,
+    currentTitle: rec.coreTitle,
+  };
+  let ctx = await adapter.readContext(job.sessionId, hint);
+  if (job.agent !== 'antigravity' || !job.initialTitlePending || ctx.titleSource !== 'automatic') return ctx;
+
+  for (const delay of [200, 400, 800, 1200, 1600, 1600]) {
+    await new Promise(resolve => setTimeout(resolve, delay));
+    const next = await adapter.readContext(job.sessionId, hint);
+    if (next.titleSource !== 'automatic' || next.rawTitle !== ctx.rawTitle) return next;
+    ctx = next;
+  }
+  return ctx;
+}
+
 async function processWorker(job) {
   const cfg = forAgent(loadConfig(), job.agent);
   const agentCfg = cfg?.agents?.[job.agent];
@@ -561,34 +627,40 @@ async function processWorker(job) {
   // First read context from transcript/DB (with small wait on start/stop so transcript flushes)
   await new Promise((r) => setTimeout(r, job.event === 'stop' ? 350 : 150));
 
-  const ctx = await adapter.readContext(job.sessionId, {
-    event: job.event,
-    variant: job.variant ?? rec.variant,
-    transcriptPath: job.transcriptPath || rec.transcriptPath,
-    cwd: job.cwd || rec.cwd,
-    prompt: job.prompt,
-    currentTitle: rec.coreTitle,
-  });
+  let ctx = await readWorkerContext(adapter, job, rec);
 
   if (ctx.offline) throw new Error('Cannot verify current session title while offline');
   if (ctx.internal || (rec.variant && rec.variant !== ctx.variant) || (job.variant && job.variant !== ctx.variant)) return;
   const initialTitleAge = Date.now() - Number(rec.initialTitleCreatedAt);
   const initialTitleMessages = (ctx.userMessages || []).filter(message => String(message || '').trim());
   const firstMessageMatchesPrompt = initialTitleMessages.length === 1 &&
-    initialTitleMessages[0].trim() === String(job.prompt || '').trim();
+    promptsMatch(initialTitleMessages[0], job.prompt);
+  const initialTitleInWindow = Number.isFinite(initialTitleAge) && initialTitleAge >= -5000 &&
+    initialTitleAge <= ANTIGRAVITY_INITIAL_TITLE_WINDOW_MS;
+  const sameInitialTitle = Boolean(rec.initialTitleObserved) && rec.initialTitleObserved === ctx.rawTitle &&
+    (cleanAntigravityPrompt(job.prompt) || titleOverlapsPrompt(ctx.rawTitle, initialTitleMessages[0]));
+  const nativeTransition = rec.initialTitleSource === 'automatic' && ctx.titleSource === 'unknown' &&
+    Boolean(ctx.rawTitle) && !sameInitialTitle && !looksLikeManualTitle(ctx.rawTitle) &&
+    titleOverlapsPrompt(ctx.rawTitle, initialTitleMessages[0]);
+  const initialTitleMatches = (sameInitialTitle && ['automatic', 'unknown'].includes(ctx.titleSource)) || nativeTransition;
   if (job.initialTitlePending && rec.initialTitlePending && !rec.initialTitleValidated && !rec.lastWrittenTitle &&
-      !rec.locked && rec.turnCount === 1 && rec.initialTitleObserved === ctx.rawTitle &&
-      ctx.titleSource === 'unknown' && firstMessageMatchesPrompt &&
-      Number.isFinite(initialTitleAge) && initialTitleAge >= -5000 &&
-      initialTitleAge <= ANTIGRAVITY_INITIAL_TITLE_WINDOW_MS) {
-    const saved = upsertSessionRecord(job.agent, job.sessionId, { initialTitleValidated: true }, job.eventId);
+      !rec.locked && rec.turnCount === 1 && firstMessageMatchesPrompt && initialTitleMatches && initialTitleInWindow) {
+    const saved = upsertSessionRecord(job.agent, job.sessionId, {
+      initialTitleValidated: true,
+      initialTitleValidatedTitle: ctx.rawTitle,
+      initialTitleNativeTransition: nativeTransition || undefined,
+    }, job.eventId);
     if (!saved) return;
     rec = saved;
   } else if (job.initialTitlePending && rec.initialTitlePending && !rec.initialTitleValidated && !rec.lastWrittenTitle &&
-      !rec.locked && rec.turnCount === 1 && rec.initialTitleObserved === ctx.rawTitle && ctx.titleSource === 'unknown') {
+      !rec.locked && rec.turnCount === 1 && initialTitleMessages.length === 0) {
+    return;
+  } else if (job.initialTitlePending && rec.initialTitlePending && !rec.initialTitleValidated && !rec.lastWrittenTitle &&
+      !rec.locked && rec.turnCount === 1 && (ctx.titleSource === 'unknown' || ctx.titleSource === 'automatic')) {
     const saved = upsertSessionRecord(job.agent, job.sessionId, {
       locked: true, initialTitlePending: false, initialTitleValidated: false,
-      initialTitleObserved: undefined, initialTitleCreatedAt: undefined,
+      initialTitleObserved: undefined, initialTitleSource: undefined, initialTitleValidatedTitle: undefined,
+      initialTitleNativeTransition: undefined, initialTitleCreatedAt: undefined,
     }, job.eventId);
     if (!saved) return;
     rec = saved;
@@ -598,7 +670,8 @@ async function processWorker(job) {
 
   // A full-width Desktop preview may have no space for the running marker.
   // Leave it in place until we have a summary that fits.
-  if (job.event === 'start' && baseCore && !ctx.desktopPreview && job.agent !== 'claude' && ctx.rawTitle !== rec.lastWrittenTitle) {
+  if (job.event === 'start' && baseCore && !ctx.desktopPreview && job.agent !== 'claude' &&
+      !(job.agent === 'antigravity' && job.initialTitlePending) && ctx.rawTitle !== rec.lastWrittenTitle) {
     const running = await publishStatus(job, cfg, baseCore, 'running');
     if (!running.ok) return;
   }
@@ -657,7 +730,8 @@ async function processWorker(job) {
     ...(accepted ? {
       desktopPreviewPending: undefined,
       initialTitlePending: false, initialTitleValidated: false,
-      initialTitleObserved: undefined, initialTitleCreatedAt: undefined,
+      initialTitleObserved: undefined, initialTitleSource: undefined, initialTitleValidatedTitle: undefined,
+      initialTitleNativeTransition: undefined, initialTitleCreatedAt: undefined,
       llmTitledTurn: job.turnCount || rec.turnCount || 1,
       ...(llmRes.keepTitle ? {} : { ...generatedTitleFields(llmRes, cfg), aliasOriginal: display.aliasOriginal }),
     } : {}),
@@ -938,7 +1012,8 @@ export async function renameSession(agent, sessionId, newTitleInput, { status, l
       eventId: randomUUID(), batchId: undefined,
       firstPromptPending: false,
       initialTitlePending: false, initialTitleValidated: false,
-      initialTitleObserved: undefined, initialTitleCreatedAt: undefined,
+      initialTitleObserved: undefined, initialTitleSource: undefined, initialTitleValidatedTitle: undefined,
+      initialTitleNativeTransition: undefined, initialTitleCreatedAt: undefined,
       status: finalStatus, statusDetail: detail === 'none' ? '' : detail, progress,
       attentionReason: status === undefined ? rec.attentionReason : attentionReason(detail),
       manualAt: Date.now(),
@@ -990,7 +1065,8 @@ export async function lockSession(agent, sessionId, locked, fullyLocked = false,
   const next = upsertSessionRecord(agent, sessionId, {
     locked: Boolean(locked), fullyLocked: Boolean(locked && fullyLocked), coreTitle, unlockedCore: locked ? undefined : coreTitle,
     initialTitlePending: false, initialTitleValidated: false,
-    initialTitleObserved: undefined, initialTitleCreatedAt: undefined,
+    initialTitleObserved: undefined, initialTitleSource: undefined, initialTitleValidatedTitle: undefined,
+    initialTitleNativeTransition: undefined, initialTitleCreatedAt: undefined,
     manualAt: Date.now(), desktopTurn: undefined, desktopTitles: undefined, desktopRunningTitles: undefined, variant: live.variant,
     ...(locked ? {} : { greeting: false, llmTitledTurn: 0 }),
     eventId: randomUUID(), batchId: undefined, firstPromptPending: false,
@@ -1067,7 +1143,8 @@ export async function applyRegeneratedTitle(candidate) {
     const saved = saveWrittenTitle(agent, sessionId, finalTitle, coreTitle, false, {
       eventId: randomUUID(), batchId: undefined, firstPromptPending: false,
       initialTitlePending: false, initialTitleValidated: false,
-      initialTitleObserved: undefined, initialTitleCreatedAt: undefined,
+      initialTitleObserved: undefined, initialTitleSource: undefined, initialTitleValidatedTitle: undefined,
+      initialTitleNativeTransition: undefined, initialTitleCreatedAt: undefined,
       status, statusDetail, titles, titleRule, titleStyle, titleLanguage,
       manualAt: Date.now(), greeting: false, desktopPreviewPending: undefined, lastHookModelError: '',
       llmTitledTurn: Math.max(1, latest?.turnCount || 1),

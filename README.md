@@ -188,7 +188,7 @@ node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
 - **Codex** 首次安装或命令变更后，在管理台首页挂载钩子。Windows 用户点「打开 Codex CLI」。看到 `Hooks need review` 时，若已确认全部待审项都来自 Agent Title Sync，选第 2 项 **Trust all and continue**，按回车。返回管理台看到 **4/4**，就可以关闭 CLI，在 Codex 桌面端新建会话，发送一条具体任务。
 
   需要逐项核对时，选第 1 项 **Review hooks**，或在 CLI 输入 `/hooks`。每行代表一种触发时机，`Installed` 是已安装数，`Active` 是已启用数，`Review` 是待审核数。用方向键选中待审核的行，按回车查看命令，核对后按提示信任。插件使用 `UserPromptSubmit`（发送消息）、`PermissionRequest`（请求权限）、`Stop`（本轮结束）和 `Interrupt`（中断）。
-- **Antigravity**：新会话在首次 `PreInvocation(invocationNum=0)` 时尝试生成标题。客户端不提供标题来源字段，因此仅对最近 30 秒创建、首次调用、只有一条用户消息且它与钩子提示一致的标题按当前规则重排。较早或来源不明的标题仍受保护，可在会话页解锁后用「AI 重算」处理。若管理台 RPC 地址失效，工具会从 `~/.gemini/antigravity/daemon/hub_*.json` 查找正在运行的实例并验证后更新缓存；客户端关闭时仅显示缓存标题。
+- **Antigravity**：新会话在首次 `PreInvocation(invocationNum=0)` 时尝试生成标题。客户端不提供标题来源字段，且部分版本不携带 `prompt` 或把字段序列化为字符串；工具会兼容这些字段，从首条 transcript 用户消息校验。仅对最近 30 秒创建、首次调用、只有一条用户消息且与钩子提示（若有）一致的标题按当前规则重排；若原生标题在摘要期间从 `state.summary` 切换为 `annotations.title`，会在首轮窗口内等待并只接受与首条消息有语义重叠的单次过渡。较早、来源不明或疑似手动改名的标题仍受保护，可在会话页解锁后用「AI 重算」处理。若管理台 RPC 地址失效，工具会从 `~/.gemini/antigravity/daemon/hub_*.json` 查找正在运行的实例并验证后更新缓存；客户端关闭时仅显示缓存标题。
 - **标题来源未知的客户端**：Gemini CLI、Cursor 和 OpenCode 未提供可区分自动标题与手动命名的可靠来源记录。严格保护会保留来源未知的现名，避免覆盖手动名称；确认是自动标题后，可在会话页解锁并用「AI 重算」更新。
 
 ### Codex 标题或进度没变化时
