@@ -321,7 +321,14 @@ function latestLifecycle(filePath, previous) {
       }
       if (event === 'start' && !head) state.firstStartedAt ||= at;
       if (event === 'stop') state.assistantMessage = textBlocks(payload.last_agent_message).slice(-2000) || state.assistantMessage;
-      state.current = { event, at, turnId: turnId || (event === 'start' ? '' : current?.turnId || ''), ...(event === 'error' ? { interrupted } : {}) };
+      state.current = {
+        event,
+        at,
+        turnId: turnId || (event === 'start' ? '' : current?.turnId || ''),
+        terminalType: event === 'stop' || event === 'error' ? payload.type : undefined,
+        completed: event === 'stop' && payload.type !== 'turn_aborted' && payload.status !== 'failed',
+        ...(event === 'error' ? { interrupted } : {}),
+      };
       if (event !== 'start' && state.progress) {
         state.pending.clear();
         delete state.progress.waiting;
@@ -392,5 +399,8 @@ export function confirmedDesktopStop(record, live) {
   if (lifecycle?.turnId !== turnId || lifecycle.desktopWrite?.sessionId !== sessionId ||
       lifecycle.desktopWrite.title !== rawTitle) return;
   if (lifecycle.event === 'error') return { status: 'error', statusDetail: lifecycle.interrupted === false ? 'error' : 'interrupted' };
+  if (lifecycle.completed && ['task_complete', 'turn_complete', 'turn_completed'].includes(lifecycle.terminalType)) {
+    return desktopOutcome('done', live.assistantMessage || lifecycle.assistantMessage);
+  }
   return desktopOutcome(statusDetail, live.assistantMessage || lifecycle.assistantMessage);
 }

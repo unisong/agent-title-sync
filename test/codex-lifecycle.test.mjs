@@ -127,6 +127,25 @@ test('Codex lifecycle reads the latest turn from JSONL and compressed frames, re
   assert.equal(updated.event, 'start');
 });
 
+test('completed lifecycle keeps reported HTTP failures out of the terminal state', () => {
+  const now = Date.now();
+  const file = transcript('completed-summary.jsonl', [
+    event('task_started', now - 1000, { turn_id: 'complete' }),
+    event('task_complete', now, { turn_id: 'complete', last_agent_message: '任务已完成；报告 HTTP 502，但已处理并成功重试。' }),
+  ]);
+  const lifecycle = readLifecycle(file);
+  assert.equal(lifecycle.event, 'stop');
+  assert.equal(lifecycle.terminalType, 'task_complete');
+  assert.equal(lifecycle.completed, true);
+  const failed = transcript('failed-summary.jsonl', [
+    event('task_started', now - 1000, { turn_id: 'failed' }),
+    event('turn_failed', now, { turn_id: 'failed' }),
+  ]);
+  const failedLifecycle = readLifecycle(failed);
+  assert.equal(failedLifecycle.event, 'error');
+  assert.equal(failedLifecycle.completed, false);
+});
+
 test('running progress uses the current plan, real tool results and activity timestamps without exposing arguments', () => {
   const now = Date.now();
   const file = transcript('progress.jsonl', [event('task_started', now, { turn_id: 'one' }),

@@ -100,6 +100,17 @@ async function callConversationService(method, payload, expectedTitle) {
   throw Object.assign(new Error(`Antigravity 本地服务不可用（${reason}），请启动 Antigravity 后重试`), { reason });
 }
 
+export function cleanAntigravityPrompt(value) {
+  return String(value ?? '')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
+    .replace(/<\/?USER_REQUEST>/gi, '')
+    .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, '')
+    .replace(/<\/?(?:image|local_image|attachment)\b[^>]*>/gi, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
 function parseAgyTranscript(transcriptPath) {
   const userMessages = [];
   let lastAssistant = '';
@@ -327,11 +338,11 @@ export async function readContext(sessionId, hint = {}) {
 
   const tPath = resolveCompactTranscriptPath(hint.transcriptPath, sessionId);
   const { userMessages, lastAssistant } = parseAgyTranscript(tPath);
-  if (userMessages.length === 0 && summary) {
-    userMessages.push(summary);
-  }
-  if (hint.prompt && (!userMessages.length || userMessages[userMessages.length - 1] !== hint.prompt)) {
-    userMessages.push(hint.prompt);
+  if (!hint.transcriptOnly) {
+    if (!userMessages.length && summary) userMessages.push(summary);
+    if (hint.prompt && cleanAntigravityPrompt(userMessages.at(-1)) !== cleanAntigravityPrompt(hint.prompt)) {
+      userMessages.push(hint.prompt);
+    }
   }
   return {
     sessionId,

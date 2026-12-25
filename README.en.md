@@ -172,6 +172,8 @@ The following commands use `agent-title-sync` as shorthand for `node --no-warnin
 
 ### Troubleshooting missing Codex titles or progress
 
+Codex task_complete / turn_complete lifecycle events take precedence over historical diagnostics in the final summary (for example, a reported HTTP 502 or one failed check). The ❌ state is reserved for an unresolved current blocker or an explicit task_failed / turn_aborted event.
+
 Starting with v1.5.4, the console hides the setup guide after a successful verification. If only one session keeps its old name, check its row for **标题受保护** (title protected) or a summary error before reinstalling hooks.
 
 Codex runs the naming hooks when you submit a message and when a turn ends. The Web Console can stay closed. Keep your model gateway available. On a network failure, timeout, or HTTP 408, 429 or 5xx, a first-turn worker rechecks the session, title and settings before one retry. The retry uses twice the configured timeout, capped at 60 seconds.

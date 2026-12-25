@@ -123,6 +123,8 @@ export function withProgress(config, progress) {
 export function runningTitle(core, config, progress, byteLimit = Infinity) {
   const modes = config.progressMode === 'detailed' ? ['detailed', 'stage', 'basic'] : [config.progressMode, 'basic'];
   for (const progressMode of modes) {
+    const phaseIcon = progressMode !== 'basic' && config.prefixStyle === 'emoji' ? phaseMarkers[progress?.phase] : '';
+    if (phaseIcon && String(core || '').startsWith(phaseIcon + ' ')) continue;
     const scoped = withProgress({ ...config, progressMode }, progress);
     const title = composeTitle('running', core, scoped, true, true);
     if (countGraphemes(title) <= titleWidths(config).standard && Buffer.byteLength(title) <= byteLimit) return title;
@@ -405,6 +407,8 @@ const FAILURE = /失败|报错阻塞|连接被中断|请求超时|HTTP\s*[45]\d\
 const DELIVERY = /推送|发布|部署|上传|提交|\b(?:push|deploy(?:ment)?|publish)\b/i;
 const TEST_RESULT = /本地|复测|重测|测试|\b(?:retest|tests?)\b/i;
 const BLOCKER = /(?:未能|无法)(?:执行|连接|部署|完成|通过|恢复)|(?:依然|依旧|仍然?|最终)(?:失败|报错)|(?:未|没(?:有)?|不)(?:通过|成功)|still failing|failed with exit code|did not pass/i;
+const NON_BLOCKING_FAILURE = /(?:历史|此前|之前|日志中|记录|报告|期间|单项|辅助|检查命令|上游)[^。！？!；;\n]{0,100}(?:失败(?:记录|项)?|报错|HTTP\s*[45]\d\d|请求超时|socket hang up|timed out)[^。！？!；;\n]{0,100}(?:正常显示|已(?:记录|归类|处理)|诊断(?:信息)?|不影响(?:结果|发布|本轮)|不是(?:脚本|本轮|任务)错误|结果(?:有效|正确))/i;
+const RECOVERED_FAILURE = /(?:失败|报错|error|failed|HTTP\s*[45]\d\d|请求超时|socket hang up|timed out|fatal error)[^。！？!；;\n]{0,100}(?:(?:已|已经|后来|随后|恢复|处理|修复|解决)[^。！？!；;\n]{0,40}(?:修复|解决|通过|成功|恢复|回滚成功|处理)|(?:重试|重跑|复测|重新(?:请求|运行|执行|测试))(?:后|并)?(?:已|均|全部)?(?:通过|成功))(?!率)/i;
 
 export function statusDetail(status, text = '') {
   if (status === 'error' && INTERRUPTION.test(text)) return 'interrupted';
@@ -438,6 +442,14 @@ export function heuristicInferFinalState(assistantText, eventName = 'stop', defa
       continue;
     }
     if (APPROVAL.test(clause) || REVIEW.test(clause) || /(?:请|需要|等待)(?:你|用户)?(?:先|手动)?(?:选择|确认|提供|告诉我|补充|回复|决定|测试)|(?:确认|选择)后(?:我)?才能|please (?:choose|confirm|provide|select)|which (?:one|option)/i.test(clause)) return 'waiting';
+    if (NON_BLOCKING_FAILURE.test(clause)) {
+      resolved = true;
+      continue;
+    }
+    if (RECOVERED_FAILURE.test(clause)) {
+      resolved = true;
+      continue;
+    }
     if (BLOCKER.test(clause)) return 'error';
     const previous = clauses[index - 1] || '';
     if (FAILURE.test(previous) && DELIVERY.test(previous) && TEST_RESULT.test(clause) && !DELIVERY.test(clause)) continue;

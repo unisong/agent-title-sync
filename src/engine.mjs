@@ -39,6 +39,7 @@ import {
 } from './title-utils.mjs';
 import { generatedTitleFields, summarizeTitleAndState, titleRuleId } from './llm.mjs';
 import { getAdapter } from './adapters/index.mjs';
+import { cleanAntigravityPrompt } from './adapters/antigravity.mjs';
 import { confirmedDesktopStop, readLifecycle } from './adapters/codex-rollout.mjs';
 import { ATTENTION_TYPES, PROGRESS_INTERVAL, attentionReason, currentActivity, describeSession, stageFields } from './progress.mjs';
 import { planReconciliation } from './reconcile.mjs';
@@ -50,21 +51,55 @@ export { generatedDisplay };
 export const RUNNER_SHIM_PATH = path.join(DATA_DIR, 'run.mjs');
 const ANTIGRAVITY_INITIAL_TITLE_WINDOW_MS = 30 * 1000;
 
-function cleanAntigravityPrompt(value) {
-  return String(value ?? '')
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
-    .replace(/<\/?USER_REQUEST>/gi, '')
-    .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, '')
-    .replace(/<\/?(?:image|local_image|attachment)\b[^>]*>/gi, '')
-    .replace(/\s+/gu, ' ')
-    .trim();
+const clearedInitialTitle = {
+  initialTitlePending: false, initialTitleValidated: false,
+  initialTitleObserved: undefined, initialTitleSource: undefined, initialTitleValidatedTitle: undefined,
+  initialTitleNativeTransition: undefined, initialTitleCreatedAt: undefined, initialPromptHash: undefined,
+};
+
+const NORMAL_TERMINAL_TYPES = new Set(['task_complete', 'turn_complete', 'turn_completed', 'no_tool_call',
+  'terminal_step_type', 'terminal_custom_hook', 'injected_response']);
+
+function errorSignal(value) {
+  if (!value) return false;
+  if (typeof value === 'object') return Object.values(value).some(errorSignal);
+  if (typeof value !== 'string') return Boolean(value);
+  const text = value.trim().toLowerCase();
+  return Boolean(text) && !/^(?:false|null|undefined|none|no[_ -]?error|success|completed?(?:[_ -]without[_ -]?error)?|done|idle)$/i.test(text);
 }
 
-function promptsMatch(first, hookPrompt) {
-  const expected = cleanAntigravityPrompt(hookPrompt);
-  const actual = cleanAntigravityPrompt(first);
-  return Boolean(actual) && (!expected || actual === expected);
+function terminationKind(value) {
+  const text = String(value || '').trim().toUpperCase().replace(/[ -]+/g, '_');
+  if (!text || /^(?:NO_ERROR|SUCCESS|COMPLETED?(?:_WITHOUT_?ERROR)?|DONE|IDLE|NO_TOOL_CALL|TERMINAL_STEP_TYPE|TERMINAL_CUSTOM_HOOK|INJECTED_RESPONSE)$/.test(text)) return '';
+  if (/^(?:USER_CANCELED|USER_CANCELLED|CANCELLED|CANCELED|ABORTED|INTERRUPTED)$/.test(text)) return 'interrupted';
+  if (/^(?:ERROR|FAILED|FAILURE|TASK_FAILED|TURN_FAILED|TURN_ABORTED|MAX_INVOCATIONS|MAX_FORCED_INVOCATIONS|MAX_TOKEN(?:_BUDGET)?(?:_EXCEEDED)?|.*_ERROR)$/.test(text)) return 'error';
+  return '';
+}
+
+function currentStopBlocker(text) {
+  return /(?:仍(?:然)?|依旧|最终|当前|目前|尚未|无法|未能|未通过|failed with exit code|still failing|did not pass|部署失败[。！？!；;]?$|测试失败[。！？!；;]?$)/iu.test(String(text || '').slice(-900));
+}
+
+function codexLifecycleStop(lifecycle, info) {
+  if (!lifecycle || lifecycle.event !== 'stop' || lifecycle.completed === false) return false;
+  if (info.turnId && lifecycle.turnId && info.turnId !== lifecycle.turnId) return false;
+  return NORMAL_TERMINAL_TYPES.has(lifecycle.terminalType) || lifecycle.completed === true;
+}
+
+function codexStopStatus(assistantMessage, lifecycle) {
+  const inferred = heuristicInferFinalState(assistantMessage, 'stop');
+  if (inferred === 'waiting') return 'waiting';
+  if (inferred === 'error' && currentStopBlocker(assistantMessage)) return 'error';
+  return 'done';
+}
+
+function promptHash(prompt) {
+  return prompt ? createHash('sha256').update(prompt).digest('hex') : undefined;
+}
+
+function recentAntigravitySession(createdAt) {
+  const age = Date.now() - Number(createdAt);
+  return age >= -5000 && age <= ANTIGRAVITY_INITIAL_TITLE_WINDOW_MS;
 }
 
 function titleOverlapsPrompt(title, prompt) {
@@ -129,11 +164,12 @@ function normalizePayload(agent, event, rawPayload) {
     ? NaN : Number(invocationValue);
   const invocationNum = Number.isFinite(invocationNumber) ? invocationNumber : null;
   const terminationReason = String(p.terminationReason || p.stop_reason || p.reason || '');
-  const hasError = Boolean(p.error) || /error|fail|cancel|abort|interrupt|max_/i.test(terminationReason);
+  const reasonKind = terminationKind(terminationReason);
+  const hasError = errorSignal(p.error) || Boolean(reasonKind);
 
   let mappedEvent = String(event || '').toLowerCase();
   if (agent === 'antigravity' && mappedEvent === 'stop') {
-    if (p.error || /ERROR|USER_CANCELED|MAX_INVOCATIONS|MAX_TOKEN/i.test(terminationReason)) {
+    if (hasError) {
       mappedEvent = 'error';
     }
   } else if (mappedEvent === 'stopfailure' || mappedEvent === 'interrupt') {
@@ -164,6 +200,7 @@ function normalizePayload(agent, event, rawPayload) {
     currentTitle: String(currentTitle || ''),
     invocationNum,
     terminationReason,
+    reasonKind,
     hasError,
     turnId: p.turn_id || p.turnId || '',
     assistantMessage: String(p.last_assistant_message || p.lastAssistantMessage || p.response || ''),
@@ -227,9 +264,7 @@ function saveWrittenTitle(agent, sessionId, title, coreTitle, locked, patch, exp
     ...(history ? { promptFallback: history.beforePrompt && history.promptCore === coreTitle || undefined } : {}),
     ...(patch.titles ? { aliasOriginal: patch.aliasOriginal } : {}),
     ...(locked ? {
-      titles: undefined, titleRule: null, initialTitlePending: false, initialTitleValidated: false,
-      initialTitleObserved: undefined, initialTitleSource: undefined, initialTitleValidatedTitle: undefined,
-      initialTitleCreatedAt: undefined,
+      titles: undefined, titleRule: null, ...clearedInitialTitle,
     } : {}),
     ...(!patch.desktopTurn && (patch.status !== 'running' && patch.statusDetail !== 'permission' || patch.eventId)
       ? { desktopPrefixes: undefined, desktopTitles: undefined, desktopTurn: undefined, desktopRunningTitles: undefined } : {}),
@@ -434,6 +469,7 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   }
   let live = { rawTitle: '' };
   let claudeReady = false;
+  let retryInitialRead = false;
   const firstAntigravityInvocation = info.invocationNum === 0 || (info.invocationNum === null && !prev);
   if (agent === 'codex' || (agent === 'claude' && info.event === 'start') ||
       (agent === 'antigravity' && info.event === 'start' && firstAntigravityInvocation)) {
@@ -441,26 +477,23 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
       const stored = await readLiveTitle(getAdapter(agent), info.sessionId, { ...info, immediate: true });
       if (stored.internal) return hookSuccessOutput(agent, rawEvent);
       live = stored;
-      if (!stored.rawTitle && info.currentTitle) live = { rawTitle: info.currentTitle };
+      if (!stored.rawTitle && info.currentTitle) {
+        live = agent === 'antigravity' ? { ...stored, rawTitle: info.currentTitle, titleSource: 'unknown' } : { rawTitle: info.currentTitle };
+      }
       claudeReady = agent === 'claude';
-    } catch {}
+    } catch {
+      retryInitialRead = agent === 'antigravity' && !prev;
+    }
   }
   const firstPromptEcho = live.titleSource === 'prompt' && live.rawTitle === info.prompt.trim() &&
     live.createdAt > Date.now() - 60000;
   const firstPromptPending = agent === 'codex' && (info.event === 'start'
     ? !prev && Boolean(info.prompt) && (live.titleSource === 'automatic' || firstPromptEcho)
     : Boolean(prev?.firstPromptPending));
-  const createdAt = Number(live.createdAt);
-  const initialTitleCandidate = agent === 'antigravity' && !prev && info.event === 'start' &&
-    firstAntigravityInvocation && ['automatic', 'unknown'].includes(live.titleSource) && Boolean(live.rawTitle) &&
-    Number.isFinite(createdAt) && Date.now() - createdAt >= -5000 &&
-    Date.now() - createdAt <= ANTIGRAVITY_INITIAL_TITLE_WINDOW_MS;
+  const initialTitleCandidate = retryInitialRead || (agent === 'antigravity' && !prev && info.event === 'start' &&
+    firstAntigravityInvocation && ['automatic', 'unknown'].includes(live.titleSource) && recentAntigravitySession(live.createdAt));
   const initialTitlePending = agent === 'antigravity' && (initialTitleCandidate ||
     (prev?.initialTitlePending === true && prev.turnCount === 1 && info.event !== 'start'));
-  const initialTitleObserved = initialTitleCandidate ? live.rawTitle
-    : initialTitlePending ? prev?.initialTitleObserved : undefined;
-  const initialTitleSource = initialTitleCandidate ? live.titleSource
-    : initialTitlePending ? prev?.initialTitleSource : undefined;
   if (prev && live.previousRunningTitle) {
     prev.desktopRunningTitles = [...(prev.desktopRunningTitles || []), live.rawTitle];
   }
@@ -471,8 +504,17 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   const firstTask = starting && prev?.greeting && !greeting;
   const preserve = locked || agentCfg.autoRename === false || cfg.protectionMode === 'status-only';
   const turnCount = starting ? (firstTask ? 1 : (prev?.turnCount || 0) + 1) : prev?.turnCount || 1;
+  let lifecycle;
+  if (agent === 'codex' && ['stop', 'error'].includes(info.event)) {
+    try { lifecycle = readLifecycle(info.transcriptPath || prev?.transcriptPath, 0); } catch {}
+  }
+  const normalCodexStop = agent === 'codex' && String(rawEvent || '').toLowerCase() === 'stop' && codexLifecycleStop(lifecycle, info);
+  if (normalCodexStop) {
+    info.event = 'stop';
+    info.hasError = false;
+  }
   const desktopStop = agent === 'codex' && agentCfg.desktopSync && info.event === 'stop'
-    ? confirmedDesktopStop(prev, { ...info, ...live }) : undefined;
+    ? confirmedDesktopStop(prev, { ...(lifecycle || {}), ...info, ...live }) : undefined;
   const immediateStatus =
     info.event === 'start'
       ? 'running'
@@ -480,10 +522,13 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
         ? 'waiting'
         : info.event === 'error'
           ? 'error'
-          : desktopStop?.status ?? heuristicInferFinalState(info.assistantMessage, 'stop');
+          : normalCodexStop
+            ? codexStopStatus(info.assistantMessage, lifecycle)
+            : desktopStop?.status ?? heuristicInferFinalState(info.assistantMessage, 'stop');
   const detail = info.event === 'wait' && /permission/i.test(rawEvent) ? 'permission'
     : /interrupt|cancel|abort/i.test(`${rawEvent} ${info.terminationReason}`) ? 'interrupted'
-      : desktopStop?.statusDetail ?? statusDetail(immediateStatus, info.assistantMessage);
+      : normalCodexStop ? statusDetail(immediateStatus, info.assistantMessage)
+        : desktopStop?.statusDetail ?? statusDetail(immediateStatus, info.assistantMessage);
   const budget = titleBudget(cfg, agent, detail);
   const knownCore = live.desktopPreview ? coreTitle : initialTitleCandidate ? parseTitlePrefix(live.rawTitle, cfg).coreTitle
     : preserve || (prev?.coreTitle && !firstTask) || !info.prompt
@@ -507,14 +552,11 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     statusDetail: detail,
     attentionReason: attentionReason(detail, info.assistantMessage),
     firstPromptPending,
-    ...(agent === 'antigravity' ? {
-      initialTitlePending,
-      initialTitleValidated: initialTitlePending ? (initialTitleCandidate ? false : prev?.initialTitleValidated) : false,
-      initialTitleObserved: initialTitlePending ? initialTitleObserved : undefined,
-      initialTitleSource: initialTitlePending ? initialTitleSource : undefined,
-      initialTitleValidatedTitle: initialTitlePending ? prev?.initialTitleValidatedTitle : undefined,
-      initialTitleCreatedAt: initialTitlePending ? (live.createdAt || prev?.initialTitleCreatedAt) : undefined,
-    } : {}),
+    ...(initialTitleCandidate ? {
+      initialTitlePending: true, initialTitleValidated: false,
+      initialTitleObserved: live.titleSource === 'unknown' ? live.rawTitle : undefined, initialTitleSource: live.titleSource,
+      initialTitleCreatedAt: live.createdAt, initialPromptHash: promptHash(info.prompt),
+    } : agent === 'antigravity' && !initialTitlePending ? clearedInitialTitle : {}),
     coreTitle: knownCore,
     status: immediateStatus,
     locked,
@@ -577,6 +619,7 @@ function transientTitleFailure(result) {
 }
 
 async function readWorkerContext(adapter, job, rec) {
+  const verifyTranscript = job.agent === 'antigravity' && job.initialTitlePending && !rec.initialTitleValidated;
   const hint = {
     event: job.event,
     variant: job.variant ?? rec.variant,
@@ -584,17 +627,43 @@ async function readWorkerContext(adapter, job, rec) {
     cwd: job.cwd || rec.cwd,
     prompt: job.prompt,
     currentTitle: rec.coreTitle,
+    transcriptOnly: verifyTranscript,
   };
   let ctx = await adapter.readContext(job.sessionId, hint);
-  if (job.agent !== 'antigravity' || !job.initialTitlePending || ctx.titleSource !== 'automatic') return ctx;
+  if (!verifyTranscript) return ctx;
 
+  let observedAnnotation = rec.initialTitleObserved;
   for (const delay of [200, 400, 800, 1200, 1600, 1600]) {
+    if (ctx.offline) break;
+    if (ctx.titleSource !== 'automatic') {
+      observedAnnotation ||= ctx.rawTitle;
+      if (ctx.userMessages?.length || ctx.rawTitle !== observedAnnotation) break;
+    }
     await new Promise(resolve => setTimeout(resolve, delay));
-    const next = await adapter.readContext(job.sessionId, hint);
-    if (next.titleSource !== 'automatic' || next.rawTitle !== ctx.rawTitle) return next;
-    ctx = next;
+    ctx = await adapter.readContext(job.sessionId, hint);
   }
-  return ctx;
+  return { ...ctx, observedAnnotation };
+}
+
+function checkInitialAntigravityTitle(record, ctx, job) {
+  if (ctx.observedAnnotation && ctx.observedAnnotation !== ctx.rawTitle) return 'title-changed';
+  if (!ctx.userMessages?.length) return 'missing-transcript';
+  if (ctx.userMessages.length !== 1) return 'multiple-inputs';
+  const first = cleanAntigravityPrompt(ctx.userMessages[0]);
+  const expected = record.initialPromptHash || promptHash(cleanAntigravityPrompt(job.prompt));
+  if (!first || (expected && promptHash(first) !== expected)) return 'prompt-mismatch';
+  const observedAtStart = Boolean(record.initialTitleSource && ctx.rawTitle && record.initialTitleObserved === ctx.rawTitle);
+  if (!observedAtStart && !recentAntigravitySession(record.initialTitleCreatedAt ?? ctx.createdAt)) return 'outside-window';
+  if (ctx.titleSource === 'automatic' && record.initialTitleSource !== 'unknown') return 'automatic';
+  if (ctx.titleSource !== 'unknown') return 'title-changed';
+  if (record.initialTitleSource === 'unknown' && observedAtStart &&
+      (expected || titleOverlapsPrompt(ctx.rawTitle, first))) {
+    return 'initial';
+  }
+  if (record.initialTitleSource !== 'unknown' && !looksLikeManualTitle(ctx.rawTitle) && titleOverlapsPrompt(ctx.rawTitle, first)) {
+    return record.initialTitleSource === 'automatic' ? 'native-transition' : 'delayed-read';
+  }
+  return 'title-changed';
 }
 
 async function processWorker(job) {
@@ -627,41 +696,28 @@ async function processWorker(job) {
   // First read context from transcript/DB (with small wait on start/stop so transcript flushes)
   await new Promise((r) => setTimeout(r, job.event === 'stop' ? 350 : 150));
 
-  let ctx = await readWorkerContext(adapter, job, rec);
+  const ctx = await readWorkerContext(adapter, job, rec);
 
   if (ctx.offline) throw new Error('Cannot verify current session title while offline');
   if (ctx.internal || (rec.variant && rec.variant !== ctx.variant) || (job.variant && job.variant !== ctx.variant)) return;
-  const initialTitleAge = Date.now() - Number(rec.initialTitleCreatedAt);
-  const initialTitleMessages = (ctx.userMessages || []).filter(message => String(message || '').trim());
-  const firstMessageMatchesPrompt = initialTitleMessages.length === 1 &&
-    promptsMatch(initialTitleMessages[0], job.prompt);
-  const initialTitleInWindow = Number.isFinite(initialTitleAge) && initialTitleAge >= -5000 &&
-    initialTitleAge <= ANTIGRAVITY_INITIAL_TITLE_WINDOW_MS;
-  const sameInitialTitle = Boolean(rec.initialTitleObserved) && rec.initialTitleObserved === ctx.rawTitle &&
-    (cleanAntigravityPrompt(job.prompt) || titleOverlapsPrompt(ctx.rawTitle, initialTitleMessages[0]));
-  const nativeTransition = rec.initialTitleSource === 'automatic' && ctx.titleSource === 'unknown' &&
-    Boolean(ctx.rawTitle) && !sameInitialTitle && !looksLikeManualTitle(ctx.rawTitle) &&
-    titleOverlapsPrompt(ctx.rawTitle, initialTitleMessages[0]);
-  const initialTitleMatches = (sameInitialTitle && ['automatic', 'unknown'].includes(ctx.titleSource)) || nativeTransition;
+  let initialTitleCheck;
   if (job.initialTitlePending && rec.initialTitlePending && !rec.initialTitleValidated && !rec.lastWrittenTitle &&
-      !rec.locked && rec.turnCount === 1 && firstMessageMatchesPrompt && initialTitleMatches && initialTitleInWindow) {
-    const saved = upsertSessionRecord(job.agent, job.sessionId, {
-      initialTitleValidated: true,
-      initialTitleValidatedTitle: ctx.rawTitle,
-      initialTitleNativeTransition: nativeTransition || undefined,
-    }, job.eventId);
-    if (!saved) return;
-    rec = saved;
-  } else if (job.initialTitlePending && rec.initialTitlePending && !rec.initialTitleValidated && !rec.lastWrittenTitle &&
-      !rec.locked && rec.turnCount === 1 && initialTitleMessages.length === 0) {
-    return;
-  } else if (job.initialTitlePending && rec.initialTitlePending && !rec.initialTitleValidated && !rec.lastWrittenTitle &&
-      !rec.locked && rec.turnCount === 1 && (ctx.titleSource === 'unknown' || ctx.titleSource === 'automatic')) {
-    const saved = upsertSessionRecord(job.agent, job.sessionId, {
-      locked: true, initialTitlePending: false, initialTitleValidated: false,
-      initialTitleObserved: undefined, initialTitleSource: undefined, initialTitleValidatedTitle: undefined,
-      initialTitleNativeTransition: undefined, initialTitleCreatedAt: undefined,
-    }, job.eventId);
+      !rec.locked && rec.turnCount === 1) {
+    initialTitleCheck = checkInitialAntigravityTitle(rec, ctx, job);
+    if (initialTitleCheck === 'missing-transcript' && job.event === 'start') {
+      const observed = ctx.observedAnnotation || (ctx.titleSource === 'unknown' && ctx.rawTitle);
+      if (observed && !rec.initialTitleObserved && recentAntigravitySession(ctx.createdAt)) {
+        upsertSessionRecord(job.agent, job.sessionId, { initialTitleObserved: observed }, job.eventId);
+      }
+      appendEventLog({ agent: job.agent, sessionId: job.sessionId, event: job.event, action: 'deferred', initialTitleCheck });
+      return;
+    }
+    const validated = ['initial', 'automatic', 'native-transition', 'delayed-read'].includes(initialTitleCheck);
+    const saved = upsertSessionRecord(job.agent, job.sessionId, validated ? {
+      initialTitleValidated: true, initialTitleValidatedTitle: ctx.rawTitle,
+      initialTitleNativeTransition: initialTitleCheck === 'native-transition' || undefined,
+      initialPromptHash: undefined,
+    } : { locked: true, ...clearedInitialTitle }, job.eventId);
     if (!saved) return;
     rec = saved;
   }
@@ -729,9 +785,7 @@ async function processWorker(job) {
     ...(job.agent === 'codex' && allowTitle ? { lastHookModelError: llmRes.error || display.error || '' } : {}),
     ...(accepted ? {
       desktopPreviewPending: undefined,
-      initialTitlePending: false, initialTitleValidated: false,
-      initialTitleObserved: undefined, initialTitleSource: undefined, initialTitleValidatedTitle: undefined,
-      initialTitleNativeTransition: undefined, initialTitleCreatedAt: undefined,
+      ...clearedInitialTitle,
       llmTitledTurn: job.turnCount || rec.turnCount || 1,
       ...(llmRes.keepTitle ? {} : { ...generatedTitleFields(llmRes, cfg), aliasOriginal: display.aliasOriginal }),
     } : {}),
@@ -745,6 +799,7 @@ async function processWorker(job) {
     sessionId: job.sessionId,
     event: job.event,
     action: wr.locked && llmRes.source === 'llm' ? 'status-only' : llmRes.source,
+    initialTitleCheck,
     model: llmRes.model,
     latencyMs: llmRes.latencyMs,
     status: finalStatus,
@@ -1011,9 +1066,7 @@ export async function renameSession(agent, sessionId, newTitleInput, { status, l
     const saved = saveWrittenTitle(agent, sessionId, finalTitle, coreTitle, nextLocked, {
       eventId: randomUUID(), batchId: undefined,
       firstPromptPending: false,
-      initialTitlePending: false, initialTitleValidated: false,
-      initialTitleObserved: undefined, initialTitleSource: undefined, initialTitleValidatedTitle: undefined,
-      initialTitleNativeTransition: undefined, initialTitleCreatedAt: undefined,
+      ...clearedInitialTitle,
       status: finalStatus, statusDetail: detail === 'none' ? '' : detail, progress,
       attentionReason: status === undefined ? rec.attentionReason : attentionReason(detail),
       manualAt: Date.now(),
@@ -1064,9 +1117,7 @@ export async function lockSession(agent, sessionId, locked, fullyLocked = false,
   const { coreTitle } = resolveTitleProtection(rec, live);
   const next = upsertSessionRecord(agent, sessionId, {
     locked: Boolean(locked), fullyLocked: Boolean(locked && fullyLocked), coreTitle, unlockedCore: locked ? undefined : coreTitle,
-    initialTitlePending: false, initialTitleValidated: false,
-    initialTitleObserved: undefined, initialTitleSource: undefined, initialTitleValidatedTitle: undefined,
-    initialTitleNativeTransition: undefined, initialTitleCreatedAt: undefined,
+    ...clearedInitialTitle,
     manualAt: Date.now(), desktopTurn: undefined, desktopTitles: undefined, desktopRunningTitles: undefined, variant: live.variant,
     ...(locked ? {} : { greeting: false, llmTitledTurn: 0 }),
     eventId: randomUUID(), batchId: undefined, firstPromptPending: false,
@@ -1142,9 +1193,7 @@ export async function applyRegeneratedTitle(candidate) {
   if (wr.ok) {
     const saved = saveWrittenTitle(agent, sessionId, finalTitle, coreTitle, false, {
       eventId: randomUUID(), batchId: undefined, firstPromptPending: false,
-      initialTitlePending: false, initialTitleValidated: false,
-      initialTitleObserved: undefined, initialTitleSource: undefined, initialTitleValidatedTitle: undefined,
-      initialTitleNativeTransition: undefined, initialTitleCreatedAt: undefined,
+      ...clearedInitialTitle,
       status, statusDetail, titles, titleRule, titleStyle, titleLanguage,
       manualAt: Date.now(), greeting: false, desktopPreviewPending: undefined, lastHookModelError: '',
       llmTitledTurn: Math.max(1, latest?.turnCount || 1),

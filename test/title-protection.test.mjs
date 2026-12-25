@@ -389,6 +389,150 @@ test('Antigravity keeps an old unknown title locked', async context => {
   assert.equal(globalThis.fetch.mock.callCount(), 0);
 });
 
+async function runAntigravityTranscript(context, messages, hookPrompt, { stopFirst = false, delayMs = 0 } = {}) {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleStyle: 'keywords', protectionMode: 'strict', keywordSeparator: '•' });
+  config.saveAgyEndpoint('127.0.0.1:12345', 'mock');
+  const id = context.name;
+  const transcriptPath = path.join(home, 'transcript.jsonl');
+  fs.writeFileSync(transcriptPath, messages.map(content => JSON.stringify({ type: 'USER_INPUT', content })).join('\n'));
+  const conversation = {
+    id, metadata: { createTime: new Date().toISOString() },
+    annotations: { title: '示例站点的开发者计划' }, state: { summary: '查询示例站点' },
+  };
+  let generations = 0;
+  context.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/GetConversation')) return Response.json({ conversation });
+    if (url.endsWith('/UpdateConversation')) {
+      conversation.annotations = JSON.parse(options.body).annotations;
+      return Response.json({});
+    }
+    generations++;
+    const content = JSON.stringify({ keyword: '示例站点', summaries: {
+      short: '查询规则', standard: '核实开发者计划规则', detailed: '核实开发者计划规则与使用建议',
+    }, keepTitle: false, state: 'done' });
+    return Response.json({ choices: [{ message: { content } }] });
+  });
+  const jobs = [];
+  const payload = { conversationId: id, transcriptPath, invocationNum: 0 };
+  await handleHookEvent('antigravity', 'PreInvocation', { ...payload, last_user_input: hookPrompt }, job => jobs.push(job));
+  if (delayMs) {
+    const now = Date.now();
+    context.mock.method(Date, 'now', () => now + delayMs);
+  }
+  if (stopFirst) await handleHookEvent('antigravity', 'Stop', payload, job => jobs.push(job));
+  for (const job of jobs) await runAsyncWorker(job);
+  return { title: conversation.annotations.title, generations, record: config.getSessionRecord('antigravity', id) };
+}
+
+test('Antigravity counts a multiline transcript and its normalized hook as a single first input', async context => {
+  const input = '查询示例站点\r\n开发者计划的规则\n有哪些使用技巧？';
+  const message = '<USER_REQUEST>' + input + '</USER_REQUEST><ADDITIONAL_METADATA>metadata</ADDITIONAL_METADATA>';
+  const result = await runAntigravityTranscript(context, [message], input);
+  assert.equal(result.title, '⏳ 示例站点 • 核实开发者计划规则');
+  assert.equal(result.generations, 1);
+  assert.equal(result.record.locked, false);
+});
+
+test('Antigravity checks the complete first input even with image wrappers and a truncated worker prompt', async context => {
+  const input = '查询示例站点 ' + '开发者计划规则'.repeat(510) + ' 末尾';
+  const result = await runAntigravityTranscript(context, [input + '<image name="sample">preview</image>'], input);
+  assert.equal(result.title, '⏳ 示例站点 • 核实开发者计划规则');
+  assert.equal(result.record.llmTitledTurn, 1);
+});
+
+test('Antigravity protects distinct long inputs with matching prefixes when Stop overtakes the first worker', async context => {
+  const prefix = '查询示例站点 ' + '开发者计划规则'.repeat(510);
+  const result = await runAntigravityTranscript(context, [prefix + '甲'], prefix + '乙', { stopFirst: true });
+  assert.equal(result.record.locked, true);
+  assert.equal(result.generations, 0);
+});
+
+test('Antigravity preserves two real user messages even when both normalize to the same text', async context => {
+  const message = '查询示例站点\n开发者计划规则';
+  const result = await runAntigravityTranscript(context, [message, message], message);
+  assert.equal(result.record.locked, true);
+  assert.equal(result.generations, 0);
+});
+
+test('Antigravity verifies the original input when the same first title survives a delayed Stop', async context => {
+  const input = '查询示例站点\n开发者计划规则';
+  const result = await runAntigravityTranscript(context, [input], input, { stopFirst: true, delayMs: 45000 });
+  assert.equal(result.title, '✅ 示例站点 • 核实开发者计划规则');
+  assert.equal(result.record.locked, false);
+  assert.equal(result.generations, 1);
+});
+
+test('Antigravity Stop without a transcript keeps the native title and publishes the terminal status', async context => {
+  const result = await runAntigravityTranscript(context, [], '查询示例站点', { stopFirst: true });
+  assert.equal(result.title, '✅ 示例站点的开发者计划');
+  assert.equal(result.generations, 0);
+});
+
+for (const age of [1000, 60000]) {
+  test('Antigravity rechecks creation time after the first client read fails, age ' + age, async context => {
+    const settings = config.loadConfig();
+    context.after(() => config.saveConfig(settings));
+    config.updateConfig({ titleStyle: 'keywords', protectionMode: 'strict', keywordSeparator: '•' });
+    const prompt = '修复首轮标题格式';
+    const session = mockInitialAntigravity(context);
+    session.createdAt = Date.now() - age;
+    const adapter = ADAPTERS.antigravity;
+    const readTitle = adapter.readTitle;
+    adapter.readTitle = async () => { throw new Error('Conversation not ready'); };
+    const jobs = [];
+    await handleHookEvent('antigravity', 'PreInvocation', { conversationId: session.id, invocationNum: 0, prompt }, job => jobs.push(job));
+    adapter.readTitle = readTitle;
+    await runAsyncWorker(jobs[0]);
+    const fresh = age === 1000;
+    assert.equal(session.title, fresh ? '⏳ Agent Title Sync • 修复 Antigravity 首轮标题格式' : '⏳ Antigravity 自动标题');
+    assert.equal(config.getSessionRecord('antigravity', session.id).locked, !fresh);
+    assert.equal(globalThis.fetch.mock.callCount(), fresh ? 1 : 0);
+  });
+}
+
+test('Antigravity preserves a related manual rename while waiting for the transcript', async context => {
+  const prompt = '查询示例站点开发者计划规则';
+  const session = mockAntigravityInitialRace(context, { initialTitle: '', initialSource: 'automatic', prompt });
+  const adapter = ADAPTERS.antigravity;
+  const readContext = adapter.readContext;
+  let reads = 0;
+  adapter.readContext = async () => {
+    reads++;
+    session.titleSource = 'unknown';
+    session.title = reads === 1 ? '示例站点开发者计划' : '示例站点私人笔记';
+    session.userMessages = reads === 1 ? [] : [prompt];
+    return readContext();
+  };
+  const jobs = [];
+  await handleHookEvent('antigravity', 'PreInvocation', { conversationId: session.id, invocationNum: 0, prompt }, job => jobs.push(job));
+  await runAsyncWorker(jobs[0]);
+  assert.equal(session.title, '⏳ 示例站点私人笔记');
+  assert.equal(config.getSessionRecord('antigravity', session.id).locked, true);
+  assert.equal(globalThis.fetch.mock.callCount(), 0);
+});
+
+test('Antigravity Stop only treats explicit terminal errors as failures', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ protectionMode: 'strict' });
+  const run = async (sessionId, reason, error) => {
+    config.upsertSessionRecord('antigravity', sessionId, {
+      coreTitle: '任务', lastWrittenCore: '任务', lastWrittenTitle: '⏳ 任务',
+      status: 'running', turnCount: 1, eventId: 'seed', locked: false,
+    });
+    await handleHookEvent('antigravity', 'Stop', {
+      conversationId: sessionId, terminationReason: reason, error, last_assistant_message: '已完成',
+    }, () => {});
+    return config.getSessionRecord('antigravity', sessionId);
+  };
+  assert.equal((await run('agy-stop-no-error', 'NO_ERROR', false)).status, 'done');
+  assert.equal((await run('agy-stop-completed', 'completed_without_error', false)).status, 'done');
+  assert.equal((await run('agy-stop-canceled', 'USER_CANCELED', false)).statusDetail, 'interrupted');
+  assert.equal((await run('agy-stop-error', 'ERROR', true)).status, 'error');
+});
+
 test('restyle reuses cached variants and rollback checks the batch, active name and prior lock', async context => {
   const settings = config.loadConfig();
   context.after(() => config.saveConfig(settings));

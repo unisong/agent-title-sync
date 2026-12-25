@@ -260,11 +260,11 @@ test('delayed Desktop echoes of basic and detailed progress keep the original te
 
 test('a confirmed Desktop result survives Stop, deferred classification and reconciliation only in its own turn', async () => {
   const { handleHookEvent, runAsyncWorker } = await import('../src/engine.mjs');
-  const { readLifecycle } = await import('../src/adapters/codex-rollout.mjs');
+  const { confirmedDesktopStop, readLifecycle } = await import('../src/adapters/codex-rollout.mjs');
   config.updateConfig({ agents: { codex: { desktopSync: true } }, llm: { enabled: false } });
   const sessionId = 'desktop-result';
   const transcriptPath = path.join(home, 'desktop-result.jsonl');
-  const desktopTitles = { done: `✅ ${name}`, review: `📋 ${name}`, running: record.lastWrittenTitle };
+  const desktopTitles = { done: `✅ ${name}`, review: `📋 ${name}`, error: `❌ ${name}`, running: record.lastWrittenTitle };
   const append = (type, data = {}) => fs.appendFileSync(transcriptPath, JSON.stringify({
     timestamp: new Date(now).toISOString(), type: 'event_msg', payload: { type, turn_id: record.turnId, thread_id: sessionId, ...data },
   }) + '\n');
@@ -290,6 +290,13 @@ test('a confirmed Desktop result survives Stop, deferred classification and reco
   assert.equal((await preview())[0].statusDetail, 'review');
   const completed = { rawTitle: desktopTitles.done, desktopWrite: { sessionId, title: desktopTitles.done } };
   assert.equal((await preview(completed))[0].statusDetail, 'done');
+  const terminal = confirmedDesktopStop({ ...record, desktopTurn: 'original', desktopTitles }, {
+    rawTitle: desktopTitles.error, sessionId, turnId: record.turnId, event: 'stop', at: now,
+    terminalType: 'task_complete', completed: true,
+    desktopWrite: { sessionId, title: desktopTitles.error },
+    assistantMessage: '任务已完成；报告 HTTP 502，但已处理并成功重试。',
+  });
+  assert.equal(terminal.statusDetail, 'done');
   assert.equal((await preview({ ...completed, assistantMessage: '部署仍失败。' }))[0].statusDetail, 'error');
   assert.equal((await preview({ ...completed, assistantMessage: '等待 P2 整阶段验收。' }))[0].statusDetail, 'review');
   for (const interrupted of [true, false]) {

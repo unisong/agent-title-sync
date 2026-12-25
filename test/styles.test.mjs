@@ -37,6 +37,9 @@ test('only real commands and valid plans produce stages and counts, and markers 
   scoped.llm.maxTitleChars = 60;
   scoped.prefixPosition = 'suffix';
   assert.equal(runningTitle(core, scoped, progress), `${core} 🔧 修改中 2/5`);
+  scoped.prefixPosition = 'prefix';
+  assert.equal(runningTitle('🔍 HDMI项目 • 设计 MCU 与 GSV9001 烧录即带版本号方案', scoped, { phase: 'investigate' }),
+    '⏳ 🔍 HDMI项目 • 设计 MCU 与 GSV9001 烧录即带版本号方案');
 });
 
 test('stalls require current idle evidence and explicit waits take precedence without changing stored state', () => {
@@ -370,6 +373,12 @@ test('current blockers outrank completed substeps, while historical errors and p
     ['测试全部通过，失败 10 项。', 'error'],
     ['已修复 socket hang up，回归测试全部通过。', 'done'],
     ['已修复，socket hang up 已不再出现。', 'done'],
+    ['Oracle HTTP 502 已自动重试并成功，任务完成。', 'done'],
+    ['Oracle HTTP 502 已处理，重新请求成功。', 'done'],
+    ['两条历史 Chatflowsai 失败记录均正常显示为响应中断。', 'done'],
+    ['已完成全部修改，之前的部署失败已回滚成功。', 'done'],
+    ['已完成全部修改，测试失败项已全部修复。', 'done'],
+    ['Oracle HTTP 502 重试后仍失败，部署未完成。', 'error'],
     ['已完成预检，但部署失败。', 'error'],
     ['已完成预检。请选择生产环境或测试环境，收到确认后我才能继续。', 'waiting'],
     ['请提供部署所需的项目编号，缺少该信息无法继续。', 'waiting'],
