@@ -209,7 +209,7 @@ When loading a v1 configuration, the tool treats the old defaults of 22 and 28 a
 
 The **keyword + project summary** style puts one recognizable project, product or topic on the left and a short action on the right, as in `Magpie • Configure gemini-4-neon1`. The tool assembles all three title variants locally and skips writing a new title if the model response fails the format check.
 
-In Codex, the short setting estimates sidebar space and prefers a shorter complete title for the same project. If the summary still runs long, the tool may make one extra model request within the original timeout, sending only the project name and summary. It keeps the complete candidate if compression fails. Running titles drop step counts and stage text first when space is tight. Sidebar width and font scaling affect how much text fits.
+Across all clients, the short setting for keyword + project summary estimates sidebar space and prefers a shorter complete title for the same project. The summary aims for the width of 4–7 Chinese characters. If it still runs long, the tool may make one extra model request within the original timeout, sending only the project name and summary. It keeps the complete candidate if compression fails. Clients with progress stages drop step counts and stage text first when space is tight. Sidebar width and font scaling affect how much text fits.
 
 In **Session** (会话), use a row's **More** (更多) menu to lock its text while allowing progress changes, or fully lock both. Renaming through the tool locks the text by default. AI regeneration and batch retitling skip protected names.
 

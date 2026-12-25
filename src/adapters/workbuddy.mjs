@@ -110,9 +110,7 @@ export async function listSessions({ limit = 30 } = {}) {
       for (const r of rows) {
         const displayTitle = r.custom_title || r.title || '';
         const { status: prefixStatus, coreTitle } = parseTitlePrefix(displayTitle);
-        const mappedStatus =
-          prefixStatus ||
-          (r.status === 'error' ? 'error' : r.status === 'running' ? 'running' : '');
+        const running = r.status === 'running';
         all.push({
           agent: 'workbuddy',
           variant: root.variant,
@@ -120,7 +118,8 @@ export async function listSessions({ limit = 30 } = {}) {
           title: displayTitle,
           titleSource: r.custom_title ? 'manual' : 'automatic',
           coreTitle,
-          status: mappedStatus,
+          status: running ? 'running' : prefixStatus || (r.status === 'error' ? 'error' : ''),
+          ...(running ? { runState: 'RUN_STATE_RUNNING' } : {}),
           cwd: r.cwd || '',
           updatedAt: Number(r.updated_at || Date.now()),
           transcriptPath: findWbTranscript(root.dir, r.id),
@@ -143,12 +142,13 @@ export function readTitle(sessionId, hint = {}) {
     const db = openWbDb(root.dir, true);
     if (!db) continue;
     try {
-      const row = db.prepare('SELECT cwd, title, custom_title FROM sessions WHERE id = ?').get(sessionId);
+      const row = db.prepare('SELECT cwd, title, custom_title, status FROM sessions WHERE id = ?').get(sessionId);
       if (!row) continue;
       return {
         variant: root.variant,
         rawTitle: row.custom_title || row.title || '',
         titleSource: row.custom_title ? 'manual' : 'automatic',
+        ...(row.status === 'running' ? { runState: 'RUN_STATE_RUNNING' } : {}),
         cwd: row.cwd || hint.cwd || '',
         transcriptPath: findWbTranscript(root.dir, sessionId, hint.transcriptPath),
       };
@@ -191,7 +191,9 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
     const db = openWbDb(root.dir, false);
     if (!db) continue;
     try {
-      const info = db.prepare(`UPDATE sessions SET custom_title = ?, title = ? WHERE id = ?
+      const batchGuard = hint.full || hint.outdatedOnly
+        ? "AND deleted_at IS NULL AND COALESCE(status, '') NOT IN ('running', 'archived')" : '';
+      const info = db.prepare(`UPDATE sessions SET custom_title = ?, title = ? WHERE id = ? ${batchGuard}
           AND (? IS NULL OR COALESCE(NULLIF(custom_title, ''), title, '') = ?)`)
         .run(newTitle, newTitle, sessionId, hint.expectedTitle ?? null, hint.expectedTitle ?? null);
       if (!info.changes && hint.expectedTitle !== undefined && db.prepare('SELECT 1 FROM sessions WHERE id = ?').get(sessionId)) {

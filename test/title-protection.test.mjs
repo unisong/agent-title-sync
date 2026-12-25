@@ -752,6 +752,30 @@ test('regenerating and restyling a running desktop thread keep its sync turn and
   assert.deepEqual(config.getSessionRecord('codex', thread.id).desktopRunningTitles, [updated.running]);
 });
 
+test('WorkBuddy skips working, archived and deleted sessions even after a batch preview', async context => {
+  const directory = path.join(home, '.workbuddy-ai');
+  fs.mkdirSync(directory, { recursive: true });
+  const database = new DatabaseSync(path.join(directory, 'workbuddy.db'));
+  context.after(() => database.close());
+  database.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, custom_title TEXT, cwd TEXT, status TEXT, updated_at INTEGER, deleted_at INTEGER)');
+  const sessionId = 'workbuddy-compact';
+  const original = '✅ Atlas • 修复数据库连接超时';
+  database.prepare('INSERT INTO sessions (id, title, custom_title, status) VALUES (?, ?, ?, ?)').run(sessionId, original, original, 'running');
+  const hint = { variant: 'workbuddy-ai', expectedTitle: original, full: true };
+  const adapter = ADAPTERS.workbuddy;
+  assert.equal((await adapter.listSessions())[0].status, 'running');
+  assert.equal(adapter.readTitle(sessionId, hint).runState, 'RUN_STATE_RUNNING');
+  const update = database.prepare('UPDATE sessions SET status = ?, deleted_at = ? WHERE id = ?');
+  const write = () => adapter.writeTitle(sessionId, '✅ Atlas • 修复超时', hint);
+  for (const [status, deleted] of [['running', null], ['archived', null], ['completed', 1]]) {
+    update.run(status, deleted, sessionId);
+    assert.equal((await write()).ok, false);
+    assert.equal(adapter.readTitle(sessionId, hint).rawTitle, original);
+  }
+  update.run('completed', null, sessionId);
+  assert.equal((await write()).ok, true);
+});
+
 test('historical backfill preserves names of unknown origin', async context => {
   const thread = mockThread(context, 'Atlas');
   await backfillSessions({ agent: 'codex', dryRun: false, onlyNeedsFix: false });

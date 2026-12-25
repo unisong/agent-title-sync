@@ -11,7 +11,7 @@ const ALL_PREFIX_PATTERNS = [
 
 const BASE_STATUS = { permission: 'waiting', review: 'waiting', interrupted: 'error' };
 const phaseMarkers = { investigate: '🔍', edit: '🔧', test: '🧪', publish: '📦' };
-const CODEX_SIDEBAR_COLUMNS = 38;
+const SIDEBAR_COLUMNS = 38;
 
 function stageMarker(style, marker, phase) {
   if (!Object.hasOwn(PHASES, phase)) return marker;
@@ -128,7 +128,7 @@ export function runningTitle(core, config, progress, byteLimit = Infinity) {
     if (phaseIcon && String(core || '').startsWith(phaseIcon + ' ')) continue;
     const scoped = withProgress({ ...config, progressMode }, progress);
     const title = composeTitle('running', core, scoped, true, true);
-    if (compactSidebar(config) && progressMode !== 'basic' && sidebarColumns(title) > CODEX_SIDEBAR_COLUMNS) continue;
+    if (compactSidebar(config) && progressMode !== 'basic' && sidebarColumns(title) > SIDEBAR_COLUMNS) continue;
     if (countGraphemes(title) <= titleWidths(config).standard && Buffer.byteLength(title) <= byteLimit) return title;
   }
   return '';
@@ -248,7 +248,7 @@ export function countGraphemes(text) {
 }
 
 function compactSidebar(config) {
-  return config?.agent === 'codex' && config.titleStyle === 'keywords' && config.titleLength === 'short';
+  return config?.titleStyle === 'keywords' && config.titleLength === 'short';
 }
 
 export function sidebarColumns(text) {
@@ -266,10 +266,11 @@ export function titleBudget(config, agent, status, byteLimit = agent === 'dsh' ?
     chars: Math.max(0, titleWidths(config).standard - countGraphemes(reserved)),
     bytes: Math.max(0, byteLimit - Buffer.byteLength(reserved)),
   };
-  if (agent === 'codex' && config?.titleStyle === 'keywords') {
-    const stage = marker && status === 'running' && ['stage', 'detailed'].includes(config.progressMode);
+  if (config?.titleStyle === 'keywords') {
+    const stage = marker && status === 'running' && ['codex', 'claude', 'dsh'].includes(agent) &&
+      ['stage', 'detailed'].includes(config.progressMode);
     const prefix = stage ? stageMarker(config.prefixStyle, marker, 'investigate') + ' ' : reserved;
-    budget.sidebarColumns = Math.max(6, CODEX_SIDEBAR_COLUMNS - sidebarColumns(prefix));
+    budget.sidebarColumns = Math.max(6, SIDEBAR_COLUMNS - sidebarColumns(prefix));
   }
   return budget;
 }

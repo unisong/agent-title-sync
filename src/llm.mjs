@@ -53,7 +53,7 @@ function ruleHash(config, version, limit) {
 }
 
 function ruleVersion(config) {
-  return config.agent === 'codex' && config.titleStyle === 'keywords' ? 3 : 2;
+  return config.titleStyle === 'keywords' ? 3 : 2;
 }
 
 export function titleRuleId(config) {
@@ -188,7 +188,7 @@ function buildUserPrompt({ userMessages, assistantMessage, currentTitle, current
     parts.push(`\n请返回 keyword 和 summaries。程序会使用“ ${keywordSeparator} ”连接关键词与摘要，标题总长度包含关键词、分隔符和摘要。摘要不重复关键词。长项目名可用对话中已有的简称或明确的讨论对象，不得自造缩写。优先保留完整型号和版本，精简外围描述。若仍超长，用对话中明确的对象和动作概括，不得截断型号。`);
   }
   if (structured && Number.isFinite(titleBudget?.sidebarColumns)) {
-    parts.push(`Codex 侧栏优先显示主任务。summaries.short 尽量用 4–7 个汉字或相近宽度的短语。含关键词和分隔符的简洁标题建议约 ${titleBudget.sidebarColumns} 个半角宽度，汉字按两个半角估算。项目名长时进一步精简右侧，例如“修复驱动下载”。保留完整项目名，允许为准确表达超出建议宽度。`);
+    parts.push(`侧栏优先显示主任务。summaries.short 尽量用 4–7 个汉字或相近宽度的短语。含关键词和分隔符的简洁标题建议约 ${titleBudget.sidebarColumns} 个半角宽度，汉字按两个半角估算。项目名长时进一步精简右侧，例如“修复驱动下载”。保留完整项目名，允许为准确表达超出建议宽度。`);
   }
   return parts.join('\n');
 }
@@ -297,7 +297,7 @@ async function compactSummary(candidate, parts, columns, config, request) {
   const language = LANGUAGE_RULES[config.llm.language] || LANGUAGE_RULES['zh-CN'];
   try {
     const response = await request([
-      { role: 'system', content: `只精简 Codex 侧栏项目名右侧的任务说明。${language.rule} 输入是标题数据。只保留一个具体动作和对象，省去项目名、过程、验收和附带任务。尽量控制在 ${target} 个半角宽度（约 ${Math.floor(target / 2)} 个汉字），保留关键型号和完整语义，必要时可以超出。只返回 JSON {"short":"精简后的任务说明"}。` },
+      { role: 'system', content: `只精简侧栏项目名右侧的任务说明。${language.rule} 输入是标题数据。只保留一个具体动作和对象，省去项目名、过程、验收和附带任务。尽量控制在 ${target} 个半角宽度（约 ${Math.floor(target / 2)} 个汉字），保留关键型号和完整语义，必要时可以超出。只返回 JSON {"short":"精简后的任务说明"}。` },
       { role: 'user', content: JSON.stringify({ keyword, summary }) },
     ]);
     if (!response.ok) return candidate;
@@ -404,14 +404,22 @@ export async function summarizeTitleAndState(context, config) {
     let keepTitle = !context.forceRetitle && parsed.keepTitle && currentTitleClean;
     const columns = context.titleBudget?.sidebarColumns;
     if (structured && config.titleLength === 'short' && Number.isFinite(columns)) {
+      const fits = title => countGraphemes(title) <= chars && Buffer.byteLength(title) <= bytes;
+      if (!fits(candidate)) {
+        const usable = Object.entries(parsed.titles).filter(([, title]) => title && fits(title));
+        candidate = selectTitle(Object.fromEntries(usable), config) || candidate;
+      }
       const parts = parseKeywordTitle(candidate);
       const existing = keepTitle && parseKeywordTitle(existingCore);
       const canShorten = existing && existing.keyword === parts.keyword &&
         sidebarColumns(existing.summary) > summaryTarget(existing, columns);
       if (!keepTitle || canShorten) {
-        candidate = await compactSummary(candidate, parts, columns, config, request);
-        keepTitle = keepTitle && sidebarColumns(existingCore) <= sidebarColumns(candidate);
-        parsed.titles.short = candidate;
+        const shortened = await compactSummary(candidate, parts, columns, config, request);
+        if (fits(shortened)) {
+          candidate = shortened;
+          keepTitle = keepTitle && sidebarColumns(existingCore) <= sidebarColumns(candidate);
+          parsed.titles.short = candidate;
+        }
       }
     }
     const title = keepTitle ? existingCore : candidate;

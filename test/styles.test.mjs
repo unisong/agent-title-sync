@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultConfig, forAgent } from '../src/config.mjs';
+import { createHash } from 'node:crypto';
+import { defaultConfig, forAgent, SUPPORTED_AGENTS } from '../src/config.mjs';
 import { compatiblePreviewRule, summarizeTitleAndState, testLlmConnection, titleRuleId } from '../src/llm.mjs';
 import { describeSession, toolPhase } from '../src/progress.mjs';
 import {
@@ -83,47 +84,70 @@ test('one model call produces three selectable titles and uses the configured wr
   assert.equal(new Set(calls).size, styles.length);
 });
 
-test('Codex short summaries adapt to the sidebar without shortening project names or changing other clients', async context => {
-  const settings = { ...defaultConfig(), titleStyle: 'keywords', titleLength: 'short', progressMode: 'stage', llm: gateway };
-  const codex = forAgent(settings, 'codex');
-  const claude = forAgent(settings, 'claude');
-  const budget = titleBudget(codex, 'codex', 'running');
-  assert.equal(budget.chars, 58);
-  assert.ok(budget.sidebarColumns < titleBudget(codex, 'codex', 'done').sidebarColumns);
+test('short summaries adapt to each client sidebar without shortening project names', async context => {
+  const settings = { ...defaultConfig(), titleStyle: 'keywords', titleLength: 'short', progressMode: 'stage', llm: { ...gateway, language: 'zh-CN' } };
   assert.equal(sidebarColumns('ABC中👩‍💻'), 7);
   const keyword = 'PostgreSQL-Cluster';
   const summary = '排查连接池频繁超时';
+  const long = keyword + ' • ' + summary;
+  const short = keyword + ' • 查超时';
   const reply = { ...keywordReply, keyword, summaries: { short: summary, standard: summary + '问题', detailed: summary + '并修复重连' } };
   const calls = [];
   context.mock.method(globalThis, 'fetch', async (url, request) => {
     calls.push(JSON.parse(request.body).messages);
-    if (calls.length === 2) return completion({ short: '查超时' });
-    return completion(reply);
+    return calls.length === 2 ? completion({ short: '查超时' }) : completion(reply);
   });
-  const result = await summarizeTitleAndState({ ...conversation, titleBudget: budget }, codex);
-  assert.equal(result.title, 'PostgreSQL-Cluster • 查超时');
-  assert.equal(result.titles.short, result.title);
-  assert.equal(result.titles.standard, 'PostgreSQL-Cluster • ' + reply.summaries.standard);
-  assert.equal(result.titles.detailed, 'PostgreSQL-Cluster • ' + reply.summaries.detailed);
-  assert.match(calls[0][1].content, /Codex 侧栏/);
-  assert.deepEqual(JSON.parse(calls[1][1].content), { keyword, summary });
-  const other = await summarizeTitleAndState({ ...conversation, titleBudget: titleBudget(claude, 'claude', 'running') }, claude);
-  assert.equal(other.title, 'PostgreSQL-Cluster • ' + summary);
-  assert.equal(calls.length, 3);
-  assert.equal(selectTitle({ short: other.title, standard: result.title }, codex), result.title);
-  assert.equal(selectTitle({ short: other.title, standard: '其他 • 短' }, codex), other.title);
-  assert.equal(runningTitle(other.title, codex, { phase: 'edit' }), '⏳ ' + other.title);
-  assert.equal(runningTitle(result.title, codex, { phase: 'edit' }), '🔧 修改中 ' + result.title);
-  assert.equal(runningTitle(other.title, claude, { phase: 'edit' }), '🔧 修改中 ' + other.title);
-  const legacy = { titleLimit: 60, titleRule: titleRuleId(claude) };
-  assert.equal(compatiblePreviewRule(legacy, codex), false);
-  assert.equal(compatiblePreviewRule(legacy, { ...codex, titleLength: 'standard' }), true);
+  const legacyRule = createHash('sha256').update(JSON.stringify([2, 'keywords', 'zh-CN', gateway.model, 60, ''])).digest('hex');
+  for (const agent of SUPPORTED_AGENTS) {
+    calls.length = 0;
+    const scoped = forAgent(settings, agent);
+    const budget = titleBudget(scoped, agent, 'running');
+    assert.equal(budget.chars, 58);
+    assert.equal(budget.sidebarColumns < titleBudget(scoped, agent, 'done').sidebarColumns, ['codex', 'claude', 'dsh'].includes(agent));
+    const result = await summarizeTitleAndState({ ...conversation, titleBudget: budget }, scoped);
+    assert.equal(result.title, short, agent);
+    assert.equal(result.titles.short, short);
+    assert.equal(result.titles.standard, keyword + ' • ' + reply.summaries.standard);
+    assert.equal(result.titles.detailed, keyword + ' • ' + reply.summaries.detailed);
+    assert.match(calls[0][1].content, /侧栏优先显示主任务/);
+    assert.deepEqual(JSON.parse(calls[1][1].content), { keyword, summary });
+    assert.equal(selectTitle({ short: long, standard: short }, scoped), short);
+    assert.equal(selectTitle({ short: long, standard: '其他 • 短' }, scoped), long);
+    assert.equal(runningTitle(long, scoped, { phase: 'edit' }), '⏳ ' + long);
+    assert.equal(runningTitle(short, scoped, { phase: 'edit' }), '🔧 修改中 ' + short);
+    const standard = forAgent({ ...settings, agents: { ...settings.agents, [agent]: { titleLength: 'standard' } } }, agent);
+    const other = await summarizeTitleAndState({ ...conversation, titleBudget: budget }, standard);
+    assert.equal(other.title, result.titles.standard);
+    assert.equal(calls.length, 3);
+    const legacy = { titleLimit: 60, titleRule: legacyRule };
+    assert.equal(compatiblePreviewRule(legacy, scoped), false);
+    assert.equal(compatiblePreviewRule(legacy, standard), true);
+    assert.equal(titleRuleId(scoped), titleRuleId(standard));
+  }
+  const codex = forAgent(settings, 'codex');
+  const budget = titleBudget(codex, 'codex', 'running');
   const keep = { ...reply, keepTitle: true, summaries: { ...reply.summaries, short: '查超时' } };
   globalThis.fetch.mock.mockImplementation(async () => completion(keep));
   const refresh = currentTitle => summarizeTitleAndState({ ...conversation, titleBudget: budget, currentTitle }, codex);
-  assert.equal((await refresh(other.title)).title, result.title);
-  assert.equal((await refresh(result.title)).keepTitle, true);
+  assert.equal((await refresh(long)).title, short);
+  assert.equal((await refresh(short)).keepTitle, true);
   assert.equal((await refresh('另一项目 • ' + summary)).keepTitle, true);
+});
+
+test('DSH keeps a fitting short title when fewer columns would cost more UTF-8 bytes', async context => {
+  const scoped = forAgent({ ...defaultConfig(), titleStyle: 'keywords', titleLength: 'short', llm: gateway }, 'dsh');
+  const original = 'Atlas • Resolve timeout';
+  const bytes = Buffer.byteLength('⏸️ ' + original);
+  const budget = titleBudget(scoped, 'dsh', 'waiting', bytes);
+  const input = { ...conversation, titleBudget: budget };
+  const reply = { ...keywordReply, keyword: 'Atlas', summaries: { short: 'Resolve timeout', standard: '修复连接池超时' } };
+  const replies = [reply, { short: '修复连接超时' }];
+  const mock = context.mock.method(globalThis, 'fetch', async () => completion(replies.shift()));
+  const result = await summarizeTitleAndState(input, scoped);
+  assert.equal(mock.mock.callCount(), 2);
+  assert.equal(result.title, original);
+  assert.equal(result.titles.short, original);
+  assert.equal(selectDisplayTitle(result.titles, scoped, 'waiting', true, bytes), original);
 });
 
 test('a failed or unsuitable compression keeps the full candidate and the original status', async context => {
