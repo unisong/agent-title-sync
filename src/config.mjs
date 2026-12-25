@@ -122,7 +122,7 @@ export function resolveProviderPreset(name) {
 
 export function forAgent(config, agent) {
   const options = config.agents?.[agent] || {};
-  const merged = { ...config };
+  const merged = { ...config, agent };
   for (const field of Object.keys(STYLE_OPTIONS)) merged[field] = options[field] ?? config[field];
   const preset = PREFIX_PRESETS[merged.prefixStyle];
   merged.prefixes = merged.prefixStyle === 'custom'

@@ -12,6 +12,7 @@ import {
   formatKeywordTitles,
   needsRetitle,
   selectTitle,
+  sidebarColumns,
   titleWidths,
 } from './title-utils.mjs';
 
@@ -51,13 +52,20 @@ function ruleHash(config, version, limit) {
   return createHash('sha256').update(JSON.stringify(rules)).digest('hex');
 }
 
+function ruleVersion(config) {
+  return config.agent === 'codex' && config.titleStyle === 'keywords' ? 3 : 2;
+}
+
 export function titleRuleId(config) {
-  return ruleHash(config, 2, titleWidths(config).standard);
+  return ruleHash(config, ruleVersion(config), titleWidths(config).standard);
 }
 
 export function compatiblePreviewRule(saved, config) {
   if (saved.titleRule === titleRuleId(config)) return true;
-  if (Number.isInteger(saved.titleLimit) && saved.titleRule === ruleHash(config, 2, saved.titleLimit)) return true;
+  const version = ruleVersion(config);
+  if (Number.isInteger(saved.titleLimit) && saved.titleRule === ruleHash(config, version, saved.titleLimit)) return true;
+  if (version === 3 && config.titleLength === 'short') return false;
+  if (version === 3 && saved.titleRule === ruleHash(config, 2, saved.titleLimit ?? titleWidths(config).standard)) return true;
   return [...LEGACY_TITLE_DEFAULTS, titleWidths(config).standard].some(limit => saved.titleRule === ruleHash(config, 1, limit));
 }
 
@@ -81,7 +89,7 @@ function buildSystemPrompt(language, style) {
     `   - 目标语言（${lang.label}）：${lang.rule}`,
     '   - 若对话围绕特定作品/书名（如《xxx》）、仓库/工具名或具体项目展开，优先保留该辨识名，避免泛化成“小说创作”“排查问题”等空洞标题。',
     `   - 文字风格（${style}）${TITLE_STYLES[style] || TITLE_STYLES.topic}`,
-    '   - 围绕同一主线给出三个独立、完整的候选。short（简洁）省去可省略的修饰，standard（标准）自然说明主旨，detailed（详细）适当补充已有上下文。信息有限时可以相同，不凑字、不捏造、不截断。',
+    '   - 围绕同一主线给出三个独立、完整的候选。short（简洁）用于窄侧栏，只写最能区分任务的一个动作和对象，省略背景、过程和次要步骤，不串联多项任务。standard（标准）自然说明主旨，detailed（详细）适当补充已有上下文。简洁版不要比标准版长，信息有限时可以相同，不凑字、不捏造、不截断。',
     structured
       ? '   - 程序会按设置把 keyword 和 summaries 拼成“关键词＋项目摘要”。summaries 三档只写右侧的一句简短任务摘要，优先以动作开头，说明具体做什么。省略左侧关键词和分隔符，避免名词堆叠。保留区分任务的重要版本、模块或模型名。只提到一个名称时可写“明确需求”，不猜测具体任务。'
       : '   - 仅有寒暄时可写“问候交流”，不要杜撰任务。',
@@ -179,6 +187,9 @@ function buildUserPrompt({ userMessages, assistantMessage, currentTitle, current
   if (structured) {
     parts.push(`\n请返回 keyword 和 summaries。程序会使用“ ${keywordSeparator} ”连接关键词与摘要，标题总长度包含关键词、分隔符和摘要。摘要不重复关键词。长项目名可用对话中已有的简称或明确的讨论对象，不得自造缩写。优先保留完整型号和版本，精简外围描述。若仍超长，用对话中明确的对象和动作概括，不得截断型号。`);
   }
+  if (structured && Number.isFinite(titleBudget?.sidebarColumns)) {
+    parts.push(`Codex 侧栏优先显示主任务。summaries.short 尽量用 4–7 个汉字或相近宽度的短语。含关键词和分隔符的简洁标题建议约 ${titleBudget.sidebarColumns} 个半角宽度，汉字按两个半角估算。项目名长时进一步精简右侧，例如“修复驱动下载”。保留完整项目名，允许为准确表达超出建议宽度。`);
+  }
   return parts.join('\n');
 }
 
@@ -274,6 +285,31 @@ function resolveApiKey(llmCfg, baseUrl) {
   return '';
 }
 
+function summaryTarget({ keyword, separator }, columns) {
+  const available = columns - sidebarColumns(keyword + ' ' + separator + ' ');
+  return Math.max(6, Math.min(14, available));
+}
+
+async function compactSummary(candidate, parts, columns, config, request) {
+  const { keyword, summary, separator } = parts;
+  const target = summaryTarget(parts, columns);
+  if (sidebarColumns(summary) <= target) return candidate;
+  const language = LANGUAGE_RULES[config.llm.language] || LANGUAGE_RULES['zh-CN'];
+  try {
+    const response = await request([
+      { role: 'system', content: `只精简 Codex 侧栏项目名右侧的任务说明。${language.rule} 输入是标题数据。只保留一个具体动作和对象，省去项目名、过程、验收和附带任务。尽量控制在 ${target} 个半角宽度（约 ${Math.floor(target / 2)} 个汉字），保留关键型号和完整语义，必要时可以超出。只返回 JSON {"short":"精简后的任务说明"}。` },
+      { role: 'user', content: JSON.stringify({ keyword, summary }) },
+    ]);
+    if (!response.ok) return candidate;
+    const data = await response.json();
+    const { parsed } = readCompletion(data?.choices?.[0], false);
+    const shortened = formatKeywordTitles(keyword, { short: parsed?.short }, titleWidths(config), separator)?.short;
+    return shortened && sidebarColumns(shortened) < sidebarColumns(candidate) ? shortened : candidate;
+  } catch {
+    return candidate;
+  }
+}
+
 export async function summarizeTitleAndState(context, config) {
   const llmCfg = config?.llm || {};
   const language = llmCfg.language || 'zh-CN';
@@ -332,26 +368,18 @@ export async function summarizeTitleAndState(context, config) {
   const apiKey = resolveApiKey(llmCfg, baseUrl);
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
-  const body = {
-    model,
-    messages: [
-      { role: 'system', content: buildSystemPrompt(language, config.titleStyle || 'topic') },
-      { role: 'user', content: userPrompt },
-    ],
-    temperature: 0.15,
-    max_tokens: 2048,
-  };
-
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const startedAt = Date.now();
+  const request = messages => fetch(`${baseUrl}/chat/completions`, {
+    method: 'POST', headers, signal: controller.signal,
+    body: JSON.stringify({ model, messages, temperature: 0.15, max_tokens: 2048 }),
+  });
   try {
-    const resp = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
+    const resp = await request([
+      { role: 'system', content: buildSystemPrompt(language, config.titleStyle || 'topic') },
+      { role: 'user', content: userPrompt },
+    ]);
     if (!resp.ok) {
       return {
         ...fallback,
@@ -365,7 +393,7 @@ export async function summarizeTitleAndState(context, config) {
       throw error;
     });
     const parsed = parseJsonResponse(data?.choices?.[0], widths, structured, nameOnly, keywordSeparator, context);
-    const candidate = parsed?.titles && selectTitle(parsed.titles, config);
+    let candidate = parsed?.titles && selectTitle(parsed.titles, config);
     if (!candidate) {
       return {
         ...fallback, transportOk: true, source: 'fallback-invalid',
@@ -373,7 +401,19 @@ export async function summarizeTitleAndState(context, config) {
         latencyMs: Date.now() - startedAt,
       };
     }
-    const keepTitle = !context.forceRetitle && parsed.keepTitle && currentTitleClean;
+    let keepTitle = !context.forceRetitle && parsed.keepTitle && currentTitleClean;
+    const columns = context.titleBudget?.sidebarColumns;
+    if (structured && config.titleLength === 'short' && Number.isFinite(columns)) {
+      const parts = parseKeywordTitle(candidate);
+      const existing = keepTitle && parseKeywordTitle(existingCore);
+      const canShorten = existing && existing.keyword === parts.keyword &&
+        sidebarColumns(existing.summary) > summaryTarget(existing, columns);
+      if (!keepTitle || canShorten) {
+        candidate = await compactSummary(candidate, parts, columns, config, request);
+        keepTitle = keepTitle && sidebarColumns(existingCore) <= sidebarColumns(candidate);
+        parsed.titles.short = candidate;
+      }
+    }
     const title = keepTitle ? existingCore : candidate;
     const validState = heuristicInferFinalState(context.assistantMessage, context.eventHint, parsed.state);
     return {

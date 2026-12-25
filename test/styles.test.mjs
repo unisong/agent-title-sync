@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { defaultConfig, forAgent } from '../src/config.mjs';
-import { summarizeTitleAndState, testLlmConnection } from '../src/llm.mjs';
+import { compatiblePreviewRule, summarizeTitleAndState, testLlmConnection, titleRuleId } from '../src/llm.mjs';
 import { describeSession, toolPhase } from '../src/progress.mjs';
 import {
   composeTitle, extractFallbackCoreTitle, heuristicInferFinalState, isGreeting, needsRetitle, runningTitle,
-  countGraphemes, isKeywordTitle, normalizeKeywordTitles, parseKeywordTitle, parseTitlePrefix, resolveTitleProtection, sanitizeCoreTitle, selectDisplayTitle, selectTitle, statusDetail, titleBudget,
+  countGraphemes, isKeywordTitle, normalizeKeywordTitles, parseKeywordTitle, parseTitlePrefix, resolveTitleProtection, sanitizeCoreTitle, selectDisplayTitle, selectTitle, sidebarColumns, statusDetail, titleBudget,
 } from '../src/title-utils.mjs';
 
 const titles = { short: '连接池排查', standard: '排查数据库连接池超时', detailed: '修复数据库连接池超时并优化自动重连策略' };
@@ -81,6 +81,66 @@ test('one model call produces three selectable titles and uses the configured wr
   }
   assert.equal(calls.length, styles.length);
   assert.equal(new Set(calls).size, styles.length);
+});
+
+test('Codex short summaries adapt to the sidebar without shortening project names or changing other clients', async context => {
+  const settings = { ...defaultConfig(), titleStyle: 'keywords', titleLength: 'short', progressMode: 'stage', llm: gateway };
+  const codex = forAgent(settings, 'codex');
+  const claude = forAgent(settings, 'claude');
+  const budget = titleBudget(codex, 'codex', 'running');
+  assert.equal(budget.chars, 58);
+  assert.ok(budget.sidebarColumns < titleBudget(codex, 'codex', 'done').sidebarColumns);
+  assert.equal(sidebarColumns('ABC中👩‍💻'), 7);
+  const keyword = 'PostgreSQL-Cluster';
+  const summary = '排查连接池频繁超时';
+  const reply = { ...keywordReply, keyword, summaries: { short: summary, standard: summary + '问题', detailed: summary + '并修复重连' } };
+  const calls = [];
+  context.mock.method(globalThis, 'fetch', async (url, request) => {
+    calls.push(JSON.parse(request.body).messages);
+    if (calls.length === 2) return completion({ short: '查超时' });
+    return completion(reply);
+  });
+  const result = await summarizeTitleAndState({ ...conversation, titleBudget: budget }, codex);
+  assert.equal(result.title, 'PostgreSQL-Cluster • 查超时');
+  assert.equal(result.titles.short, result.title);
+  assert.equal(result.titles.standard, 'PostgreSQL-Cluster • ' + reply.summaries.standard);
+  assert.equal(result.titles.detailed, 'PostgreSQL-Cluster • ' + reply.summaries.detailed);
+  assert.match(calls[0][1].content, /Codex 侧栏/);
+  assert.deepEqual(JSON.parse(calls[1][1].content), { keyword, summary });
+  const other = await summarizeTitleAndState({ ...conversation, titleBudget: titleBudget(claude, 'claude', 'running') }, claude);
+  assert.equal(other.title, 'PostgreSQL-Cluster • ' + summary);
+  assert.equal(calls.length, 3);
+  assert.equal(selectTitle({ short: other.title, standard: result.title }, codex), result.title);
+  assert.equal(selectTitle({ short: other.title, standard: '其他 • 短' }, codex), other.title);
+  assert.equal(runningTitle(other.title, codex, { phase: 'edit' }), '⏳ ' + other.title);
+  assert.equal(runningTitle(result.title, codex, { phase: 'edit' }), '🔧 修改中 ' + result.title);
+  assert.equal(runningTitle(other.title, claude, { phase: 'edit' }), '🔧 修改中 ' + other.title);
+  const legacy = { titleLimit: 60, titleRule: titleRuleId(claude) };
+  assert.equal(compatiblePreviewRule(legacy, codex), false);
+  assert.equal(compatiblePreviewRule(legacy, { ...codex, titleLength: 'standard' }), true);
+  const keep = { ...reply, keepTitle: true, summaries: { ...reply.summaries, short: '查超时' } };
+  globalThis.fetch.mock.mockImplementation(async () => completion(keep));
+  const refresh = currentTitle => summarizeTitleAndState({ ...conversation, titleBudget: budget, currentTitle }, codex);
+  assert.equal((await refresh(other.title)).title, result.title);
+  assert.equal((await refresh(result.title)).keepTitle, true);
+  assert.equal((await refresh('另一项目 • ' + summary)).keepTitle, true);
+});
+
+test('a failed or unsuitable compression keeps the full candidate and the original status', async context => {
+  const codex = forAgent({ ...defaultConfig(), titleStyle: 'keywords', titleLength: 'short', llm: gateway }, 'codex');
+  const input = { ...conversation, assistantMessage: '更新了本机配置。', titleBudget: titleBudget(codex, 'codex', 'done') };
+  const summary = '修复本机下载故障并验证驱动';
+  const response = { ...keywordReply, keyword: 'NVIDIA App', summaries: { short: summary }, state: 'waiting' };
+  const replies = [new Response('', { status: 503 }), completion({ short: '其他 • 错误' }), completion({ short: '修复下…' })]
+    .flatMap(reply => [completion(response), reply]);
+  const mock = context.mock.method(globalThis, 'fetch', async () => replies.shift());
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await summarizeTitleAndState(input, codex);
+    assert.equal(result.title, 'NVIDIA App • ' + summary);
+    assert.equal(result.state, 'waiting');
+    assert.equal(result.source, 'llm');
+  }
+  assert.equal(mock.mock.callCount(), 6);
 });
 
 test('keywords keep the full product name and select another whole summary only when the global limit is exceeded', async context => {
@@ -348,6 +408,8 @@ test('greetings, localized titles and the first real task survive offline fallba
     assert.ok(result.keepTitle);
   }
   assert.ok(needsRetitle('会话工具部署', 'en'));
+  assert.equal(needsRetitle('テスト • 排查连接问题', 'zh-CN'), false);
+  assert.equal(needsRetitle('测试 • テスト接続', 'zh-CN'), true);
   const result = await summarizeTitleAndState({ userMessages: ['你好哦！', '帮我排查磁盘告警'] }, { llm: { enabled: false } });
   assert.equal(result.title, '排查磁盘告警');
 });
@@ -376,6 +438,20 @@ test('current blockers outrank completed substeps, while historical errors and p
     ['Oracle HTTP 502 已自动重试并成功，任务完成。', 'done'],
     ['Oracle HTTP 502 已处理，重新请求成功。', 'done'],
     ['两条历史 Chatflowsai 失败记录均正常显示为响应中断。', 'done'],
+    ['Chatflowsai 失败记录均正常显示为响应中断。', 'done'],
+    ['没有遗留失败测试或缺失文件。本次交验范围为 v19 失败诊断和回归测试加固。', 'waiting', 'review'],
+    ['接下来会用模拟数据覆盖统计转正、首次刷新失败、双周期拦截等场景。', 'done'],
+    ['失败记录均正常显示，但当前部署仍失败。', 'error'],
+    ['用模拟数据覆盖首次刷新失败场景，实际测试失败。', 'error'],
+    ['模拟测试仍失败、用例 2 未执行。', 'error'],
+    ['模拟测试中数据库连接失败、用例被跳过。', 'error'],
+    ['测试仍失败。本次交验范围为 v19。', 'error'],
+    ['本轮交验范围为失败诊断。已验收并推送。', 'done'],
+    ['测试已通过。本次交验范围为失败诊断。', 'waiting', 'review'],
+    ['上一步待授权执行。本轮交付待验收。', 'waiting', 'review'],
+    ['请验收。下一步需要你授权。', 'waiting', 'permission'],
+    ['要我清掉这三个文件吗？确认后我就删。', 'waiting'],
+    ['已验收并推送，部署失败，尚未修复。', 'error'],
     ['已完成全部修改，之前的部署失败已回滚成功。', 'done'],
     ['已完成全部修改，测试失败项已全部修复。', 'done'],
     ['Oracle HTTP 502 重试后仍失败，部署未完成。', 'error'],

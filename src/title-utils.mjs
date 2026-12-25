@@ -11,6 +11,7 @@ const ALL_PREFIX_PATTERNS = [
 
 const BASE_STATUS = { permission: 'waiting', review: 'waiting', interrupted: 'error' };
 const phaseMarkers = { investigate: '🔍', edit: '🔧', test: '🧪', publish: '📦' };
+const CODEX_SIDEBAR_COLUMNS = 38;
 
 function stageMarker(style, marker, phase) {
   if (!Object.hasOwn(PHASES, phase)) return marker;
@@ -127,6 +128,7 @@ export function runningTitle(core, config, progress, byteLimit = Infinity) {
     if (phaseIcon && String(core || '').startsWith(phaseIcon + ' ')) continue;
     const scoped = withProgress({ ...config, progressMode }, progress);
     const title = composeTitle('running', core, scoped, true, true);
+    if (compactSidebar(config) && progressMode !== 'basic' && sidebarColumns(title) > CODEX_SIDEBAR_COLUMNS) continue;
     if (countGraphemes(title) <= titleWidths(config).standard && Buffer.byteLength(title) <= byteLimit) return title;
   }
   return '';
@@ -245,13 +247,31 @@ export function countGraphemes(text) {
   return count;
 }
 
+function compactSidebar(config) {
+  return config?.agent === 'codex' && config.titleStyle === 'keywords' && config.titleLength === 'short';
+}
+
+export function sidebarColumns(text) {
+  let columns = 0;
+  for (const { segment } of graphemes.segment(String(text ?? ''))) {
+    columns += /^[\x20-\x7e·‧•›│]/u.test(segment) ? 1 : 2;
+  }
+  return columns;
+}
+
 export function titleBudget(config, agent, status, byteLimit = agent === 'dsh' ? DSH_TITLE_BYTES : Infinity) {
   const marker = config?.agents?.[agent]?.statusPrefix === false ? '' : getPrefixForStatus(status, config);
   const reserved = marker ? `${marker} ` : '';
-  return {
+  const budget = {
     chars: Math.max(0, titleWidths(config).standard - countGraphemes(reserved)),
     bytes: Math.max(0, byteLimit - Buffer.byteLength(reserved)),
   };
+  if (agent === 'codex' && config?.titleStyle === 'keywords') {
+    const stage = marker && status === 'running' && ['stage', 'detailed'].includes(config.progressMode);
+    const prefix = stage ? stageMarker(config.prefixStyle, marker, 'investigate') + ' ' : reserved;
+    budget.sidebarColumns = Math.max(6, CODEX_SIDEBAR_COLUMNS - sidebarColumns(prefix));
+  }
+  return budget;
 }
 
 const titlePreference = {
@@ -264,14 +284,21 @@ export function selectDisplayTitle(titles, config, status, usePrefix = true, byt
   const order = titlePreference[config?.titleLength] || titlePreference.standard;
   const limit = titleWidths(config).standard;
   const candidates = config?.titleStyle === 'keywords' ? normalizeKeywordTitles(titles, config.keywordSeparator) : titles;
+  const compact = compactSidebar(config);
+  let best = '';
+  let keyword;
   for (const key of order) {
     const value = candidates?.[key];
     if (typeof value !== 'string' || !value.trim() || /[\r\n]/u.test(value)) continue;
-    if (config?.titleStyle === 'keywords' && !isKeywordTitle(value)) continue;
+    const parsed = config?.titleStyle === 'keywords' && parseKeywordTitle(value);
+    if (config?.titleStyle === 'keywords' && !parsed) continue;
     const displayed = composeTitle(status, value, config, usePrefix, true);
-    if (countGraphemes(displayed) <= limit && Buffer.byteLength(displayed) <= byteLimit) return value;
+    if (countGraphemes(displayed) > limit || Buffer.byteLength(displayed) > byteLimit) continue;
+    if (!compact) return value;
+    keyword ??= parsed.keyword;
+    if (parsed.keyword === keyword && (!best || sidebarColumns(value) < sidebarColumns(best))) best = value;
   }
-  return '';
+  return best;
 }
 
 export function selectTitle(titles, config, fallback = '') {
@@ -358,7 +385,8 @@ export function needsRetitle(rawTitle, language = 'zh-CN', maxChars = DEFAULT_TI
   if (language === 'en') return !/[a-z]{2}/i.test(coreTitle) || /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(coreTitle);
   if (language === 'ko') return !/\p{Script=Hangul}/u.test(coreTitle);
   if (language === 'ja') return !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(coreTitle);
-  if (coreTitle.length <= 2 || /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(coreTitle)) return true;
+  const summary = parseKeywordTitle(coreTitle)?.summary || coreTitle;
+  if (coreTitle.length <= 2 || /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(summary)) return true;
   const cjk = countCjk(coreTitle);
   const enWords = countAsciiWords(coreTitle);
   // Pure English or mostly English multi-word title (e.g. "Optimizing AI Agent Conversation Titles")
@@ -403,6 +431,7 @@ export function extractFallbackCoreTitle(userText, maxChars = DEFAULT_TITLE_CHAR
 const INTERRUPTION = /interrupted by user|request cancel(?:l)?ed|user cancel(?:l)?ed|aborted by user|用户(?:已|主动)?(?:中断|取消|终止)|已被用户中断/i;
 const APPROVAL = /(?:请|需要|等待|待)(?:你|用户)?(?:先)?(?:批准|授权|审批)|permission required|awaiting approval|please (?:approve|authorize)/i;
 const REVIEW = /(?<!不|无需|不用|等)(?:请|需要|等待|待|可以)(?:你|用户)?(?:先)?\s*(?:[pv]\d+(?:\.\d+)*\s*)?(?:本阶段|整阶段|本轮|本次|集中|统一|最终)?(?:验收|审阅|复核)|(?<!not )ready for review|please review/i;
+const REVIEW_SCOPE = /(?:本次|本轮|本阶段)交验范围(?:为|是|[：:])/;
 const RETRY_PASSED = /(?:重跑|重试|复测|重测|复验|重新(?:运行|执行|测试))(?:\s*[一二三四五六七八九十\d]+\s*次)?(?:后|并|结果)?(?:已|均|都|全部|全部已)?(?:通过|成功)(?!率)|\b(?:rerun|retry|retest)\s+(?:passed|succeeded)\b/i;
 const FAILURE = /失败|报错阻塞|连接被中断|请求超时|HTTP\s*[45]\d\d|socket hang up|\b(?:failed|timed out|fatal error)\b/i;
 const DELIVERY = /推送|发布|部署|上传|提交|\b(?:push|deploy(?:ment)?|publish)\b/i;
@@ -413,8 +442,12 @@ const RECOVERED_FAILURE = /(?:失败|报错|error|failed|HTTP\s*[45]\d\d|请求�
 
 export function statusDetail(status, text = '') {
   if (status === 'error' && INTERRUPTION.test(text)) return 'interrupted';
-  if (status === 'waiting' && APPROVAL.test(text)) return 'permission';
-  if (status === 'waiting' && REVIEW.test(text)) return 'review';
+  if (status === 'waiting') {
+    for (const clause of text.split(/[。！!；;\n，,]+/u).reverse()) {
+      if (APPROVAL.test(clause)) return 'permission';
+      if (REVIEW.test(clause) || REVIEW_SCOPE.test(clause)) return 'review';
+    }
+  }
   return status;
 }
 
@@ -433,7 +466,11 @@ export function heuristicInferFinalState(assistantText, eventName = 'stop', defa
   if (['wait', 'permission', 'review'].includes(eventName)) return 'waiting';
   const tail = String(assistantText || '').trim().slice(-1200).replace(/\]\([^\n)]*\)/g, ']').slice(-520);
   if (!tail) return 'done';
-  const clauses = tail.replace(/(?<!\d)0\s*(?:项|个|次)?\s*失败|失败\s*[:：]?\s*0(?!\d)|\b0\s+(?:tests?\s+)?failed\b/gi, '')
+  const pendingReview = REVIEW_SCOPE.test(tail) && !/(?:已(?:经)?(?:完成|通过)?验收|验收(?:已)?通过|无需验收)/u.test(tail);
+  const clauses = tail.replace(/(?:没有|未发现|无)(?:任何|遗留|剩余)?失败(?:测试|用例|项|记录)|(?<!仍|仍然|依旧|最终)失败(?=诊断|记录(?:均|已|都)?正常显示)/gu, '')
+    .replace(/(?:模拟(?:数据)?覆盖|测试场景(?:包括|覆盖))[^。！？；;\n，,]{0,100}(?:场景|用例)/gu,
+      part => BLOCKER.test(part) ? part : part.replace(/失败(?=、|场景|用例)/gu, ''))
+    .replace(/(?<!\d)0\s*(?:项|个|次)?\s*失败|失败\s*[:：]?\s*0(?!\d)|\b0\s+(?:tests?\s+)?failed\b/gi, '')
     .split(/[。！!；;\n，,]+|\.(?=\s|$)/u).map(part => part.trim()).filter(Boolean);
   let resolved = false;
   for (let index = clauses.length - 1; index >= 0; index--) {
@@ -442,7 +479,7 @@ export function heuristicInferFinalState(assistantText, eventName = 'stop', defa
       resolved = true;
       continue;
     }
-    if (APPROVAL.test(clause) || REVIEW.test(clause) || /(?:请|需要|等待)(?:你|用户)?(?:先|手动)?(?:选择|确认|提供|告诉我|补充|回复|决定|测试)|(?:确认|选择)后(?:我)?才能|please (?:choose|confirm|provide|select)|which (?:one|option)/i.test(clause)) return 'waiting';
+    if (APPROVAL.test(clause) || REVIEW.test(clause) || /(?:请|需要|等待)(?:你|用户)?(?:先|手动)?(?:选择|确认|提供|告诉我|补充|回复|决定|测试)|(?:确认|选择)后(?:我?才能|我(?:就|再))|please (?:choose|confirm|provide|select)|which (?:one|option)/i.test(clause)) return 'waiting';
     if (NON_BLOCKING_FAILURE.test(clause)) {
       resolved = true;
       continue;
@@ -459,9 +496,9 @@ export function heuristicInferFinalState(assistantText, eventName = 'stop', defa
       resolved = true;
       continue;
     }
-    if (/(?:已(?:经)?(?:完成|修复|解决|通过|部署|恢复|更新|创建)|全部通过|测试通过|不再(?:报错|出现|复现)|\b(?:fixed|resolved|passed|succeeded|completed)\b)/i.test(clause)) return 'done';
+    if (/(?:已(?:经)?(?:完成|修复|解决|通过|部署|恢复|更新|创建)|全部通过|测试通过|不再(?:报错|出现|复现)|\b(?:fixed|resolved|passed|succeeded|completed)\b)/i.test(clause)) return pendingReview ? 'waiting' : 'done';
     if (INTERRUPTION.test(clause) || FAILURE.test(clause)) return 'error';
     if (/[？?]\s*$|你希望|你想|要不要|是否需要|可以吗|先确认|需要我.*吗/.test(clause)) return 'waiting';
   }
-  return resolved ? 'done' : defaultState;
+  return pendingReview ? 'waiting' : resolved ? 'done' : defaultState;
 }

@@ -209,6 +209,8 @@ When loading a v1 configuration, the tool treats the old defaults of 22 and 28 a
 
 The **keyword + project summary** style puts one recognizable project, product or topic on the left and a short action on the right, as in `Magpie • Configure gemini-4-neon1`. The tool assembles all three title variants locally and skips writing a new title if the model response fails the format check.
 
+In Codex, the short setting estimates sidebar space and prefers a shorter complete title for the same project. If the summary still runs long, the tool may make one extra model request within the original timeout, sending only the project name and summary. It keeps the complete candidate if compression fails. Running titles drop step counts and stage text first when space is tight. Sidebar width and font scaling affect how much text fits.
+
 In **Session** (会话), use a row's **More** (更多) menu to lock its text while allowing progress changes, or fully lock both. Renaming through the tool locks the text by default. AI regeneration and batch retitling skip protected names.
 
 Filter by **Title protected** to see the reason for each session. **Unverified title source** narrows the list to names whose origin is uncertain, not confirmed manual edits. If the Codex index or first Antigravity transcript arrives late, the tool rechecks it on subsequent events and resumes automatic naming when the evidence matches. To allow changes yourself, choose **More → Unlocked**. The console locates the session so you can select **Regenerate with AI** and review the suggestion before applying it.

@@ -728,6 +728,30 @@ test('restyle reuses cached variants and rollback checks the batch, active name 
   assert.equal(thread.title, '外部手动改名');
 });
 
+test('regenerating and restyling a running desktop thread keep its sync turn and refresh all status titles', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleLength: 'standard', titleStyle: 'topic', agents: { codex: { desktopSync: true } } });
+  const thread = mockThread(context, '⏳ 原始标题');
+  config.upsertSessionRecord('codex', thread.id, { coreTitle: '原始标题', lastWrittenCore: '原始标题', lastWrittenTitle: thread.title,
+    status: 'running', eventId: 'start', desktopTurn: 'start', desktopRunningTitles: [thread.title] });
+  const titles = { short: '查超时', standard: '排查连接池超时', detailed: '排查连接池超时并验证修复' };
+  globalThis.fetch.mock.mockImplementation(async () => Response.json({ choices: [{ message: { content: JSON.stringify({
+    titles, state: 'done', keepTitle: false,
+  }) } }] }));
+  assert.equal((await regenerateSingleSession('codex', thread.id)).ok, true);
+  const sync = await getDesktopSync(thread.id);
+  assert.equal(sync.eventId, 'start');
+  assert.equal(sync.done, `✅ ${titles.standard}`);
+  config.updateConfig({ titleLength: 'short' });
+  assert.equal((await restyleSessions({ agent: 'codex', apply: true })).succeeded, 1);
+  const updated = await getDesktopSync(thread.id);
+  assert.equal(updated.eventId, 'start');
+  assert.equal(updated.running, thread.title);
+  assert.equal(updated.done, `✅ ${titles.short}`);
+  assert.deepEqual(config.getSessionRecord('codex', thread.id).desktopRunningTitles, [updated.running]);
+});
+
 test('historical backfill preserves names of unknown origin', async context => {
   const thread = mockThread(context, 'Atlas');
   await backfillSessions({ agent: 'codex', dryRun: false, onlyNeedsFix: false });

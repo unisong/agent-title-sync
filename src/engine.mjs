@@ -1233,6 +1233,7 @@ export async function applyRegeneratedTitle(candidate) {
       eventId: randomUUID(), batchId: undefined, firstPromptPending: false,
       ...clearedInitialTitle,
       status, statusDetail, titles, titleRule, titleStyle, titleLanguage,
+      ...(latest?.desktopTurn && latest.status === 'running' && status === 'running' ? desktopState(latest, coreTitle, active) : {}),
       manualAt: Date.now(), greeting: false, desktopPreviewPending: undefined, lastHookModelError: '',
       llmTitledTurn: Math.max(1, latest?.turnCount || 1),
       cwd: live.cwd || cwd, aliasOriginal,
@@ -1780,7 +1781,8 @@ export async function applyBackfillPreview(preview, onProgress) {
         Object.assign(item, { ok: !!result.titleChanged, skipped: !!result.titleChanged, error: result.error });
         continue;
       }
-      const continuing = correction && item.activeTurn && prev?.desktopTurn && item.turnId && item.turnId === prev.turnId;
+      const continuing = prev?.desktopTurn && (correction && item.activeTurn && item.turnId && item.turnId === prev.turnId ||
+        item.source === 'style' && prev.status === 'running' && item.status === 'running');
       const saved = saveWrittenTitle(agent, sessionId, item.newTitle, item.coreTitle, protection.locked, {
         eventId: batchId, batchId, firstPromptPending: false, status: item.status, statusDetail: item.statusDetail || item.status,
         ...(continuing ? desktopState(prev, item.coreTitle, cfg) : {}),
