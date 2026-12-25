@@ -339,10 +339,15 @@ function withState(operation, write = false) {
   ensureDataDirs();
   const db = new DatabaseSync(STATE_DB_PATH);
   try {
-    db.exec('PRAGMA busy_timeout = 3500');
-    const initialize = db.prepare('PRAGMA user_version').get().user_version < 2;
-    if (initialize || write) db.exec('BEGIN IMMEDIATE');
-    if (initialize && !db.prepare('PRAGMA user_version').get().user_version) {
+    db.exec(write ? 'PRAGMA busy_timeout = 6000' : 'PRAGMA busy_timeout = 3500');
+    const schemaVersion = db.prepare('PRAGMA user_version');
+    let version = write ? null : schemaVersion.get().user_version;
+    const transaction = write || version < 2;
+    if (transaction) {
+      db.exec('BEGIN IMMEDIATE');
+      version = schemaVersion.get().user_version;
+    }
+    if (version === 0) {
       db.exec('CREATE TABLE IF NOT EXISTS sessions (key TEXT PRIMARY KEY, record TEXT NOT NULL)');
       if (fs.existsSync(STATE_PATH)) {
         const legacy = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
@@ -351,12 +356,12 @@ function withState(operation, write = false) {
         for (const [key, record] of Object.entries(legacy.sessions)) insert.run(key, JSON.stringify(record));
       }
     }
-    if (initialize && db.prepare('PRAGMA user_version').get().user_version < 2) {
+    if (version < 2) {
       initializeTitleHistory(db);
       db.exec('PRAGMA user_version = 2');
     }
     const result = operation(db);
-    if (initialize || write) db.exec('COMMIT');
+    if (transaction) db.exec('COMMIT');
     return result;
   } finally {
     db.close();
