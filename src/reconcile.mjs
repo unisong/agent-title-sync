@@ -1,7 +1,8 @@
 import { forAgent, loadConfig, loadState } from './config.mjs';
 import { listLifecycle } from './adapters/codex.mjs';
 import { confirmedDesktopStop } from './adapters/codex-rollout.mjs';
-import { composeTitle, heuristicInferFinalState, isRunningEcho, resolveTitleProtection, statusDetail } from './title-utils.mjs';
+import { composeTitle, heuristicInferFinalState, isRunningEcho, statusDetail } from './title-utils.mjs';
+import { resolvePolicy } from './title-policy.mjs';
 import { attentionReason } from './progress.mjs';
 
 export async function planReconciliation({ since = Date.now() - 24 * 60 * 60 * 1000, limit = 80, auto = false, events } = {}) {
@@ -13,7 +14,7 @@ export async function planReconciliation({ since = Date.now() - 24 * 60 * 60 * 1
   const { sessions } = loadState();
   const stableBefore = Date.now() - 5000;
   const latest = new Map();
-  for (const entry of events ?? listLifecycle({ since, limit })) {
+  for (const entry of events ?? listLifecycle({ since, limit, records: sessions })) {
     if (!entry.sessionId || !Number.isFinite(entry.at) || entry.at < since) continue;
     if ((latest.get(entry.sessionId)?.at ?? 0) <= entry.at) latest.set(entry.sessionId, entry);
   }
@@ -40,7 +41,7 @@ export async function planReconciliation({ since = Date.now() - 24 * 60 * 60 * 1
     if (record.statusDetail === 'permission' && (!turnId || !record.turnId || sameTurn) && !answered &&
         !(sameTurn && entry.progress && (event !== 'start' || waiting))) continue;
     if (event === 'stop' && !desktopStop && !assistantMessage?.trim()) continue;
-    const protection = resolveTitleProtection(record, entry);
+    const protection = resolvePolicy(record, entry, config);
     if (protection.coreTitle !== record.lastWrittenCore) continue;
     const status = waiting ? 'waiting' : event === 'start' ? 'running' : desktopStop?.status ?? heuristicInferFinalState(assistantMessage, event);
     const detail = waiting ? progress.waiting : event === 'error' ? (entry.interrupted === false ? 'error' : 'interrupted')
@@ -54,6 +55,8 @@ export async function planReconciliation({ since = Date.now() - 24 * 60 * 60 * 1
       agent: 'codex', sessionId, transcriptPath, oldTitle: rawTitle, expectedTitle: rawTitle, newTitle,
       coreTitle: record.lastWrittenCore, status, statusDetail: detail, eventId: record.eventId ?? null,
       locked: protection.locked, styleOnly: true, source: 'reconcile', lifecycleAt, turnId, ok: true,
+      ...(entry.nativeTitle ? { indexedAt: entry.indexedAt } : {}),
+      ...(entry.desktopPreview ? { previewAt: entry.previewAt } : {}),
       ...(event === 'start' ? { activeTurn: true } : {}),
       ...(reason ? { attentionReason: reason } : {}),
     });

@@ -8,7 +8,6 @@ import {
   appendEventLog,
 } from '../src/config.mjs';
 import {
-  resolveTitleProtection,
   composeTitle,
   runningTitle,
   extractFallbackCoreTitle,
@@ -17,6 +16,7 @@ import {
   statusDetail,
   heuristicInferFinalState,
 } from '../src/title-utils.mjs';
+import { resolvePolicy } from '../src/title-policy.mjs';
 import { dshActivity, dshTitleSource } from '../src/adapters/dsh.mjs';
 import { PROGRESS_INTERVAL, attentionReason, stageFields } from '../src/progress.mjs';
 import { generatedTitleFields, summarizeTitleAndState, titleRuleId } from '../src/llm.mjs';
@@ -64,11 +64,14 @@ export function apply(ctx) {
     const changed = record.lastWrittenTitle && rawTitle !== record.lastWrittenTitle;
     const statusOnly = cfg.protectionMode === 'status-only' || cfg.agents.dsh.autoRename === false;
     const source = dshTitleSource(snapshot);
-    const titleSource = changed && (cfg.protectionMode === 'strict' || statusOnly) ? 'unknown' : source;
-    const protection = resolveTitleProtection(record, { rawTitle, titleSource });
-    if (statusOnly && source === 'automatic') protection.locked = Boolean(record.locked);
+    const titleSource = changed && statusOnly && source === 'automatic' ? 'unknown' : source;
+    const protection = resolvePolicy(record, { rawTitle, titleSource }, cfg);
+    if (statusOnly && source === 'automatic' && !record.locked) {
+      protection.locked = false;
+      protection.lockSource = undefined;
+    }
     const own = rawTitle === record.lastWrittenTitle;
-    const external = changed && titleSource !== 'automatic';
+    const external = changed && (titleSource !== 'automatic' || protection.locked);
     const beforeCore = own ? record.lastWrittenCore : external ? protection.coreTitle : rawTitle;
     const beforeSource = own ? 'tool' : external ? 'external' : source;
     return { rawTitle, beforeCore, beforeSource, ...protection, preserve: protection.locked || statusOnly };
@@ -100,6 +103,7 @@ export function apply(ctx) {
       lastWrittenCore: core,
       lastWrittenTitle: title,
       locked: current.locked,
+      lockSource: current.lockSource,
       ...(patch.titles ? { aliasOriginal: patch.aliasOriginal } : current.locked && core !== record.lastWrittenCore ? { aliasOriginal: undefined } : {}),
       ...(current.locked ? { titles: undefined, titleRule: null } : {}),
       unlockedCore: undefined,
@@ -115,7 +119,7 @@ export function apply(ctx) {
         userMessages: messages.userMessages,
         assistantMessage: messages.lastAssistant,
         currentTitle: modelCurrentTitle(record, record.coreTitle),
-        forceRetitle: !record.llmTitledTurn,
+        forceRetitle: !record.llmTitledTurn || !record.titles,
         eventHint: eventKind,
         titleBudget: titleBudget(cfg, 'dsh', record.statusDetail, byteLimit()),
       }, cfg);
@@ -133,6 +137,7 @@ export function apply(ctx) {
       const core = accepted && candidate ? candidate : current.coreTitle;
       const saved = writeTitle(session, current, core, active, latest, {
         status, statusDetail: detail,
+        lastHookModelError: llmRes.error || display.error || '',
         progress: status === 'running' ? latest.progress : undefined,
         attentionReason: attentionReason(detail, messages.lastAssistant),
         ...(accepted ? { llmTitledTurn: latest.turnCount } : {}),

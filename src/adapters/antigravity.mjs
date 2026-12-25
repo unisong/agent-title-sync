@@ -113,6 +113,8 @@ export function cleanAntigravityPrompt(value) {
 
 function parseAgyTranscript(transcriptPath) {
   const userMessages = [];
+  let firstInputAt;
+  let secondInputAt;
   let lastAssistant = '';
   if (!transcriptPath || !fs.existsSync(transcriptPath)) {
     return { userMessages, lastAssistant };
@@ -164,7 +166,11 @@ function parseAgyTranscript(transcriptPath) {
           .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
           .replace(/<\/?USER_REQUEST>/gi, '')
           .trim();
-        if (cleaned) userMessages.push(cleaned);
+        if (cleaned) {
+          if (!userMessages.length && o.source === 'USER_EXPLICIT' && o.step_index === 0) firstInputAt = Date.parse(o.created_at);
+          if (userMessages.length === 1) secondInputAt = Date.parse(o.created_at);
+          userMessages.push(cleaned);
+        }
       } else if (type === 'PLANNER_RESPONSE' || role === 'assistant' || role === 'model') {
         const text =
           (typeof o.response === 'string' && o.response) ||
@@ -176,7 +182,16 @@ function parseAgyTranscript(transcriptPath) {
       }
     }
   } catch {}
-  return { userMessages, lastAssistant };
+  return { userMessages, lastAssistant, firstInputAt, secondInputAt };
+}
+
+export function initialTranscriptPrompt(sessionId, createdAt, observedAt) {
+  if (!UUID_RX.test(sessionId)) return '';
+  const { firstInputAt, secondInputAt, userMessages } = parseAgyTranscript(resolveCompactTranscriptPath('', sessionId));
+  if (Math.abs(firstInputAt - createdAt) <= 2000 && (userMessages.length === 1 || secondInputAt > observedAt)) {
+    return cleanAntigravityPrompt(userMessages[0]);
+  }
+  return '';
 }
 
 export async function pingEndpoint() {
@@ -206,7 +221,7 @@ export async function listSessions({ limit = 30 } = {}) {
       if (!pageToken || batch.length === 0) break;
     }
     return convs.slice(0, maxTotal).map((c) => {
-      const { rawTitle: title, titleSource } = conversationTitle(c);
+      const { rawTitle: title, titleSource, createdAt } = conversationTitle(c);
       const { status: prefixStatus, coreTitle } = parseTitlePrefix(title);
       const runState = c.state?.runState || '';
       const inferredStatus = runState === 'RUN_STATE_RUNNING' ? 'running' : prefixStatus || '';
@@ -215,6 +230,7 @@ export async function listSessions({ limit = 30 } = {}) {
         id: c.id,
         title,
         titleSource,
+        createdAt,
         coreTitle,
         status: inferredStatus,
         cwd: '',
@@ -337,7 +353,7 @@ export async function readContext(sessionId, hint = {}) {
   }));
 
   const tPath = resolveCompactTranscriptPath(hint.transcriptPath, sessionId);
-  const { userMessages, lastAssistant } = parseAgyTranscript(tPath);
+  const { userMessages, lastAssistant, firstInputAt } = parseAgyTranscript(tPath);
   if (!hint.transcriptOnly) {
     if (!userMessages.length && summary) userMessages.push(summary);
     if (hint.prompt && cleanAntigravityPrompt(userMessages.at(-1)) !== cleanAntigravityPrompt(hint.prompt)) {
@@ -351,6 +367,8 @@ export async function readContext(sessionId, hint = {}) {
     offline,
     runState,
     createdAt,
+    firstInputAt,
+    summary,
     userMessages,
     assistantMessage: lastAssistant,
     cwd: hint.cwd || '',

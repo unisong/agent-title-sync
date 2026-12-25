@@ -140,13 +140,16 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
   const fp = findGeminiChatFile(sessionId, hint.transcriptPath);
   if (!fp) return { ok: false, error: `Gemini CLI session not found for ${sessionId}` };
   try {
-    const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    const expectedContent = fs.readFileSync(fp, 'utf8');
+    const raw = JSON.parse(expectedContent);
     if (hint.expectedTitle !== undefined && parseGeminiChat(fp, raw).title !== hint.expectedTitle) {
       return { ok: false, titleChanged: true, error: 'Title changed before write' };
     }
     raw.title = newTitle;
     raw.summary = newTitle;
-    atomicWriteJson(fp, raw);
+    if (!atomicWriteJson(fp, raw, { expectedContent })) {
+      return { ok: false, titleChanged: true, error: 'Gemini session changed before write' };
+    }
     return { ok: true, transcriptPath: fp };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };

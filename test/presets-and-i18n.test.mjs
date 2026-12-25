@@ -130,6 +130,46 @@ test('Web UI exposes unique #langToggle, #cfgApiKey, #providerPresets and preser
   assert.equal(config.loadConfig().llm.apiKey, 'web-secret-xyz');
 });
 
+test('English console translates native dialogs and status notices without translating session titles', () => {
+  const userTitle = '标题受保护 · 正文已锁定';
+  const protectedTitle = { nodeType: 3, nodeValue: userTitle, parentElement: { matches: selector => selector === '#protectedList > div > span' } };
+  const notice = { nodeType: 3, nodeValue: userTitle };
+  let toggleLanguage;
+  const toggle = { addEventListener(event, listener) { toggleLanguage = listener; }, setAttribute() {} };
+  const document = {
+    title: 'Agent Title Sync · 本地管理台',
+    body: { nodeType: 1, matches: () => false, hasAttribute: () => false },
+    getElementById: id => id === 'langToggle' ? toggle : null,
+    createTreeWalker() {
+      const nodes = [protectedTitle, notice];
+      return { nextNode: () => nodes.shift() };
+    },
+  };
+  const translate = vm.runInNewContext(`(${mountWebI18n})()`, {
+    document, location: { search: '?lang=en' }, URLSearchParams, localStorage: { setItem() {} },
+    NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 },
+  });
+  assert.equal(protectedTitle.nodeValue, userTitle);
+  assert.equal(notice.nodeValue, 'Title protected · Title text locked');
+  assert.match(translate('只为勾选的标题生成建议，不写入。将调用摘要模型处理 3 条会话，可能产生费用。确认继续？'), /3 sessions\. Charges may apply/);
+  assert.equal(translate('确认采用已勾选的 2 条标题？不调用模型，写入前会保存快照。'), 'Apply the selected titles (2)? No model calls will be made. A snapshot will be saved before writing.');
+  assert.equal(translate('卸载所有客户端的标题同步钩子？'), 'Uninstall title sync hooks for all clients?');
+  assert.equal(translate('还原这次写入前的标题？已锁定或另有修改的会话可能被跳过。'), 'Restore the titles from before this write? Locked or modified sessions may be skipped.');
+  assert.equal(translate('删除「表达详略 · 简洁」这项偏好统计？其他统计、标题和设置都会保留。'), 'Delete preference statistics for “Detail level · Short”? Other statistics, titles and settings will be kept.');
+  assert.equal(translate('写入失败：标题、会话或保护状态已改变，请刷新后重试'), 'Write failed: The title, session or lock has changed. Refresh and try again.');
+  assert.equal(translate('标题受保护 · 正文已锁定'), 'Title protected · Title text locked');
+  for (const reason of ['正文已锁定', '手动命名', '外部改名', '标题来源未知', '完全锁定', '正在核实来源']) {
+    assert.doesNotMatch(translate(reason), /[\u4e00-\u9fff]/);
+  }
+  assert.equal(translate('AI 重算'), 'Regenerate with AI');
+  assert.equal(translate('状态已切换：' + userTitle), 'Status changed: ' + userTitle);
+  assert.equal(translate('失败：' + userTitle), 'Failed: ' + userTitle);
+  toggleLanguage();
+  assert.equal(translate('AI 重算'), 'AI 重算');
+  assert.equal(notice.nodeValue, userTitle);
+  assert.equal(protectedTitle.nodeValue, userTitle);
+});
+
 test('site/ live playground assets exist, parse cleanly as ES modules, and satisfy archive path rules', async () => {
   const siteDir = path.join(config.PROJECT_ROOT, 'site');
   const expected = ['index.html', 'styles.css', 'app.mjs', 'scenarios.mjs'];

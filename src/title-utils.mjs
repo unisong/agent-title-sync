@@ -144,7 +144,8 @@ export function resolveTitleProtection(record, { rawTitle, titleSource } = {}, {
     core = live.slice(0, previous.length - written.length) || live;
   } else if (titleSource === 'automatic') core = parseTitlePrefix(live).coreTitle || live;
   const automatic = titleSource === 'automatic' || (fresh && titleSource === 'prompt');
-  const changed = core && core !== (record?.unlockedCore ?? previous);
+  const manualEdit = titleSource === 'manual' && live !== written && live !== record?.unlockedCore;
+  const changed = core && (manualEdit || core !== (record?.unlockedCore ?? previous));
   const locked = Boolean(record?.locked || (changed && !automatic));
   const saved = record?.coreTitle || previous || '';
   return {

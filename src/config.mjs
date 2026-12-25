@@ -462,16 +462,26 @@ export function readEventLogs(limit = 50) {
   }
 }
 
-export function atomicWriteJson(filePath, data) {
+export function atomicWriteJson(filePath, data, { expectedContent } = {}) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  let renamed = false;
   try {
-    fs.renameSync(tmp, filePath);
-  } catch {
-    fs.copyFileSync(tmp, filePath);
-    try { fs.unlinkSync(tmp); } catch {}
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    if (expectedContent !== undefined && fs.readFileSync(filePath, 'utf8') !== expectedContent) return false;
+    try {
+      fs.renameSync(tmp, filePath);
+      renamed = true;
+    } catch (error) {
+      if (expectedContent !== undefined) throw error;
+      fs.copyFileSync(tmp, filePath);
+    }
+    return true;
+  } finally {
+    if (!renamed) {
+      try { fs.unlinkSync(tmp); } catch {}
+    }
   }
 }
 

@@ -389,6 +389,7 @@ async function main() {
   hooks <status|install|uninstall> [agent]  安全查看/挂载/卸载钩子（不触碰其他已有钩子）
   list [--agent <ag>] [--status <st>] [--query TEXT] [--limit N] [--offset N] [--include-internal] [--duplicates]
        [--attention [attention|permission|waiting|review|error|stalled]]
+                                            --status protected 查看受保护标题，unverified 仅看来源待核实的标题
   history <agent> <id> [--variant VARIANT] [--before-id ID]  查看标题历史，恢复请在 Web 管理台确认
   rename <agent> <id> <title> [--status running|waiting|done|error|none]
   lock <agent> <id> <true|false|full>       仅锁文字、解锁或完全锁定（含状态）

@@ -150,6 +150,6 @@ export function mountTitleDialog({ get, esc, api, toast, reload, rename }) {
     dialog.showModal();
     if (history) loadVersions(active);
     await new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
-    if (dialog.returnValue === 'rename') await rename(session.agent, session.id, session.coreTitle || session.title || '', session.variant);
+    if (dialog.returnValue === 'rename') await rename(session);
   };
 }

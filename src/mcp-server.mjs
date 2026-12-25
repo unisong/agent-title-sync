@@ -62,8 +62,8 @@ const TOOLS = [
         },
         status: {
           type: 'string',
-          enum: ['all', ...Object.keys(PREFIX_PRESETS.emoji), 'untagged'],
-          description: '按任务状态筛选，默认 all',
+          enum: ['all', ...Object.keys(PREFIX_PRESETS.emoji), 'untagged', 'protected', 'unverified'],
+          description: '按任务状态筛选，或用 protected 查看受保护标题、unverified 查看来源待核实的标题，默认 all',
         },
         attention: { type: 'string', enum: ['attention', ...ATTENTION_TYPES], description: '只看需要处理的会话，按原因精确筛选，优先于 status' },
         duplicates: { type: 'boolean', description: '只看同一工作目录内的同名会话，默认 false' },

@@ -1,0 +1,65 @@
+import { createHash } from 'node:crypto';
+import { listTitleHistory } from './config.mjs';
+import { isWrittenTitle, parseTitlePrefix, resolveTitleProtection } from './title-utils.mjs';
+import { cleanAntigravityPrompt, initialTranscriptPrompt } from './adapters/antigravity.mjs';
+
+export function promptHash(prompt) {
+  return prompt ? createHash('sha256').update(prompt).digest('hex') : undefined;
+}
+
+export function looksLikeManualTitle(title) {
+  return /^(?:(?:我|用户)?手动(?:设置|命名|改名)|自定义(?:名称|标题)|不要(?:改|覆盖)|保留(?:此|原)名|我的(?:名称|标题)|长期项目)/iu.test(
+    cleanAntigravityPrompt(title),
+  );
+}
+
+function initialAntigravityLock(record, live) {
+  if (record.agent !== 'antigravity' || record.llmTitledTurn || record.titles || !record.lastHookAt ||
+      live.offline || live.titleSource !== 'unknown' || live.rawTitle !== record.lastWrittenTitle ||
+      !record.coreTitle || record.coreTitle !== record.lastWrittenCore || looksLikeManualTitle(record.coreTitle)) return false;
+  if (record.deferredInput) {
+    const { createdAt, observedAt, expected, core } = record.deferredInput;
+    if (live.createdAt !== createdAt || record.coreTitle !== core) return false;
+    const prompt = initialTranscriptPrompt(record.sessionId, createdAt, observedAt);
+    return Boolean(prompt && (!expected || promptHash(prompt) === expected));
+  }
+  if (record.lockSource) return false;
+  const age = record.createdAt - live.createdAt;
+  if (!(age >= 0 && age <= 5000)) return false;
+  const [initial, fallback, later] = listTitleHistory('antigravity', record.sessionId, { limit: 3, oldest: true });
+  if (later || initial?.source !== 'unknown' || initial.locked || fallback?.source !== 'fallback' || !fallback.locked ||
+      initial.coreTitle !== record.coreTitle || fallback.coreTitle !== record.coreTitle || initial.at !== fallback.at ||
+      initial.at < record.createdAt || initial.at - live.createdAt > 5000) return false;
+  return Boolean(initialTranscriptPrompt(record.sessionId, live.createdAt, initial.at));
+}
+
+export function hasManualLock(record) {
+  return Boolean(record?.fullyLocked || (record?.locked && (record.lockSource === 'explicit' ||
+    record.lockSource === 'manual' || (!record.lockSource && record.manualAt))));
+}
+
+function lockSource(record, live) {
+  if (hasManualLock(record)) return record.lockSource === 'manual' ? 'manual' : 'explicit';
+  if (live.titleSource === 'manual') return 'manual';
+  if (record?.lastWrittenTitle && live.rawTitle && !isWrittenTitle(record, live.rawTitle, live.titleSource)) return 'external';
+  if (record?.locked && record.lockSource) return record.lockSource;
+  if (record?.locked && record.lastWrittenCore && record.agent && record.sessionId) {
+    const history = listTitleHistory(record.agent, record.sessionId, { limit: 2, variant: record.variant });
+    if (history.some(entry => entry.source === 'external' &&
+        parseTitlePrefix(entry.coreTitle).coreTitle === parseTitlePrefix(record.lastWrittenCore).coreTitle)) return 'external';
+  }
+  return 'unknown';
+}
+
+export function resolvePolicy(record, live, cfg, fresh = false) {
+  const verifiedDesktop = live.titleSource === 'automatic' && (live.desktopPreview || live.nativeTitle);
+  if (record?.locked && !hasManualLock(record) && (verifiedDesktop || initialAntigravityLock(record, live))) {
+    const decision = resolveTitleProtection({ ...record, locked: false }, live);
+    if (!decision.locked) return { ...decision, recovered: true };
+  }
+  const unverifiedChange = cfg.protectionMode === 'strict' && !fresh && !verifiedDesktop && live.titleSource === 'automatic' &&
+    live.rawTitle && record?.lastWrittenTitle && record.lastWrittenTitle !== live.rawTitle && record.unlockedCore !== live.rawTitle;
+  const decision = resolveTitleProtection(record, unverifiedChange ? { ...live, titleSource: 'unknown' } : live, { fresh });
+  if (decision.locked) decision.lockSource = lockSource(record, live);
+  return decision;
+}

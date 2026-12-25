@@ -40,6 +40,7 @@ import {
 import { generatedTitleFields, summarizeTitleAndState, titleRuleId } from './llm.mjs';
 import { getAdapter } from './adapters/index.mjs';
 import { cleanAntigravityPrompt } from './adapters/antigravity.mjs';
+import { looksLikeManualTitle, promptHash, resolvePolicy } from './title-policy.mjs';
 import { confirmedDesktopStop, readLifecycle } from './adapters/codex-rollout.mjs';
 import { ATTENTION_TYPES, PROGRESS_INTERVAL, attentionReason, currentActivity, describeSession, stageFields } from './progress.mjs';
 import { planReconciliation } from './reconcile.mjs';
@@ -93,10 +94,6 @@ function codexStopStatus(assistantMessage, lifecycle) {
   return 'done';
 }
 
-function promptHash(prompt) {
-  return prompt ? createHash('sha256').update(prompt).digest('hex') : undefined;
-}
-
 function recentAntigravitySession(createdAt) {
   const age = Date.now() - Number(createdAt);
   return age >= -5000 && age <= ANTIGRAVITY_INITIAL_TITLE_WINDOW_MS;
@@ -111,12 +108,6 @@ function titleOverlapsPrompt(title, prompt) {
   const hanBigrams = hanRuns.flatMap(run => Array.from({ length: run.length - 1 }, (_, index) => run.slice(index, index + 2)));
   return [...latin.map(token => token.toLowerCase()), ...hanBigrams]
     .some(token => source.includes(token));
-}
-
-function looksLikeManualTitle(title) {
-  return /(?:手动|自定义|用户(?:设置|命名)|不要(?:改|覆盖)|保留(?:此|原)|我的(?:名称|标题)|长期项目)/iu.test(
-    cleanAntigravityPrompt(title),
-  );
 }
 
 export function ensureRunnerShim() {
@@ -210,20 +201,12 @@ function normalizePayload(agent, event, rawPayload) {
 function canRetitle(record, cfg) {
   if (record.locked || record.fullyLocked || record.greeting || cfg.protectionMode === 'status-only') return false;
   const turn = record.turnCount || 1;
-  return record.llmTitledTurn !== turn && (turn === 1 || record.desktopPreviewPending || record.unlockedCore !== undefined || cfg.llm.retitleOnTurns?.includes(turn));
+  return record.nativeTitlePending || (record.llmTitledTurn !== turn &&
+    (turn === 1 || record.desktopPreviewPending || record.unlockedCore !== undefined || cfg.llm.retitleOnTurns?.includes(turn)));
 }
 
-function resolvePolicy(record, live, cfg, fresh = false) {
-  // Only the Codex adapter can verify an original, unedited Desktop prompt preview.
-  if ((live.desktopPreview || live.nativeTitle) && record?.locked && !record.manualAt && !record.fullyLocked) {
-    return resolveTitleProtection({ ...record, locked: false }, live);
-  }
-  const protection = resolveTitleProtection(record, live, { fresh });
-  if (cfg.protectionMode === 'strict' && !fresh && !live.nativeTitle && live.titleSource === 'automatic' && live.rawTitle &&
-      record?.lastWrittenTitle && record.lastWrittenTitle !== live.rawTitle && record.unlockedCore !== live.rawTitle) {
-    return resolveTitleProtection(record, { ...live, titleSource: 'unknown' });
-  }
-  return protection;
+function hasGeneratedTitle(record) {
+  return Boolean(record?.titles && record.llmTitledTurn);
 }
 
 function initialAntigravityTitleContext(record, live, job) {
@@ -236,7 +219,8 @@ function initialAntigravityTitleContext(record, live, job) {
 }
 
 async function readLiveTitle(adapter, sessionId, hint = {}) {
-  const live = await (adapter.readTitle || adapter.readContext)(sessionId, hint);
+  const live = await (adapter.readTitle || adapter.readContext)(sessionId,
+    adapter === getAdapter('codex') ? { verifyDesktop: true, ...hint } : hint);
   if (live.offline || typeof live.rawTitle !== 'string') throw new Error('Cannot verify current session title');
   return live;
 }
@@ -260,6 +244,8 @@ function saveWrittenTitle(agent, sessionId, title, coreTitle, locked, patch, exp
     lastWrittenCore: coreTitle,
     lastWrittenTitle: title,
     locked,
+    ...(!locked ? { lockSource: undefined, deferredInput: undefined } : {}),
+    ...(locked || patch.titles ? { nativeTitlePending: undefined, desktopPreviewPending: undefined } : {}),
     ...(!patch.progress ? { progress: undefined, lastProgressAt: undefined } : {}),
     ...(history ? { promptFallback: history.beforePrompt && history.promptCore === coreTitle || undefined } : {}),
     ...(patch.titles ? { aliasOriginal: patch.aliasOriginal } : {}),
@@ -291,7 +277,7 @@ async function publishStatus(job, cfg, proposedCore, status, extra = {}) {
   const latest = getSessionRecord(agent, sessionId) || {};
   if ((variant && variant !== live.variant) || (latest.variant && latest.variant !== live.variant)) return { skipped: true };
   if (job.eventId && latest.eventId !== job.eventId) return { skipped: true };
-  if (latest.desktopPreviewPending && !live.desktopPreview && extra.llmTitledTurn) return { skipped: true };
+  if (latest.desktopPreviewPending && !live.desktopPreview && !live.nativeTitle && extra.llmTitledTurn) return { skipped: true };
   if (!cfg.enabled || !cfg.agents[agent]?.enabled || latest.fullyLocked || live.internal || cfg.protectionMode === 'manual') return { skipped: true };
   const policyLive = initialAntigravityTitleContext(latest, live, job);
   const protection = resolvePolicy(latest, policyLive, cfg, latest.firstPromptPending || job.checkFirstTitle);
@@ -314,6 +300,9 @@ async function publishStatus(job, cfg, proposedCore, status, extra = {}) {
   if (result.ok) {
     const saved = saveWrittenTitle(agent, sessionId, title, core, protection.locked, {
       ...extra, status, statusDetail: detail,
+      lockSource: protection.lockSource,
+      ...(protection.recovered && !extra.titles ? { nativeTitlePending: true } : {}),
+      ...(latest.deferredInput && latest.deferredInput.core !== core ? { deferredInput: undefined } : {}),
       ...(agent === 'codex' && job.eventId ? { lastHookWriteAt: Date.now() } : {}),
       ...(preserve && extra.llmTitledTurn ? { llmTitledTurn: latest.llmTitledTurn || 0 } : {}),
       ...(preserve && core !== latest.lastWrittenCore ? { aliasOriginal: undefined } : {}),
@@ -493,17 +482,20 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   const initialTitleCandidate = retryInitialRead || (agent === 'antigravity' && !prev && info.event === 'start' &&
     firstAntigravityInvocation && ['automatic', 'unknown'].includes(live.titleSource) && recentAntigravitySession(live.createdAt));
   const initialTitlePending = agent === 'antigravity' && (initialTitleCandidate ||
-    (prev?.initialTitlePending === true && prev.turnCount === 1 && info.event !== 'start'));
+    (prev?.initialTitlePending === true && prev.turnCount === 1 && !prev.lastWrittenTitle));
   if (prev && live.previousRunningTitle) {
     prev.desktopRunningTitles = [...(prev.desktopRunningTitles || []), live.rawTitle];
   }
-  const policyLive = initialTitleCandidate ? { ...live, titleSource: 'automatic' } : live;
-  const { locked, coreTitle } = resolvePolicy(prev, policyLive, cfg, firstPromptPending);
+  const policyLive = initialTitlePending && live.titleSource !== 'manual' ? { ...live, titleSource: 'automatic' } : live;
+  const { locked, coreTitle, recovered, lockSource } = resolvePolicy(prev, policyLive, cfg, firstPromptPending);
   const starting = info.event === 'start';
   const greeting = starting ? (!prev?.turnCount || prev.greeting) && isGreeting(info.prompt) : prev?.greeting;
+  const recheckDesktop = agent === 'codex' && locked && !greeting && canUpdateTitle(cfg, agent) &&
+    ((!prev && starting && lockSource === 'unknown' && live.createdAt > Date.now() - 120000) ||
+      (lockSource === 'pending' && prev?.coreTitle === coreTitle && !prev.lastWrittenTitle));
   const firstTask = starting && prev?.greeting && !greeting;
   const preserve = locked || agentCfg.autoRename === false || cfg.protectionMode === 'status-only';
-  const turnCount = starting ? (firstTask ? 1 : (prev?.turnCount || 0) + 1) : prev?.turnCount || 1;
+  const turnCount = starting ? (firstTask || initialTitlePending ? 1 : (prev?.turnCount || 0) + 1) : prev?.turnCount || 1;
   let lifecycle;
   if (agent === 'codex' && ['stop', 'error'].includes(info.event)) {
     try { lifecycle = readLifecycle(info.transcriptPath || prev?.transcriptPath, 0); } catch {}
@@ -530,7 +522,8 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
       : normalCodexStop ? statusDetail(immediateStatus, info.assistantMessage)
         : desktopStop?.statusDetail ?? statusDetail(immediateStatus, info.assistantMessage);
   const budget = titleBudget(cfg, agent, detail);
-  const knownCore = live.desktopPreview ? coreTitle : initialTitleCandidate ? parseTitlePrefix(live.rawTitle, cfg).coreTitle
+  const knownCore = live.desktopPreview && !preserve ? parseTitlePrefix(coreTitle, cfg).coreTitle
+    : initialTitleCandidate ? parseTitlePrefix(live.rawTitle, cfg).coreTitle
     : preserve || (prev?.coreTitle && !firstTask) || !info.prompt
     ? coreTitle : extractFallbackCoreTitle(info.prompt, budget.chars, budget.bytes);
 
@@ -560,6 +553,9 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     coreTitle: knownCore,
     status: immediateStatus,
     locked,
+    lockSource: recheckDesktop ? 'pending' : lockSource,
+    nativeTitlePending: locked ? undefined : recovered || prev?.nativeTitlePending,
+    deferredInput: locked && prev?.deferredInput?.core === knownCore ? prev.deferredInput : undefined,
     turnCount,
     cwd: info.cwd || prev?.cwd || '',
     transcriptPath: info.transcriptPath || prev?.transcriptPath || '',
@@ -568,7 +564,9 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
 
   const canRename = agentCfg.autoRename !== false && canRetitle(updatedRec, cfg);
   const classify = info.event === 'stop' && !info.assistantMessage && !greeting;
-  const refine = (starting || info.event === 'stop') && ((canRename && cfg.llm.enabled) || classify || !knownCore && !preserve);
+  const recheckInput = agent === 'antigravity' && info.event === 'stop' && updatedRec.deferredInput && canUpdateTitle(cfg, agent);
+  const refine = initialTitlePending || recheckDesktop || recheckInput || ((starting || info.event === 'stop') &&
+    ((canRename && cfg.llm.enabled) || classify || !knownCore && !preserve));
   const job = {
     agent, event: info.event, sessionId: info.sessionId, eventId, turnCount,
     transcriptPath: updatedRec.transcriptPath, cwd: updatedRec.cwd,
@@ -576,10 +574,10 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     assistantMessage: info.assistantMessage.slice(-1200), canRename, desktopStop,
     mode: refine ? 'refine' : 'apply-only',
     checkFirstTitle: firstPromptPending && ['start', 'stop'].includes(info.event) && !locked,
-    initialTitlePending,
+    initialTitlePending, recheckDesktop,
   };
   let immediateTitle = '';
-  if (agent === 'codex' && knownCore) {
+  if (agent === 'codex' && knownCore && !recheckDesktop) {
     try {
       const result = await publishStatus({ ...job, immediate: true }, cfg, knownCore, immediateStatus, {
         firstPromptPending: firstPromptPending && (starting || detail === 'permission' || refine),
@@ -629,6 +627,14 @@ async function readWorkerContext(adapter, job, rec) {
     currentTitle: rec.coreTitle,
     transcriptOnly: verifyTranscript,
   };
+  if (job.recheckDesktop && job.agent === 'codex') {
+    for (const delay of [200, 400, 800, 1600, 3200]) {
+      const live = await readLiveTitle(adapter, job.sessionId, hint);
+      if (!['unknown', 'prompt'].includes(live.titleSource) || live.rawTitle !== rec.coreTitle || live.internal) break;
+      await new Promise(resolve => setTimeout(resolve, delay));
+      if (getSessionRecord(job.agent, job.sessionId)?.eventId !== job.eventId) return;
+    }
+  }
   let ctx = await adapter.readContext(job.sessionId, hint);
   if (!verifyTranscript) return ctx;
 
@@ -640,27 +646,29 @@ async function readWorkerContext(adapter, job, rec) {
       if (ctx.userMessages?.length || ctx.rawTitle !== observedAnnotation) break;
     }
     await new Promise(resolve => setTimeout(resolve, delay));
+    if (job.eventId && getSessionRecord(job.agent, job.sessionId)?.eventId !== job.eventId) return;
     ctx = await adapter.readContext(job.sessionId, hint);
   }
   return { ...ctx, observedAnnotation };
 }
 
-function checkInitialAntigravityTitle(record, ctx, job) {
+function checkInitialAntigravityTitle(record, ctx) {
   if (ctx.observedAnnotation && ctx.observedAnnotation !== ctx.rawTitle) return 'title-changed';
   if (!ctx.userMessages?.length) return 'missing-transcript';
   if (ctx.userMessages.length !== 1) return 'multiple-inputs';
   const first = cleanAntigravityPrompt(ctx.userMessages[0]);
-  const expected = record.initialPromptHash || promptHash(cleanAntigravityPrompt(job.prompt));
+  const expected = record.initialPromptHash;
   if (!first || (expected && promptHash(first) !== expected)) return 'prompt-mismatch';
-  const observedAtStart = Boolean(record.initialTitleSource && ctx.rawTitle && record.initialTitleObserved === ctx.rawTitle);
-  if (!observedAtStart && !recentAntigravitySession(record.initialTitleCreatedAt ?? ctx.createdAt)) return 'outside-window';
+  const createdAt = record.initialTitleCreatedAt ?? ctx.createdAt;
+  if (record.initialTitleCreatedAt && ctx.createdAt && record.initialTitleCreatedAt !== ctx.createdAt) return 'title-changed';
+  const observedAtStart = Boolean(record.initialTitleObserved && record.initialTitleObserved === ctx.rawTitle);
+  if (!observedAtStart && !recentAntigravitySession(createdAt)) return 'outside-window';
   if (ctx.titleSource === 'automatic' && record.initialTitleSource !== 'unknown') return 'automatic';
-  if (ctx.titleSource !== 'unknown') return 'title-changed';
-  if (record.initialTitleSource === 'unknown' && observedAtStart &&
-      (expected || titleOverlapsPrompt(ctx.rawTitle, first))) {
-    return 'initial';
-  }
-  if (record.initialTitleSource !== 'unknown' && !looksLikeManualTitle(ctx.rawTitle) && titleOverlapsPrompt(ctx.rawTitle, first)) {
+  if (ctx.titleSource !== 'unknown' || looksLikeManualTitle(ctx.rawTitle)) return 'title-changed';
+  const firstInput = Math.abs(ctx.firstInputAt - createdAt) <= 2000;
+  if (observedAtStart && (expected || firstInput || titleOverlapsPrompt(ctx.rawTitle, first))) return 'initial';
+  if (record.initialTitleSource !== 'unknown' && (titleOverlapsPrompt(ctx.rawTitle, first) ||
+      (firstInput && cleanAntigravityPrompt(ctx.summary) === first))) {
     return record.initialTitleSource === 'automatic' ? 'native-transition' : 'delayed-read';
   }
   return 'title-changed';
@@ -698,13 +706,23 @@ async function processWorker(job) {
 
   const ctx = await readWorkerContext(adapter, job, rec);
 
+  if (!ctx || (job.eventId && getSessionRecord(job.agent, job.sessionId)?.eventId !== job.eventId)) return;
   if (ctx.offline) throw new Error('Cannot verify current session title while offline');
   if (ctx.internal || (rec.variant && rec.variant !== ctx.variant) || (job.variant && job.variant !== ctx.variant)) return;
+  if (job.recheckDesktop && rec.lockSource === 'pending' && ctx.titleSource !== 'automatic') {
+    const source = ctx.titleSource === 'manual' ? 'manual' : ctx.rawTitle !== rec.coreTitle ? 'external' : ctx.needsSync ? 'pending' : 'unknown';
+    rec = upsertSessionRecord(job.agent, job.sessionId, { lockSource: source }, job.eventId);
+    if (!rec) return;
+    if (ctx.needsSync) {
+      appendEventLog({ agent: job.agent, sessionId: job.sessionId, event: job.event, action: 'deferred', reason: 'index-pending' });
+      return;
+    }
+  }
   let initialTitleCheck;
   if (job.initialTitlePending && rec.initialTitlePending && !rec.initialTitleValidated && !rec.lastWrittenTitle &&
       !rec.locked && rec.turnCount === 1) {
-    initialTitleCheck = checkInitialAntigravityTitle(rec, ctx, job);
-    if (initialTitleCheck === 'missing-transcript' && job.event === 'start') {
+    initialTitleCheck = checkInitialAntigravityTitle(rec, ctx);
+    if (initialTitleCheck === 'missing-transcript' && (job.event === 'start' || !ctx.rawTitle)) {
       const observed = ctx.observedAnnotation || (ctx.titleSource === 'unknown' && ctx.rawTitle);
       if (observed && !rec.initialTitleObserved && recentAntigravitySession(ctx.createdAt)) {
         upsertSessionRecord(job.agent, job.sessionId, { initialTitleObserved: observed }, job.eventId);
@@ -713,32 +731,39 @@ async function processWorker(job) {
       return;
     }
     const validated = ['initial', 'automatic', 'native-transition', 'delayed-read'].includes(initialTitleCheck);
+    const deferredInput = initialTitleCheck === 'missing-transcript' && ctx.rawTitle && ctx.rawTitle === rec.initialTitleObserved &&
+      rec.initialTitleCreatedAt === ctx.createdAt ? { createdAt: ctx.createdAt, observedAt: rec.createdAt,
+        expected: rec.initialPromptHash, core: ctx.rawTitle } : undefined;
     const saved = upsertSessionRecord(job.agent, job.sessionId, validated ? {
       initialTitleValidated: true, initialTitleValidatedTitle: ctx.rawTitle,
       initialTitleNativeTransition: initialTitleCheck === 'native-transition' || undefined,
       initialPromptHash: undefined,
-    } : { locked: true, ...clearedInitialTitle }, job.eventId);
+    } : {
+      locked: true, lockSource: initialTitleCheck === 'title-changed' ? 'external' : deferredInput ? 'pending' : 'unknown',
+      deferredInput, ...clearedInitialTitle,
+    }, job.eventId);
     if (!saved) return;
     rec = saved;
   }
   const policyContext = initialAntigravityTitleContext(rec, ctx, job);
-  const { locked, coreTitle: baseCore } = resolvePolicy(rec, policyContext, cfg, rec.firstPromptPending);
+  const { locked, coreTitle: baseCore, recovered } = resolvePolicy(rec, policyContext, cfg, rec.firstPromptPending);
 
   // A full-width Desktop preview may have no space for the running marker.
   // Leave it in place until we have a summary that fits.
-  if (job.event === 'start' && baseCore && !ctx.desktopPreview && job.agent !== 'claude' &&
+  if (job.event === 'start' && baseCore && !ctx.desktopPreview && !recovered && job.agent !== 'claude' &&
       !(job.agent === 'antigravity' && job.initialTitlePending) && ctx.rawTitle !== rec.lastWrittenTitle) {
     const running = await publishStatus(job, cfg, baseCore, 'running');
     if (!running.ok) return;
   }
 
   const assistantMessage = job.assistantMessage || ctx.assistantMessage || '';
-  const allowTitle = !locked && agentCfg.autoRename !== false && cfg.protectionMode !== 'status-only' && (job.canRename ?? canRetitle(rec, cfg));
+  const allowTitle = !locked && !rec.greeting && agentCfg.autoRename !== false && cfg.protectionMode !== 'status-only' &&
+    (job.event === 'start' || job.event === 'stop') && (recovered || (job.canRename ?? canRetitle(rec, cfg)));
   const request = {
     userMessages: ctx.userMessages,
     assistantMessage,
     currentTitle: modelCurrentTitle(rec, baseCore),
-    forceRetitle: !rec.llmTitledTurn && (rec.turnCount === 1 || Boolean(rec.desktopPreviewPending)),
+    forceRetitle: Boolean(recovered || rec.nativeTitlePending) || !hasGeneratedTitle(rec),
     eventHint: job.event,
     titleBudget: titleBudget(cfg, job.agent, job.statusDetail || job.status),
   };
@@ -748,14 +773,15 @@ async function processWorker(job) {
     await new Promise(resolve => setTimeout(resolve, 600));
     const live = await readLiveTitle(adapter, job.sessionId, job);
     const latest = getSessionRecord(job.agent, job.sessionId);
-    if (live.internal || latest?.eventId !== job.eventId || latest.llmTitledTurn) return;
+    if (live.internal || latest?.eventId !== job.eventId || hasGeneratedTitle(latest)) return;
     const retry = forAgent(loadConfig(), job.agent);
     const own = isWrittenTitle(latest, live.rawTitle, live.titleSource);
     const automatic = (latest.firstPromptPending && ['automatic', 'prompt'].includes(live.titleSource)) ||
       (live.titleSource === 'automatic' && (live.nativeTitle || live.desktopPreview));
-    if ((own || automatic) && canUpdateTitle(retry, job.agent) && canRetitle(latest, retry) &&
+    const retryPolicy = resolvePolicy(latest, live, retry, latest.firstPromptPending);
+    if ((own || automatic) && canUpdateTitle(retry, job.agent) && (retryPolicy.recovered || canRetitle(latest, retry)) &&
         retry.llm.baseUrl === cfg.llm.baseUrl && titleRuleId(retry) === titleRuleId(cfg) &&
-        !resolvePolicy(latest, live, retry, latest.firstPromptPending).locked) {
+        !retryPolicy.locked) {
       const timeoutMs = Math.min(60000, (Number(retry.llm.timeoutMs) || 15000) * 2);
       llmRes = await summarizeTitleAndState(request, { ...retry, llm: { ...retry.llm, timeoutMs } });
     }
@@ -782,7 +808,7 @@ async function processWorker(job) {
     firstPromptPending: job.event === 'start' && rec.firstPromptPending,
     statusDetail: detail,
     attentionReason: attentionReason(detail, assistantMessage),
-    ...(job.agent === 'codex' && allowTitle ? { lastHookModelError: llmRes.error || display.error || '' } : {}),
+    ...(allowTitle ? { lastHookModelError: llmRes.error || display.error || '' } : {}),
     ...(accepted ? {
       desktopPreviewPending: undefined,
       ...clearedInitialTitle,
@@ -840,6 +866,7 @@ async function collectSessions({ agent = 'all', status = 'all', query = '', limi
           const parsed = parseTitlePrefix(item.title, cfg);
           const protection = resolvePolicy(rec, { ...item, rawTitle: item.title }, cfg);
           const own = isWrittenTitle(rec, item.title, item.titleSource);
+          const protectionSource = protection.lockSource;
           const statusFromTitle = protection.locked ? '' : parsed.status || item.status;
           const effectiveStatus = item.runState === 'RUN_STATE_RUNNING' ? 'running'
             : (own ? rec?.status : statusFromTitle || rec?.status) || 'untagged';
@@ -850,7 +877,8 @@ async function collectSessions({ agent = 'all', status = 'all', query = '', limi
             cwd: item.cwd || rec?.cwd || '',
             eventId: rec?.eventId ?? null,
             agentLabel: AGENT_LABELS[ag] || ag,
-            titleOrigin: own ? (protection.locked ? 'manual' : 'tool') : item.titleSource || 'unknown',
+            titleOrigin: protection.recovered ? 'automatic' : protectionSource === 'explicit' ? 'manual'
+              : protectionSource || (own ? 'tool' : item.titleSource || 'unknown'),
             coreTitle: core,
             status: effectiveStatus,
             statusDetail: effectiveStatus === rec?.status ? rec.statusDetail || effectiveStatus : effectiveStatus,
@@ -858,9 +886,10 @@ async function collectSessions({ agent = 'all', status = 'all', query = '', limi
             locked: protection.locked,
             fullyLocked: !!rec?.fullyLocked,
             lastWriteError: rec?.lastWriteError || undefined,
-            lastHookModelError: ag === 'codex' && !protection.locked && canUpdateTitle(cfg, ag) ? rec?.lastHookModelError || undefined : undefined,
-            lockReason: rec?.fullyLocked ? '完全锁定' : protection.locked && rec?.locked ? '正文已锁定'
-              : protection.locked ? (item.titleSource === 'manual' ? '手动命名' : '外部改名或来源未知') : '',
+            lastHookModelError: !protection.locked && canUpdateTitle(cfg, ag) ? rec?.lastHookModelError || undefined : undefined,
+            lockReason: rec?.fullyLocked ? '完全锁定' : protectionSource === 'explicit' ? '正文已锁定'
+              : protectionSource === 'manual' ? '手动命名' : protectionSource === 'external' ? '外部改名'
+                : protectionSource === 'pending' ? '正在核实来源' : protection.locked ? '标题来源未知' : '',
             needsRetitle: !item.internal && !protection.locked && !rec?.greeting && needsRetitle(core, cfg.llm.language,
               titleBudget(cfg, ag, rec?.statusDetail || effectiveStatus).chars),
           };
@@ -897,6 +926,8 @@ function matchingSessions(rows, status, attention) {
     return rows.filter(row => kind === 'attention' ? row.attention : row.attention === kind)
       .sort((left, right) => ATTENTION_TYPES.indexOf(left.attention) - ATTENTION_TYPES.indexOf(right.attention));
   }
+  if (status === 'protected') return rows.filter(row => row.locked);
+  if (status === 'unverified') return rows.filter(row => row.locked && ['unknown', 'pending'].includes(row.titleOrigin));
   return !status || status === 'all' ? rows : rows.filter(row => row.status === status || row.statusDetail === status);
 }
 
@@ -1058,7 +1089,7 @@ export async function renameSession(agent, sessionId, newTitleInput, { status, l
   }
 
   const wr = await adapter.writeTitle(sessionId, finalTitle, { ...ctx, transcriptPath: ctx.transcriptPath || rec.transcriptPath,
-    expectedTitle: ctx.rawTitle, manual: !preview });
+    expectedTitle: ctx.rawTitle, expectedPreviewAt: ctx.previewAt, expectedNativeAt: ctx.indexedAt, manual: !preview });
   const nextLocked = lock !== undefined ? Boolean(lock) : Boolean(input || protection.locked);
   const source = guard?.source || (preview ? 'restyle' : input ? 'manual' : 'status');
   const history = historyFor(rec, ctx, source, source === 'manual' && cfg.learnPreferences);
@@ -1068,6 +1099,9 @@ export async function renameSession(agent, sessionId, newTitleInput, { status, l
       firstPromptPending: false,
       ...clearedInitialTitle,
       status: finalStatus, statusDetail: detail === 'none' ? '' : detail, progress,
+      lockSource: nextLocked && (input || lock) ? 'explicit' : protection.lockSource,
+      ...(protection.recovered && !input ? { nativeTitlePending: true } : {}),
+      deferredInput: input || lock !== undefined ? undefined : rec.deferredInput,
       attentionReason: status === undefined ? rec.attentionReason : attentionReason(detail),
       manualAt: Date.now(),
       ...(input ? { titles: undefined, aliasOriginal: guard?.aliasOriginal, titleRule: null, greeting: false, llmTitledTurn: 0 } : {}),
@@ -1107,16 +1141,20 @@ function primaryStatus(detail) {
   return detail === 'none' || detail === 'untagged' ? '' : detail;
 }
 
-export async function lockSession(agent, sessionId, locked, fullyLocked = false, variant) {
+export async function lockSession(agent, sessionId, locked, fullyLocked = false, variant, { currentTitle, eventId } = {}) {
   const rec = getSessionRecord(agent, sessionId);
   if (rec?.variant && variant && rec.variant !== variant) return { ok: false, error: '会话来源不匹配，请刷新后重试' };
   const live = await readLiveTitle(getAdapter(agent), sessionId, { transcriptPath: rec?.transcriptPath, variant: variant ?? rec?.variant });
   if (live.internal || (variant && live.variant !== variant) || (rec?.variant && rec.variant !== live.variant)) {
     return { ok: false, error: '会话来源不匹配，请刷新后重试' };
   }
-  const { coreTitle } = resolveTitleProtection(rec, live);
+  if (currentTitle !== undefined && (currentTitle !== live.rawTitle || eventId !== (rec?.eventId ?? null))) {
+    return { ok: false, skipped: true, error: '标题、会话或保护状态已改变，请刷新后重试' };
+  }
+  const { coreTitle } = resolvePolicy(rec, live, forAgent(loadConfig(), agent));
   const next = upsertSessionRecord(agent, sessionId, {
     locked: Boolean(locked), fullyLocked: Boolean(locked && fullyLocked), coreTitle, unlockedCore: locked ? undefined : coreTitle,
+    lockSource: locked ? 'explicit' : undefined, nativeTitlePending: undefined, desktopPreviewPending: undefined, deferredInput: undefined,
     ...clearedInitialTitle,
     manualAt: Date.now(), desktopTurn: undefined, desktopTitles: undefined, desktopRunningTitles: undefined, variant: live.variant,
     ...(locked ? {} : { greeting: false, llmTitledTurn: 0 }),
@@ -1532,7 +1570,7 @@ export async function getSyncHealth({ includePending = true } = {}) {
   let otherFailure = 0;
   for (const record of records) {
     if (!record.lastHookAt) continue;
-    if (record.llmTitledTurn && record.titles && !record.locked && !record.lastHookModelError && record.lastHookWriteAt >= record.lastHookAt) {
+    if (hasGeneratedTitle(record) && !record.locked && !record.lastHookModelError && record.lastHookWriteAt >= record.lastHookAt) {
       summaryAt = Math.max(summaryAt, record.lastHookWriteAt);
     }
     if (record === recent) continue;
@@ -1550,7 +1588,7 @@ export async function getSyncHealth({ includePending = true } = {}) {
     lastHookError: recent?.lastWriteError || '',
     lastHookLocked: Boolean(recent?.locked),
     lastHookModelError: recent?.lastHookModelError || '',
-    lastHookHasSummary: Boolean(recent?.llmTitledTurn && recent?.titles && !recent?.locked),
+    lastHookHasSummary: hasGeneratedTitle(recent) && !recent.locked,
     lastWriteAt: written ? new Date(written).toISOString() : events.find(entry => entry.ok && entry.title && entry.sessionId)?.ts ?? null,
     lastModelMs: events.find(entry => entry.latencyMs != null)?.latencyMs ?? null,
     lastErrorAt: failure?.ts ?? null, lastError: failure?.error || (failure ? failure.action : ''),
@@ -1666,6 +1704,7 @@ export async function restyleSessions({ agent = 'all', limit = 100, sessionIds, 
     if (!display.newTitle || display.newTitle === row.title) continue;
     items.push({ agent: row.agent, sessionId: row.id, oldTitle: row.title, expectedTitle: row.storedTitle ?? row.title,
       ...display, cwd: row.cwd, locked: row.locked, styleOnly: true, source: 'style', ok: true, dryRun: true,
+      indexedAt: row.indexedAt, previewAt: row.previewAt,
       status: record.status, statusDetail: detail, variant: row.variant, transcriptPath: row.transcriptPath,
       eventId: record.eventId ?? null });
     if (limit > 0 && items.length >= limit) break;
@@ -1684,6 +1723,7 @@ export async function applyBackfillPreview(preview, onProgress) {
     atomicWriteJson(snapshotPath, { batchId, createdAt: new Date(snapshotTime).toISOString(), count: candidates.length,
       items: candidates.map(item => ({ agent: item.agent, sessionId: item.sessionId, oldTitle: item.expectedTitle ?? item.oldTitle,
         variant: item.variant, transcriptPath: item.transcriptPath, newTitle: item.newTitle, titleSource: item.titleSource, promptFallback: item.promptFallback,
+        appliedLocked: Boolean(item.styleOnly && item.locked),
         previous: state.sessions[`${item.agent}:${item.sessionId}`] ?? null })) });
   }
   const items = [];
@@ -1746,7 +1786,9 @@ export async function applyBackfillPreview(preview, onProgress) {
         ...(continuing ? desktopState(prev, item.coreTitle, cfg) : {}),
         ...(correction ? { lastReconciledAt: item.lifecycleAt, turnId: item.turnId, lastHookEvent: undefined,
           attentionReason: item.attentionReason || attentionReason(item.statusDetail) } : {}),
-        ...(item.titles ? { titles: item.titles, titleStyle: item.titleStyle, titleLanguage: item.titleLanguage, titleRule: item.titleRule,
+        lockSource: protection.lockSource,
+        ...(protection.recovered && !item.titles ? { nativeTitlePending: true } : {}),
+        ...(item.titles ? { titles: item.titles, titleStyle: item.titleStyle, titleLanguage: item.titleLanguage, titleRule: item.titleRule, lastHookModelError: '',
           llmTitledTurn: Math.max(1, prev?.turnCount || 1) } : {}),
         ...(item.source === 'style' || item.titles ? { aliasOriginal: item.aliasOriginal } : {}),
         cwd, transcriptPath: item.transcriptPath || prev?.transcriptPath || '',
@@ -1790,7 +1832,7 @@ export async function restoreSnapshot(snapshotPath) {
       const live = await readLiveTitle(adapter, it.sessionId, { ...it, history: true });
       const rec = getSessionRecord(it.agent, it.sessionId);
       const sameBatch = snap.batchId && rec?.batchId === snap.batchId && rec.eventId === snap.batchId &&
-        live.rawTitle === it.newTitle && rec.lastWrittenTitle === it.newTitle && Boolean(rec.locked) === Boolean(it.previous?.locked);
+        live.rawTitle === it.newTitle && rec.lastWrittenTitle === it.newTitle && Boolean(rec.locked) === (it.appliedLocked ?? Boolean(it.previous?.locked));
       const legacy = !snap.batchId && !rec?.batchId && rec?.lastWrittenTitle === live.rawTitle && !resolveTitleProtection(rec, live).locked;
       if (live.internal || (it.variant && it.variant !== live.variant) || (rec?.variant && rec.variant !== live.variant) ||
           (it.previous?.variant && it.previous.variant !== live.variant) || (!sameBatch && live.rawTitle === it.oldTitle) || rec?.fullyLocked || !(sameBatch || legacy)) {

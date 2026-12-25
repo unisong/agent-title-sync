@@ -199,6 +199,40 @@ export function readActivity(sessionId, { transcriptPath } = {}) {
   } catch {}
 }
 
+const LIST_CACHE_MAX = 512;
+const listCache = new Map();
+
+function buildListRow(parsed) {
+  const { status, coreTitle } = parseTitlePrefix(parsed.rawTitle);
+  return {
+    agent: 'dsh',
+    id: parsed.sessionId,
+    title: parsed.rawTitle,
+    titleSource: parsed.titleSource,
+    promptFallback: parsed.promptFallback,
+    coreTitle,
+    status,
+    cwd: parsed.cwd,
+    transcriptPath: parsed.transcriptPath,
+  };
+}
+
+function cachedListRow(item) {
+  const hit = listCache.get(item.fp);
+  if (!hit || hit.size !== item.size || hit.mtimeMs !== item.mtimeMs || hit.ctimeMs !== item.ctimeMs) return null;
+  listCache.delete(item.fp);
+  listCache.set(item.fp, hit);
+  return hit;
+}
+
+function rememberListRow(item, parsed) {
+  const entry = { ...item, row: buildListRow(parsed) };
+  listCache.delete(item.fp);
+  listCache.set(item.fp, entry);
+  while (listCache.size > LIST_CACHE_MAX) listCache.delete(listCache.keys().next().value);
+  return entry;
+}
+
 export async function listSessions({ limit = 30, activityIds } = {}) {
   if (!fs.existsSync(DSH_SESSIONS_DIR)) return [];
   const files = [];
@@ -213,7 +247,7 @@ export async function listSessions({ limit = 30, activityIds } = {}) {
       try {
         const st = fs.statSync(fp);
         if (st.size < 450) continue; // skip empty seed-only sessions
-        files.push({ fp, mtimeMs: st.mtimeMs });
+        files.push({ fp, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size });
       } catch {}
     }
   }
@@ -221,22 +255,17 @@ export async function listSessions({ limit = 30, activityIds } = {}) {
   const out = [];
   for (const item of files.slice(0, limit)) {
     try {
-      const parsed = parseDshSessionFile(item.fp, { activityIds });
-      if (!parsed.rawTitle && parsed.userMessages.length === 0) continue;
-      const { status, coreTitle } = parseTitlePrefix(parsed.rawTitle);
-      out.push({
-        agent: 'dsh',
-        id: parsed.sessionId,
-        title: parsed.rawTitle,
-        titleSource: parsed.titleSource,
-        promptFallback: parsed.promptFallback,
-        coreTitle,
-        status,
-        cwd: parsed.cwd,
-        updatedAt: item.mtimeMs,
-        ...(parsed.activity ? { activity: parsed.activity } : {}),
-        transcriptPath: item.fp,
-      });
+      let entry = cachedListRow(item);
+      let activity;
+      if (!entry || activityIds?.has(entry.row.id)) {
+        const parsed = parseDshSessionFile(item.fp, { activityIds });
+        entry = rememberListRow(item, parsed);
+        activity = parsed.activity;
+      }
+      if (!entry.row.title) continue;
+      const row = { ...entry.row, updatedAt: item.mtimeMs };
+      if (activity) row.activity = activity;
+      out.push(row);
     } catch {}
   }
   return out;
@@ -294,6 +323,7 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
     };
     const compressed = zlib.zstdCompressSync(Buffer.from(JSON.stringify(evt) + '\n', 'utf8'));
     fs.appendFileSync(fp, compressed);
+    listCache.delete(fp);
     return { ok: true, transcriptPath: fp };
   } catch (err) {
     return { ok: false, error: String(err.message || err) };

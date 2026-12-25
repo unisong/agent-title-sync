@@ -475,8 +475,10 @@ const renderPage = pageVersion => `<!doctype html>
           <option value="dsh">DeepSeek Harness</option>
           <option value="workbuddy">WorkBuddy / CodeBuddy</option>
         </select>
-        <select id="fStatus" aria-label="筛选进度" onchange="selectAttention('')">
+        <select id="fStatus" aria-label="筛选进度或标题保护" onchange="selectAttention('')">
           <option value="all">全部状态</option>
+          <option value="protected">标题受保护</option>
+          <option value="unverified">标题来源待核实</option>
           <option value="attention" hidden id="activeAttention">需要我处理</option>
           <option value="running">⏳ 进行中</option>
           <option value="waiting">⏸️ 待确认</option>
@@ -650,7 +652,7 @@ const ATTENTION_LABELS = ${JSON.stringify(attentionLabels)};
 const STATUS_LABELS = { running:'⏳ 进行中', waiting:'⏸️ 待确认', permission:'🔐 待授权', review:'📋 待验收', done:'✅ 已完成', error:'❌ 异常', interrupted:'⏹️ 已中断', unknown:'⚪ 未知状态', none:'无标记' };
 const get = id => document.getElementById(id);
 const openTitleDialog = (${mountTitleDialog})({ get, esc, api, toast, reload: refreshAfterSessionEdit, rename: promptRename });
-const { loadConfigUI, hasUnsavedSettings } = (${mountSettings})({api, toast, updateGlobalBadge, onSaved() { invalidateTitlePreview(); loadHooks(); refreshUpdateStatus(true); }, agents:AGENT_NAMES, presets:${JSON.stringify(PREFIX_PRESETS)}});
+const { loadConfigUI, hasUnsavedSettings } = (${mountSettings})({api, toast, confirmAction, updateGlobalBadge, onSaved() { invalidateTitlePreview(); loadHooks(); refreshUpdateStatus(true); }, agents:AGENT_NAMES, presets:${JSON.stringify(PREFIX_PRESETS)}});
 let pageOffset = 0;
 let requestVersion = 0;
 let attention = '';
@@ -705,6 +707,10 @@ document.querySelectorAll('[data-batch-mode]').forEach(button => button.addEvent
   previewBackfill();
 }));
 resetBatch();
+
+function confirmAction(message) {
+  return confirm(translate(message));
+}
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -885,7 +891,8 @@ async function loadSessions(offset = pageOffset, quiet = false, preserve = quiet
         <td class="title-cell">
           <div class="title-main">\${esc(s.title || '(无标题)')}</div>
           <div class="title-sub" title="\${esc([s.cwd, s.id].filter(Boolean).join(' · '))}">\${esc(s.cwd || sidShort)}</div>
-          \${s.agent === 'codex' && s.locked ? '<div class="note">标题受保护 · ' + esc(s.lockReason) + '</div>' : ''}
+          \${s.locked ? '<div class="note">标题受保护 · ' + esc(s.lockReason) + '</div>' : ''}
+          \${s.locked && !s.offline && s.titleOrigin === 'unknown' ? '<div class="note">如需自动命名，在「更多」中选择「未锁定」，再点「AI 重算」预览。</div>' : ''}
           \${taskDetail(s)}
           \${duplicateDetail(s)}
           \${lengths.length && !s.locked ? '<details class="note"' + (expanded.has(key) ? ' open' : '') + '><summary>标题候选</summary>' + lengths.map(esc).join('<br>') + '</details>' : ''}
@@ -944,9 +951,9 @@ async function loadSessions(offset = pageOffset, quiet = false, preserve = quiet
       sessionsEditing++;
       try {
         if (control.dataset.action === 'history' || control.dataset.action === 'duplicate') await openTitleDialog(item, control.dataset.action === 'history');
-        if (control.dataset.action === 'status') await quickStatus(item.agent, item.id, control.value, item.variant);
-        if (control.dataset.action === 'lock') await toggleLock(item.agent, item.id, control.value, item.variant);
-        if (control.dataset.action === 'rename') await promptRename(item.agent, item.id, item.coreTitle || item.title || '', item.variant);
+        if (control.dataset.action === 'status') await quickStatus(item, control.value);
+        if (control.dataset.action === 'lock') await toggleLock(item, control.value);
+        if (control.dataset.action === 'rename') await promptRename(item);
         if (control.dataset.action === 'regenerate') await regenOne(item.agent, item.id, control, item.variant);
       } finally { sessionsEditing--; }
     };
@@ -963,31 +970,57 @@ async function loadSessions(offset = pageOffset, quiet = false, preserve = quiet
   }
 }
 
-async function promptRename(agent, id, currentCore, variant) {
-  const next = prompt('输入新名称。保存后将锁定文字，只更新状态图标。', currentCore);
-  if (next === null || !next.trim()) return;
+function sessionTarget(item) {
+  return { agent: item.agent, sessionId: item.id, variant: item.variant, eventId: item.eventId, currentTitle: item.storedTitle ?? item.title };
+}
+
+async function promptRename(item) {
+  const currentCore = item.coreTitle || item.title || '';
+  const next = prompt(translate('输入新名称。保存后将锁定文字，只更新状态图标。'), currentCore);
+  if (next === null || !next.trim() || next.trim() === currentCore) return;
   try {
-    const res = await api('/api/sessions/rename', { method: 'POST', body: { agent, sessionId: id, variant, title: next.trim(), lock: true } });
+    const res = await api('/api/sessions/rename', { method: 'POST', body: { ...sessionTarget(item), title: next.trim(), lock: true } });
     toast(res.ok ? ('已更新：' + res.title) : ('写入失败：' + res.error));
     await refreshAfterSessionEdit();
   } catch (e) { toast('失败：' + e.message); }
 }
 
-async function quickStatus(agent, id, status, variant) {
+async function quickStatus(item, status) {
   try {
-    const res = await api('/api/sessions/rename', { method: 'POST', body: { agent, sessionId: id, variant, status } });
+    const res = await api('/api/sessions/rename', { method: 'POST', body: { ...sessionTarget(item), status } });
     toast(res.ok ? ('状态已切换：' + res.title) : ('切换失败：' + res.error));
   } catch (e) { toast('失败：' + e.message); }
   finally { await refreshAfterSessionEdit(); }
 }
 
-async function toggleLock(agent, id, value, variant) {
+async function toggleLock(item, value) {
   try {
-    const result = await api('/api/sessions/lock', { method: 'POST', body: { agent, sessionId: id, variant, locked: value !== 'unlocked', fullyLocked: value === 'full' } });
+    const result = await api('/api/sessions/lock', { method: 'POST', body: { ...sessionTarget(item), locked: value !== 'unlocked', fullyLocked: value === 'full' } });
     if (!result.ok) throw new Error(result.error || '锁定失败');
     toast({ unlocked: '已解除锁定', text: '已锁定正文，仍会同步进度', full: '已锁定正文和进度' }[value]);
+    if (value === 'unlocked' && ['protected', 'unverified'].includes(get('fStatus').value) && sessionQuery() === lastSessionQuery) {
+      batchViewReady = false;
+      return locateSession(sessionTarget(item), 'regenerate');
+    }
   } catch (e) { toast('失败：' + e.message); }
-  finally { await refreshAfterSessionEdit(); }
+  await refreshAfterSessionEdit();
+}
+
+async function locateSession(item, action) {
+  get('fAgent').value = item.agent;
+  get('fQuery').value = item.sessionId;
+  get('fStatus').value = 'all';
+  get('onlyDuplicates').checked = false;
+  attention = '';
+  for (const button of get('attentionFilters').querySelectorAll('button')) button.setAttribute('aria-pressed', 'false');
+  pageOffset = 0;
+  await switchTab('sessions');
+  const key = JSON.stringify([item.agent, item.sessionId, item.variant]);
+  const row = [...get('sessionsBody').rows].find(row => row.dataset.key === key);
+  if (row) {
+    row.querySelector('.actions-cell details').open = true;
+    row.querySelector('[data-action="' + action + '"]').focus();
+  }
 }
 
 async function regenOne(agent, id, btn, variant) {
@@ -1205,7 +1238,7 @@ function renderHooks(data) {
 
 async function manageHooks(action, agent) {
   if (changingHooks) return;
-  if (action === 'uninstall' && !confirm('卸载' + (agent === 'all' ? '所有客户端' : AGENT_NAMES[agent]) + '的标题同步钩子？')) return;
+  if (action === 'uninstall' && !confirmAction('卸载' + (agent === 'all' ? '所有客户端' : AGENT_NAMES[agent]) + '的标题同步钩子？')) return;
   changingHooks = true;
   hookRevision++;
   get('codexRecheck').disabled = true;
@@ -1353,21 +1386,7 @@ function showOutdatedScan(result, progress = false) {
       '</small></span><button class="sm" data-index="' + index + '">定位会话</button></div>').join('');
     list.onclick = async event => {
       const item = protectedItems[event.target.dataset.index];
-      if (!item) return;
-      get('fAgent').value = item.agent;
-      get('fQuery').value = item.sessionId;
-      get('fStatus').value = 'all';
-      get('onlyDuplicates').checked = false;
-      attention = '';
-      for (const button of get('attentionFilters').querySelectorAll('button')) button.setAttribute('aria-pressed', 'false');
-      pageOffset = 0;
-      await switchTab('sessions');
-      const key = JSON.stringify([item.agent, item.sessionId, item.variant]);
-      const row = [...get('sessionsBody').rows].find(row => row.dataset.key === key);
-      if (row) {
-        row.querySelector('.actions-cell details').open = true;
-        row.querySelector('[data-action="lock"]').focus();
-      }
+      if (item) await locateSession(item, 'lock');
     };
   }
   if (result.full) notes.unshift([counts.protected && '受保护 ' + counts.protected + ' 条', counts.running && '进行中 ' + counts.running + ' 条',
@@ -1427,7 +1446,7 @@ async function outdatedBatch(action) {
     preview: '只为勾选的标题生成建议，不写入', retry: '只重试勾选的失败标题，保留其他预览，不写入',
     stale: '只重新生成勾选的失效预览，保留其他预览，不写入' };
   if (action && !prompts[action]) return toast('该操作已停用，请先生成预览并选择要处理的项目。');
-  if (action && (!total || !confirm(prompts[action] + '。将调用摘要模型处理 ' + total + ' 条会话，可能产生费用。确认继续？'))) return;
+  if (action && (!total || !confirmAction(prompts[action] + '。将调用摘要模型处理 ' + total + ' 条会话，可能产生费用。确认继续？'))) return;
   if (!action) {
     clearInterval(pendingPreview?.timer);
     if (outdatedScan?.agent !== agent) resetBatch();
@@ -1674,7 +1693,7 @@ async function applyBackfill() {
   if (!indices.length || !previewId) return;
   const selection = { previewId, indices };
   const outdated = usesModel();
-  if (!confirm('确认采用已勾选的 ' + indices.length + ' 条标题？不调用模型，写入前会保存快照。')) return;
+  if (!confirmAction('确认采用已勾选的 ' + indices.length + ' 条标题？不调用模型，写入前会保存快照。')) return;
   const request = { action: 'apply' };
   pendingPreview = request;
   batchBusy(true);
@@ -1733,7 +1752,7 @@ function addSnapshot({ snapshotId, snapshotPath }) {
   const button = document.createElement('button');
   button.textContent = '撤销这次写入';
   button.onclick = async () => {
-    if (!confirm('还原这次写入前的标题？已锁定或另有修改的会话可能被跳过。')) return;
+    if (!confirmAction('还原这次写入前的标题？已锁定或另有修改的会话可能被跳过。')) return;
     button.disabled = true;
     try {
       const result = await api('/api/restore', { method:'POST', body:{ snapshotId } });
@@ -1770,7 +1789,7 @@ function updateGlobalBadge(cfg) {
 }
 
 async function shutdownPanel() {
-  if (!confirm('退出后各客户端的钩子仍可运行。如果没有运行 MCP 服务，Codex 和 Claude Code 的阶段更新与 Codex 自动校正将暂停。确定退出？')) return;
+  if (!confirmAction('退出后各客户端的钩子仍可运行。如果没有运行 MCP 服务，Codex 和 Claude Code 的阶段更新与 Codex 自动校正将暂停。确定退出？')) return;
   try { await api('/api/shutdown', { method: 'POST' }); } catch (error) { return toast(error.message); }
   clearInterval(sessionRefreshTimer);
   clearInterval(setupTimer);
@@ -1865,7 +1884,7 @@ document.addEventListener('visibilitychange', () => {
 const sessionRefreshTimer = setInterval(refreshSessionsIfIdle, 20000);
 refreshAll();
 refreshUpdateStatus(true);
-(${mountWebI18n})();
+const translate = (${mountWebI18n})();
 </script>
 </body>
 </html>`;
@@ -2232,12 +2251,13 @@ export async function startWebUi({ port, openBrowser = true, idleCheckIntervalMs
       }
       if (req.method === 'POST' && pathname === '/api/sessions/rename') {
         const b = await readJsonBody(req);
-        const r = await renameSession(b.agent, b.sessionId, b.title, { status: b.status, lock: b.lock, expectedTitle: b.expectedTitle, variant: b.variant });
+        const guard = b.currentTitle === undefined ? undefined : { expectedTitle: b.currentTitle, eventId: b.eventId, source: b.title ? 'manual' : 'status' };
+        const r = await renameSession(b.agent, b.sessionId, b.title, { status: b.status, lock: b.lock, expectedTitle: b.expectedTitle, variant: b.variant, guard });
         return sendJson(res, 200, r);
       }
       if (req.method === 'POST' && pathname === '/api/sessions/lock') {
         const b = await readJsonBody(req);
-        const r = await lockSession(b.agent, b.sessionId, b.locked, Boolean(b.fullyLocked), b.variant);
+        const r = await lockSession(b.agent, b.sessionId, b.locked, Boolean(b.fullyLocked), b.variant, b);
         return sendJson(res, 200, r);
       }
       if (req.method === 'POST' && pathname === '/api/sessions/regenerate') {

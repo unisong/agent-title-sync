@@ -680,6 +680,10 @@ test('attention totals ignore pagination, respect search and distinguish blocked
   assert.ok(first.hasMore);
   const waiting = await api('sessions?agent=codex&attention=waiting&status=error');
   assert.deepEqual(waiting.sessions.map(row => row.statusDetail), ['waiting']);
+  entries.push({ agent: 'codex', id: 'unknown-name', title: '未知来源' }, { agent: 'codex', id: 'manual-name', title: '手动名称', titleSource: 'manual' });
+  assert.deepEqual((await api('sessions?agent=codex&status=unverified')).sessions.map(row => row.id), ['unknown-name']);
+  assert.equal((await api('sessions?agent=codex&status=protected')).sessions.length, 2);
+  assert.deepEqual((await api('sessions?agent=codex&status=protected&attention=waiting')).sessions.map(row => row.statusDetail), ['waiting']);
   assert.equal((await api('sessions?agent=codex&status=waiting')).sessions.length, 3);
   assert.equal((await api('sessions?agent=codex&status=error')).sessions.length, 2);
   const stalled = await api('sessions?agent=codex&attention=stalled&query=running');

@@ -188,7 +188,7 @@ node --no-warnings ./bin/agent-title-sync.mjs status --test-llm
 - **Codex** 首次安装或命令变更后，在管理台首页挂载钩子。Windows 用户点「打开 Codex CLI」。看到 `Hooks need review` 时，若已确认全部待审项都来自 Agent Title Sync，选第 2 项 **Trust all and continue**，按回车。返回管理台看到 **4/4**，就可以关闭 CLI，在 Codex 桌面端新建会话，发送一条具体任务。
 
   需要逐项核对时，选第 1 项 **Review hooks**，或在 CLI 输入 `/hooks`。每行代表一种触发时机，`Installed` 是已安装数，`Active` 是已启用数，`Review` 是待审核数。用方向键选中待审核的行，按回车查看命令，核对后按提示信任。插件使用 `UserPromptSubmit`（发送消息）、`PermissionRequest`（请求权限）、`Stop`（本轮结束）和 `Interrupt`（中断）。
-- **Antigravity**：新会话在首次 `PreInvocation(invocationNum=0)` 时尝试生成标题。客户端不提供标题来源字段，且部分版本不携带 `prompt` 或把字段序列化为字符串；工具会兼容这些字段，从首条 transcript 用户消息校验。仅对最近 30 秒创建、首次调用、只有一条用户消息且与钩子提示（若有）一致的标题按当前规则重排；若原生标题在摘要期间从 `state.summary` 切换为 `annotations.title`，会在首轮窗口内等待并只接受与首条消息有语义重叠的单次过渡。较早、来源不明或疑似手动改名的标题仍受保护，可在会话页解锁后用「AI 重算」处理。若管理台 RPC 地址失效，工具会从 `~/.gemini/antigravity/daemon/hub_*.json` 查找正在运行的实例并验证后更新缓存；客户端关闭时仅显示缓存标题。
+- **Antigravity**：客户端不标明谁改了标题。工具在会话创建后 30 秒内的首次 `PreInvocation` 核对首条用户消息、钩子输入（若有）和首次观察的标题。缺少 `prompt` 时，可用对话记录中第 0 步的明确用户输入和创建时间验证，标题与提问语言不同也可生成。首轮允许一次从摘要到原生标题的过渡；已观察到的标题再变动时保留新名称。重复启动或快速结束不会重置首次观察。记录晚到时，后续触发会复核原输入和现名。对旧版误锁，仅在创建后 5 秒内的初始写入、首条输入时间和未改名历史均可核实时恢复。其他来源不明的名称仍受保护。若管理台 RPC 地址失效，工具会从 `~/.gemini/antigravity/daemon/hub_*.json` 查找正在运行的实例并验证后更新缓存；客户端关闭时仅显示缓存标题。
 - **标题来源未知的客户端**：Gemini CLI、Cursor 和 OpenCode 未提供可区分自动标题与手动命名的可靠来源记录。严格保护会保留来源未知的现名，避免覆盖手动名称；确认是自动标题后，可在会话页解锁并用「AI 重算」更新。
 
 ### Codex 标题或进度没变化时
@@ -207,7 +207,7 @@ Windows 桌面版自带的 CLI 若在欢迎页闪退并提示 `no complete local
 
 Codex 的钩子会在发送消息和结束对话轮次时按需启动。关闭 Web 管理台后，自动命名仍可运行。使用本地模型网关时，请保持网关可用。首轮摘要遇到网络中断、超时或 HTTP 408、429、5xx 时，后台任务会核对当前会话、标题和设置，再重试一次。重试的超时上限为原设置的两倍，最长 60 秒。
 
-Windows 版 Codex Desktop 有时会在首轮写入自己的标题。工具会在本机核对新会话的标题索引、桌面端自动生成及改名日志和手动命名标记。若记录缺失、多个写入时间重叠或检测到手动改名，工具会保护来源不明或手动命名的标题。
+Windows 版 Codex Desktop 有时会在首轮写入自己的标题。工具核对首问预览（包括会话链接显示文字、短首句和截断回显）、标题索引、桌面端生成与改名日志、手动命名标记。已有进度标记不会让可核实的原生标题永久锁定。明确锁定、人工改名、历史中出现其他正文或证据不足时仍保护原名；「标题来源未知」不代表用户手动命名。
 
 1. 打开「诊断 → Codex 同步诊断」，或查看 `status --test-llm` 返回的 `syncHealth.codex`。对比最近钩子时间和写入时间，查看模型耗时、最近错误和待补数量。钩子已安装不代表本轮实际触发。用 `list --agent codex --query <会话ID>` 核对持久化结果和锁定原因。
 2. 开启 `agents.codex.reconcile`（默认开启）后，运行中的新版 MCP 服务或 Web 管理台会约每 20 秒核对最近 24 小时内最多 80 条 Codex 会话。根据本轮明确的开始、等待、已回答、完成或中断记录校正进度。仅处理已有工具写入记录且现名未变的会话，保留手动名称正文，不生成缺失标题。跳过完全锁定、仅手动或关闭进度的会话。在「诊断 → 检查遗漏状态」可手动预览。
@@ -239,6 +239,8 @@ Windows 版 Codex Desktop 有时会在首轮写入自己的标题。工具会在
 「关键词＋项目摘要」左侧只放一个可辨识的项目名、产品名或主题，右侧简述具体动作，如 `Magpie • 配置 gemini-4-neon1`。工具在本地拼接简短、标准和详细三档标题。模型返回的内容不符合格式时，不写入新标题。
 
 在「会话」每条会话的「更多」操作中，可设为「锁定正文」（仍更新进度）或「完全锁定」（连进度也保持不变）。通过工具手动改名默认锁定正文。AI 重算和批量重命名会跳过锁定的名称，需要自动改名时先解锁。
+
+在「全部状态」下选择「标题受保护」可查看每条会话的原因。「标题来源待核实」只列出暂时无法确认来源的标题，不代表你改过名。Codex 索引或 Antigravity 首轮记录晚到时，工具会在后续事件中复核；有充分证据时恢复自动命名。若你确认某条标题可以改写，选择「更多 → 未锁定」，页面会定位到该会话。点「AI 重算」查看建议，确认采用后才写入。
 
 ### 4. 预览、勾选与撤销
 
@@ -314,7 +316,7 @@ magpie library mcp add agent-titles --local -- node --no-warnings ~/.agent-title
 | MCP 工具名 | 功能说明 |
 | :--- | :--- |
 | `title_status` | 查看公开配置、钩子健康度和 `syncHealth`，可选 `testLlm`、`includeLogs` |
-| `title_list` | 按 `agent`、`status`、`query` 筛选，传 `duplicates=true` 仅看同名会话。`attention` 优先于 `status`，传 `attention` 看待处理项，或传 `permission`、`waiting`、`review`、`error`、`stalled` 精确筛选。支持 `limit`、`offset` 分页和 `includeInternal` 显示子任务 |
+| `title_list` | 按 `agent`、`status`、`query` 筛选。`status=protected` 查看受保护标题，`status=unverified` 仅看来源待核实的标题。传 `duplicates=true` 仅看同名会话。`attention` 优先于 `status`，传 `attention` 看待处理项，或传 `permission`、`waiting`、`review`、`error`、`stalled` 精确筛选。支持 `limit`、`offset` 分页和 `includeInternal` 显示子任务 |
 | `title_history` | 用 `agent` 和 `sessionId` 查看标题历史。WorkBuddy 可传列表返回的 `variant`。有下一页时将最后一条记录的 `id` 作为 `beforeId` 传入。恢复单条标题请在 Web 管理台确认 |
 | `title_rename` | 手动改名、切换进度，或传 `regenerate: true` 让 AI 重算 |
 | `title_lock` | `locked: true` 锁定正文，同时传 `fullyLocked: true` 完全锁定。`locked: false` 解锁 |
@@ -329,7 +331,7 @@ magpie library mcp add agent-titles --local -- node --no-warnings ~/.agent-title
 agent-title-sync init [--base-url URL] [--model ID] [--lang zh-CN|ja|ko|en] [--install-hooks]
 agent-title-sync status [--test-llm]
 agent-title-sync hooks <status|install|uninstall> [agent|all]
-agent-title-sync list [--agent AGENT] [--status running|waiting|done|error|untagged] [--query TEXT] [--limit 20] [--offset 0] [--include-internal]
+agent-title-sync list [--agent AGENT] [--status running|waiting|done|error|untagged|protected|unverified] [--query TEXT] [--limit 20] [--offset 0] [--include-internal]
 agent-title-sync list --attention [attention|permission|waiting|review|error|stalled]
 agent-title-sync list --duplicates [--agent AGENT]
 agent-title-sync history <agent> <sessionId> [--variant VARIANT] [--before-id ID]

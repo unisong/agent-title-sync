@@ -349,6 +349,79 @@ test('a resumed Desktop prompt preview is recovered on a follow-up without overr
   assert.equal(model.mock.callCount(), 3);
 });
 
+test('Desktop uses the first hook for a link label before the prompt lands, without copying its status', async context => {
+  const { handleHookEvent, runAsyncWorker } = await import('../src/engine.mjs');
+  const { getSessionRecord, saveConfig } = await import('../src/config.mjs');
+  const settings = new DatabaseSync(path.join(codex.CODEX_DIR, '.codex-global-state.sqlite'));
+  settings.exec('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)');
+  context.after(() => { settings.exec('DROP TABLE settings'); settings.close(); });
+  database.exec('DROP TABLE IF EXISTS threads; CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, first_user_message TEXT, created_at_ms INTEGER, rollout_path TEXT)');
+  saveConfig({ protectionMode: 'strict', titleStyle: 'topic', llm: { enabled: true, baseUrl: 'https://mock.invalid' } });
+  const id = '33332222-1111-4444-8888-111122221234';
+  const title = '✅ 上一轮开发';
+  const prompt = `[${title}](codex://threads/01a27452-54ab-7e33-a72a-222222222222)`;
+  const file = transcript('link.jsonl', [{ type: 'session_meta', payload: { id, originator: 'Codex Desktop' } }]);
+  database.prepare('INSERT INTO threads VALUES (?, ?, NULL, ?, ?)').run(id, title, Date.now() - 3000, file);
+  fs.appendFileSync(codex.CODEX_INDEX_PATH, JSON.stringify({ id, thread_name: title, updated_at: new Date() }) + '\n');
+  const jobs = [];
+  await handleHookEvent('codex', 'UserPromptSubmit', { session_id: id, turn_id: 'first', prompt, transcript_path: file }, job => jobs.push(job));
+  assert.equal(getSessionRecord('codex', id).locked, false);
+  assert.equal(codex.readTitle(id).rawTitle, '⏳ 上一轮开发');
+  database.prepare('UPDATE threads SET first_user_message=? WHERE id=?').run(prompt, id);
+  const model = context.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content: JSON.stringify({
+    titles: { standard: '核实后续开发需求' }, state: 'done', keepTitle: false,
+  }) } }] }));
+  await runAsyncWorker({ ...jobs[0], checkFirstTitle: false });
+  assert.equal(model.mock.callCount(), 1);
+  assert.equal(codex.readTitle(id).rawTitle, '⏳ 核实后续开发需求');
+  assert.equal(getSessionRecord('codex', id).llmTitledTurn, 1);
+
+  const delayed = '33332222-1111-4444-8888-111122223456';
+  const pathDelayed = transcript('delayed.jsonl', [{ type: 'session_meta', payload: { id: delayed, originator: 'Codex Desktop' } }]);
+  database.prepare('INSERT INTO threads VALUES (?, ?, NULL, ?, ?)').run(delayed, title, Date.now() - 2000, pathDelayed);
+  await handleHookEvent('codex', 'UserPromptSubmit', { session_id: delayed, turn_id: 'first', prompt, transcript_path: pathDelayed }, job => jobs.push(job));
+  assert.equal(codex.readTitle(delayed).rawTitle, title);
+  fs.appendFileSync(codex.CODEX_INDEX_PATH, JSON.stringify({ id: delayed, thread_name: title, updated_at: new Date() }) + '\n');
+  await runAsyncWorker(jobs[1]);
+  assert.equal(model.mock.callCount(), 2);
+  assert.equal(codex.readTitle(delayed).rawTitle, '⏳ 核实后续开发需求');
+  assert.equal(getSessionRecord('codex', delayed).locked, false);
+});
+
+test('a second Desktop truncation is recoverable only while every indexed change is explained', async context => {
+  const { getSessionHistory, listAllSessions } = await import('../src/engine.mjs');
+  const { upsertSessionRecord } = await import('../src/config.mjs');
+  const settings = new DatabaseSync(path.join(codex.CODEX_DIR, '.codex-global-state.sqlite'));
+  settings.exec('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)');
+  context.after(() => { settings.exec('DROP TABLE settings'); settings.close(); });
+  database.exec('DROP TABLE IF EXISTS threads; CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, first_user_message TEXT, created_at_ms INTEGER, rollout_path TEXT)');
+  const id = '01a27452-54ab-7e33-a72a-333333334444';
+  const created = Number.parseInt(id.replaceAll('-', '').slice(0, 12), 16);
+  const prompt = '检查长标题的首次截断和随后桌面状态写入。'.repeat(5);
+  const preview = prompt.slice(0, 59) + '…';
+  const running = '⏳ ' + preview;
+  const echo = running.slice(0, 59) + '…';
+  const current = '✅ ' + echo.slice(2);
+  const file = transcript('second-cut.jsonl', [{ type: 'session_meta', payload: { id, originator: 'Codex Desktop' } }]);
+  database.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?)').run(id, current, prompt, created, file);
+  const index = (name, offset) => fs.appendFileSync(codex.CODEX_INDEX_PATH,
+    JSON.stringify({ id, thread_name: name, updated_at: new Date(created + offset) }) + '\n');
+  index(preview, 900);
+  index(running, 2500);
+  index(echo, 28000);
+  index(current, 1300000);
+  upsertSessionRecord('codex', id, { locked: true, lastHookAt: Date.now(), turnCount: 1,
+    lastWrittenTitle: current, lastWrittenCore: echo.slice(2), coreTitle: echo.slice(2) });
+  assert.equal((await getSessionHistory('codex', id)).locked, false);
+  const [row] = await listAllSessions({ agent: 'codex', query: id });
+  assert.equal(row.desktopPreview, true);
+  assert.equal(row.locked, false);
+  index('自行修改过的标题', 1300100);
+  index(current, 1300200);
+  assert.equal((await getSessionHistory('codex', id)).locked, true);
+  assert.equal((await codex.writeTitle(id, '不应写入', { expectedTitle: current, expectedPreviewAt: row.previewAt })).titleChanged, true);
+});
+
 test('Codex Desktop native names are recognized before and after a first-turn summary, with manual edits protected', async context => {
   const { handleHookEvent, runAsyncWorker } = await import('../src/engine.mjs');
   const { getSessionRecord, saveConfig } = await import('../src/config.mjs');
@@ -503,6 +576,25 @@ test('a verified Codex Desktop title escapes a legacy lock, while an explicit ma
   const full = await scanOutdatedTitles({ agent: 'codex', full: true });
   assert.deepEqual(full.items.map(item => item.sessionId), [sessionId]);
   assert.equal(full.counts.protected, 0);
+
+  const compressed = transcript('compressed-legacy.jsonl.zst', [{ type: 'session_meta', payload: { id: sessionId, originator: 'Codex Desktop' } }]);
+  const current = `✅ ${native}`;
+  database.prepare('UPDATE threads SET name=?, rollout_path=? WHERE id=?').run(current, compressed.slice(0, -4), sessionId);
+  fs.appendFileSync(codex.CODEX_INDEX_PATH, JSON.stringify({ id: sessionId, thread_name: current, updated_at: new Date(indexedAt + 3600000) }) + '\n');
+  upsertSessionRecord('codex', sessionId, { locked: true, llmTitledTurn: 1, turnCount: 4, lastHookAt: Date.now(),
+    lastWrittenCore: native, coreTitle: native, lastWrittenTitle: current });
+  const [resumed] = await listAllSessions({ agent: 'codex', limit: 0 });
+  assert.equal(resumed.nativeTitle, true);
+  assert.equal(resumed.locked, false);
+  const { backfillSessions, restoreSnapshot } = await import('../src/engine.mjs');
+  context.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content: JSON.stringify({
+    keyword: '数据库', summaries: { standard: '排查连接池' }, state: 'done', keepTitle: false,
+  }) } }] }));
+  const batch = await backfillSessions({ agent: 'codex', full: true, dryRun: false, sessionIds: [sessionId] });
+  assert.equal(batch.succeeded, 1);
+  assert.equal(getSessionRecord('codex', sessionId).locked, false);
+  assert.equal((await restoreSnapshot(batch.snapshotPath)).restored, 1);
+  assert.equal(codex.readTitle(sessionId).rawTitle, current);
 
   upsertSessionRecord('codex', sessionId, { locked: true, manualAt: Date.now() });
   assert.equal(getSessionRecord('codex', sessionId).locked, true);

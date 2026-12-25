@@ -414,6 +414,52 @@ test('DSH enforces the automatic UTF-8 limit while preserving explicit edits and
   assert.ok((await writeDshTitle('dsh', original, restore)).titleChanged);
 });
 
+test('DSH listing invalidates a cached title after a write in the same process', context => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ats-dsh-list-'));
+  context.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const directory = path.join(home, '.dsh', 'sessions', 'ws', 'sample');
+  fs.mkdirSync(directory, { recursive: true });
+  const records = [{ type: 'session', id: 'sample' }, { type: 'pad', data: Array.from({ length: 512 }, (_, index) => index) },
+    { type: 'session/title', data: { title: 'FIRST', source: { kind: 'user' } } }];
+  fs.writeFileSync(path.join(directory, 'session.v4.jsonl.zstd'),
+    zlib.zstdCompressSync(Buffer.from(records.map(record => JSON.stringify(record)).join('\n') + '\n')));
+  execFileSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import zlib from 'node:zlib';
+    import { listSessions, writeTitle } from ${JSON.stringify(new URL('../src/adapters/dsh.mjs', import.meta.url).href)};
+    const [first] = await listSessions();
+    assert.equal(first.title, 'FIRST');
+    assert.deepEqual(await listSessions(), [first]);
+    assert.ok(!('userMessages' in first || 'lastAssistant' in first));
+    const event = { type: 'session/title', data: { title: 'EXTERNAL', source: { kind: 'user' } } };
+    fs.appendFileSync(first.transcriptPath, zlib.zstdCompressSync(Buffer.from(JSON.stringify(event) + '\\n')));
+    assert.equal((await listSessions())[0].title, 'EXTERNAL');
+    assert.ok((await writeTitle(first.id, 'SECOND', { ...first, expectedTitle: 'EXTERNAL' })).ok);
+    assert.equal((await listSessions())[0].title, 'SECOND');
+  `], { env: { ...process.env, USERPROFILE: home, HOME: home }, timeout: 10000, windowsHide: true });
+});
+
+test('Gemini does not replace a conversation updated while preparing a title', async context => {
+  const { writeTitle } = await import('../src/adapters/gemini.mjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ats-gemini-'));
+  context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const transcriptPath = path.join(directory, 'session.json');
+  const chat = { sessionId: 'gemini', title: 'original', messages: [] };
+  fs.writeFileSync(transcriptPath, JSON.stringify(chat));
+  const write = fs.writeFileSync;
+  context.mock.method(fs, 'writeFileSync', (file, ...args) => {
+    write(file, ...args);
+    if (String(file).startsWith(transcriptPath + '.')) {
+      chat.messages.push({ type: 'user', content: 'new message' });
+      write(transcriptPath, JSON.stringify(chat));
+    }
+  });
+  assert.equal((await writeTitle('gemini', 'new title', { transcriptPath, expectedTitle: 'original' })).titleChanged, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(transcriptPath, 'utf8')), chat);
+  assert.deepEqual(fs.readdirSync(directory), ['session.json']);
+});
+
 test('README screenshots are PNGs and the architecture SVG contains no scripts or unescaped entities', () => {
   const assets = path.join(REPO_ROOT, 'assets');
   for (const name of ['console-sessions.png', 'console-settings.png']) {

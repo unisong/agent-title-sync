@@ -2,8 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import zlib from 'node:zlib';
 import { getSessionRecord } from '../config.mjs';
 import { isStatusTitle, parseTitlePrefix } from '../title-utils.mjs';
+import { hasManualLock } from '../title-policy.mjs';
 import { desktopTitleSource, manuallyNamed } from './codex-desktop.mjs';
 import { cleanCodexUserText, internalSource, meaningfulMessages, parseMessages, readLifecycle, readSessionMeta } from './codex-rollout.mjs';
 
@@ -13,6 +15,7 @@ export const CODEX_DIR = process.env.CODEX_HOME || path.join(os.homedir(), '.cod
 export const CODEX_DB_PATH = path.join(CODEX_DIR, 'state_5.sqlite');
 export const CODEX_INDEX_PATH = path.join(CODEX_DIR, 'session_index.jsonl');
 const CODEX_ARCHIVED_DIR = path.join(CODEX_DIR, 'archived_sessions');
+const COMPRESSED_ROLLOUT = /\.zst(?:d)?$/i;
 
 function openDb(readOnly = true, timeout = 5000) {
   if (!fs.existsSync(CODEX_DB_PATH)) return null;
@@ -50,6 +53,7 @@ function stripWinLongPrefix(p) {
 function resolveRolloutPath(rawPath, sessionId) {
   const clean = stripWinLongPrefix(rawPath);
   if (clean && fs.existsSync(clean)) return clean;
+  if (clean && fs.existsSync(clean + '.zst')) return clean + '.zst';
   if (sessionId && fs.existsSync(CODEX_ARCHIVED_DIR)) {
     try {
       for (const f of fs.readdirSync(CODEX_ARCHIVED_DIR)) {
@@ -70,20 +74,50 @@ function originalCreationTime(row) {
     : row.created_at_ms || row.created_at * 1000;
 }
 
+function desktopClip(text) {
+  return text.length > 60 ? text.slice(0, 59).trimEnd() + '…' : text;
+}
+
 // Desktop can save a 60-character preview when native title generation times out.
-function desktopPromptPreview(row, indexed, record) {
-  if (!row.first_user_message || !indexed.history?.length || record?.manualAt || record?.fullyLocked ||
+function desktopPromptPreview(row, indexed, record, hint = {}) {
+  if (!indexed.history?.length || hasManualLock(record) ||
       record?.llmTitledTurn || record?.titles || (record?.locked && !record.lastHookAt)) return false;
   const first = indexed.history[0];
-  if (!first.name.endsWith('…') || !Number.isFinite(first.at)) return false;
-  const prompt = cleanCodexUserText(row.first_user_message).replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/gu, '$1').replace(/\s+/gu, ' ');
-  if (prompt.length <= 60 || first.name !== prompt.slice(0, 59).trimEnd() + '…') return false;
+  const firstContact = hint.event === 'start' && (!record || record.turnCount === 1 &&
+    (record.firstPromptPending || (record.lockSource === 'pending' && !record.lastWrittenTitle)));
+  const prompt = cleanCodexUserText(row.first_user_message || (firstContact ? hint.prompt : ''))
+    .replace(/\[([^\]]+)\]\((?:https?|codex):\/\/[^)]+\)/gu, '$1').replace(/\s+/gu, ' ').trim();
+  if (!prompt || first.name !== desktopClip(prompt) || !Number.isFinite(first.at)) return false;
   const created = originalCreationTime(row);
   if (!Number.isFinite(created) || first.at < created || first.at - created > 120000) return false;
-  if (record?.lastWrittenTitle && (row.name !== record.lastWrittenTitle || record.lastWrittenCore !== first.name)) return false;
-  if (indexed.history.length > 1 && (!record?.lastWrittenTitle || indexed.history.slice(1).some(entry =>
-    entry.at < first.at || !Number.isFinite(entry.at) || !isStatusTitle(entry.name, first.name)))) return false;
+  const bodies = new Set([first.name, parseTitlePrefix(first.name).coreTitle]);
+  let previous = first;
+  for (const entry of indexed.history.slice(1)) {
+    if (!Number.isFinite(entry.at) || entry.at < previous.at) return false;
+    if (entry.name !== previous.name && entry.name === desktopClip(previous.name)) {
+      const body = parseTitlePrefix(entry.name).coreTitle;
+      if (!body || !isStatusTitle(entry.name, body) || entry.at - created > 120000) return false;
+      bodies.add(body);
+    } else if (entry.name !== first.name && ![...bodies].some(body => isStatusTitle(entry.name, body))) return false;
+    previous = entry;
+  }
+  if (indexed.history.length > 1 && !record?.lastWrittenTitle) return false;
+  if (record?.lastWrittenTitle && (!bodies.has(record.lastWrittenCore) ||
+      !indexed.history.some(entry => entry.name === record.lastWrittenTitle))) return false;
   return manuallyNamed(CODEX_DIR, row.id) === false;
+}
+
+function nativeWriteTime(indexed, record, created) {
+  const core = record?.lastWrittenCore;
+  if (!(record?.locked || record?.nativeTitlePending) || !record.lastHookAt || !core || record.coreTitle !== core ||
+      record.lastWrittenTitle !== indexed.thread_name || !indexed.history?.length) return;
+  const start = indexed.history.findIndex(entry => entry.name === core && entry.at >= created && entry.at - created <= 120000);
+  if (start < 0) return;
+  for (let index = start + 1; index < indexed.history.length; index++) {
+    const entry = indexed.history[index];
+    if (!(entry.at >= indexed.history[index - 1].at) || (entry.name !== core && !isStatusTitle(entry.name, core))) return;
+  }
+  return indexed.history[start].at;
 }
 
 function previousRunningTitle(indexed, record) {
@@ -105,19 +139,23 @@ function titleInfo(row, indexed, hint) {
   const needsSync = Boolean(name && (indexedName !== name || (row && !row.name)));
   const titleSource = !rawTitle || (!name && promptFallback) ? 'automatic' : promptFallback ? 'prompt' : 'unknown';
   const info = { rawTitle, titleSource, promptFallback, needsSync };
-  if (!(hint?.event || hint?.verifyDesktop || hint?.full) || !name || needsSync || !row?.id || row.archived || row.name !== indexedName) return info;
-  const indexedAt = Date.parse(indexed.updated_at);
+  if (!(hint?.event || hint?.verifyDesktop || hint?.full) || !name || !row?.id || row.archived) return info;
   const record = hint.records ? hint.records['codex:' + row.id] : getSessionRecord('codex', row.id);
+  if ((record?.locked || record?.lastWrittenTitle !== name) && manuallyNamed(CODEX_DIR, row.id)) {
+    return { ...info, titleSource: 'manual' };
+  }
+  if (needsSync || row.name !== indexedName) return info;
+  const indexedAt = Date.parse(indexed.updated_at);
   if (hint.immediate && previousRunningTitle(indexed, record)) return { ...info, previousRunningTitle: true };
-  if (indexed.history?.[0]?.name.endsWith('…') && isDesktopThread(row.id, hint.transcriptPath || stripWinLongPrefix(row.rollout_path)) &&
-      desktopPromptPreview(row, indexed, record)) {
+  const transcriptPath = hint.transcriptPath || row.transcriptPath || row.rollout_path;
+  if (desktopPromptPreview(row, indexed, record, hint) && isDesktopThread(row.id, transcriptPath)) {
     return { ...info, titleSource: 'automatic', promptFallback: true, desktopPreview: true, previewAt: indexedAt };
   }
   const createdAt = originalCreationTime(row);
-  if (!Number.isFinite(indexedAt - createdAt) || indexedAt < createdAt || indexedAt - createdAt > 120000) return info;
-  if (record?.fullyLocked || record?.manualAt || record?.lastWrittenTitle === name ||
-      !isDesktopThread(row.id, hint.transcriptPath || stripWinLongPrefix(row.rollout_path))) return info;
-  const source = desktopTitleSource(CODEX_DIR, row.id, indexedAt);
+  if (!Number.isFinite(indexedAt - createdAt) || indexedAt < createdAt || hasManualLock(record)) return info;
+  const generatedAt = record?.lastWrittenTitle === name ? nativeWriteTime(indexed, record, createdAt) : indexedAt;
+  if (!Number.isFinite(generatedAt) || generatedAt - createdAt > 120000 || !isDesktopThread(row.id, transcriptPath)) return info;
+  const source = desktopTitleSource(CODEX_DIR, row.id, generatedAt);
   if (source === 'manual') return { ...info, titleSource: 'manual' };
   if (source === 'automatic') return { ...info, titleSource: 'automatic', nativeTitle: true, indexedAt };
   return info;
@@ -139,10 +177,17 @@ export function isDesktopThread(sessionId, transcriptPath) {
   if (!transcriptPath) return false;
   let descriptor;
   try {
-    descriptor = fs.openSync(transcriptPath, 'r');
-    const buffer = Buffer.alloc(2048);
+    const file = resolveRolloutPath(transcriptPath, sessionId);
+    const compressed = COMPRESSED_ROLLOUT.test(file);
+    descriptor = fs.openSync(file, 'r');
+    const buffer = Buffer.alloc(compressed ? 512 * 1024 : 2048);
     const length = fs.readSync(descriptor, buffer, 0, buffer.length, 0);
-    const meta = buffer.toString('utf8', 0, length).split('\n', 1)[0];
+    let head = buffer.subarray(0, length);
+    if (compressed) {
+      const end = head.indexOf(head.subarray(0, 4), 4);
+      head = zlib.zstdDecompressSync(end < 0 ? head : head.subarray(0, end), { maxOutputLength: 8 * 1024 * 1024 });
+    }
+    const meta = head.toString('utf8', 0, 2048).split('\n', 1)[0];
     return meta.includes('"type":"session_meta"') && meta.includes(`"id":"${sessionId}"`) &&
       meta.includes('"originator":"Codex Desktop"');
   } catch {
@@ -186,7 +231,7 @@ function recentThreads({ limit, id, includeInternal = false, since = 0, lifecycl
     const results = db.activeStatement.iterate?.(...args) ?? db.activeStatement.all(...args);
     for (const row of results) {
       if (!lifecycle && !id && row.has_user_event === 0 && !row.name && !row.title && !row.first_user_message) continue;
-      row.transcriptPath = stripWinLongPrefix(row.rollout_path);
+      row.transcriptPath = resolveRolloutPath(row.rollout_path, row.id);
       row.internal = internalThread(row, row.transcriptPath);
       if (!includeInternal && row.internal) continue;
       rows.push(row);
@@ -210,18 +255,19 @@ export async function listSessions({ limit = 30, id, sessionId, includeInternal 
   });
 }
 
-export function listLifecycle({ limit = 80, since = 0 } = {}) {
+export function listLifecycle({ limit = 80, since = 0, records } = {}) {
   const rows = recentThreads({ limit, since, lifecycle: true });
-  const indexMap = readIndexMap();
+  const indexMap = readIndexMap(Boolean(records));
   const result = [];
   for (const row of rows) {
     if (!row.transcriptPath) continue;
     try {
       const recent = readLifecycle(row.transcriptPath, since);
       if (!recent) continue;
-      const { rawTitle, titleSource, promptFallback, needsSync } = titleInfo(row, indexMap.get(row.id));
+      const verifyDesktop = Boolean(records?.['codex:' + row.id]?.locked);
+      const title = titleInfo(row, indexMap.get(row.id), { verifyDesktop, records });
       if (!recent.prompt && recent.firstStartedAt === recent.at) recent.prompt = cleanCodexUserText(row.first_user_message).slice(0, 500);
-      result.push({ sessionId: row.id, ...recent, rawTitle, titleSource, promptFallback, needsSync, internal: row.internal,
+      result.push({ sessionId: row.id, ...recent, ...title, internal: row.internal,
         transcriptPath: row.transcriptPath, cwd: stripWinLongPrefix(row.cwd) });
     } catch {}
   }
@@ -266,15 +312,14 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
     db = openDb(false, hint.immediate ? 120 : 5000);
     if (db) db.exec('BEGIN IMMEDIATE');
     const row = db?.prepare('SELECT * FROM threads WHERE id = ?').get(sessionId);
-    const indexed = readIndexMap().get(sessionId);
+    const indexed = readIndexMap(sessionId).get(sessionId);
     const indexedName = indexed?.thread_name;
-    const { rawTitle } = titleInfo(row, indexed);
+    const verifyDesktop = hint.expectedNativeAt != null || hint.expectedPreviewAt != null;
+    const { rawTitle, indexedAt, previewAt } = titleInfo(row, indexed, verifyDesktop ? { ...hint, verifyDesktop } : undefined);
     const conflict = row?.name && indexedName && row.name !== indexedName &&
       indexedName !== getSessionRecord('codex', sessionId)?.lastWrittenTitle;
-    const changedNative = hint.expectedNativeAt != null && (row?.name !== indexedName || Date.parse(indexed?.updated_at) !== hint.expectedNativeAt ||
-      desktopTitleSource(CODEX_DIR, sessionId, hint.expectedNativeAt) !== 'automatic');
-    const changedPreview = hint.expectedPreviewAt != null && (row?.name !== indexedName ||
-      Date.parse(indexed?.updated_at) !== hint.expectedPreviewAt || manuallyNamed(CODEX_DIR, sessionId) !== false);
+    const changedNative = hint.expectedNativeAt != null && indexedAt !== hint.expectedNativeAt;
+    const changedPreview = hint.expectedPreviewAt != null && previewAt !== hint.expectedPreviewAt;
     if (hint.expectedTitle !== undefined && (rawTitle !== hint.expectedTitle || conflict || changedNative || changedPreview)) {
       return { ok: false, titleChanged: true, error: 'Title changed before write' };
     }

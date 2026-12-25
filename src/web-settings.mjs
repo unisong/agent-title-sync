@@ -244,7 +244,7 @@ export const settingsForm = `
   </form>
   <div id="settingsLoad" class="empty" role="status">正在读取配置…</div>`;
 
-export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, presets }) {
+export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, onSaved, agents, presets }) {
   const get = id => document.getElementById(id);
   const form = get('settingsForm');
   const labels = { running: '进行中', waiting: '等回复', done: '已完成', error: '异常', permission: '待授权',
@@ -462,7 +462,7 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
       forget.textContent = '忘记此偏好';
       forget.setAttribute('aria-label', '忘记「' + label + '」偏好');
       forget.onclick = () => {
-        if (confirm('删除「' + label + '」这项偏好统计？其他统计、标题和设置都会保留。')) loadPreferences(true, value);
+        if (confirmAction('删除「' + label + '」这项偏好统计？其他统计、标题和设置都会保留。')) loadPreferences(true, value);
       };
       line.append(explanation, button, forget);
       container.append(line);
@@ -499,7 +499,7 @@ export function mountSettings({ api, toast, updateGlobalBadge, onSaved, agents, 
   }
 
   clearPreferences.onclick = () => {
-    if (confirm('立即清空本机的命名偏好统计？此操作无法撤销。标题历史、当前设置和学习开关都将保留。')) loadPreferences(true);
+    if (confirmAction('立即清空本机的命名偏好统计？此操作无法撤销。标题历史、当前设置和学习开关都将保留。')) loadPreferences(true);
   };
 
   function resizePreview() {
