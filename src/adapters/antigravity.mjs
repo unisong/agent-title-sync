@@ -63,11 +63,12 @@ function conversationTitle(conversation) {
   return {
     rawTitle: title || conversation.state?.summary || '',
     titleSource: title ? 'unknown' : 'automatic',
+    archived: [true, 1, 'true'].includes(conversation.annotations?.archived),
     ...(Number.isFinite(createdAt) ? { createdAt } : {}),
   };
 }
 
-async function callConversationService(method, payload, expectedTitle) {
+async function callConversationService(method, payload, { expectedTitle, automaticRetry } = {}) {
   const write = method === 'UpdateConversation';
   let failure;
   for (const ep of endpointCandidates()) {
@@ -78,7 +79,11 @@ async function callConversationService(method, payload, expectedTitle) {
         const found = await requestConversation(ep, 'GetConversation', { conversationId: payload.conversationId }, timeout);
         const conversation = found?.conversation || found;
         if (conversation?.id !== payload.conversationId) throw new Error('Conversation ID mismatch');
-        if (expectedTitle !== undefined && conversationTitle(conversation).rawTitle !== expectedTitle) {
+        const current = conversationTitle(conversation);
+        if (automaticRetry && (current.archived || conversation.state?.runState === 'RUN_STATE_RUNNING')) {
+          throw Object.assign(new Error('Antigravity conversation is archived or running'), { titleChanged: true });
+        }
+        if (expectedTitle !== undefined && current.rawTitle !== expectedTitle) {
           throw Object.assign(new Error('Title changed before write'), { titleChanged: true });
         }
       } else {
@@ -348,8 +353,8 @@ export async function readTitle(sessionId) {
 }
 
 export async function readContext(sessionId, hint = {}) {
-  const { rawTitle, titleSource, summary, offline, runState, createdAt } = await readTitle(sessionId).catch(() => ({
-    rawTitle: '', titleSource: 'unknown', offline: true,
+  const { rawTitle, titleSource, summary, offline, runState, createdAt, archived } = await readTitle(sessionId).catch(() => ({
+    rawTitle: '', titleSource: 'unknown', offline: true, archived: false,
   }));
 
   const tPath = resolveCompactTranscriptPath(hint.transcriptPath, sessionId);
@@ -366,6 +371,7 @@ export async function readContext(sessionId, hint = {}) {
     titleSource,
     offline,
     runState,
+    archived,
     createdAt,
     firstInputAt,
     summary,
@@ -382,7 +388,7 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
     await callConversationService('UpdateConversation', {
       conversationId: sessionId,
       annotations: { title: newTitle },
-    }, hint.expectedTitle);
+    }, hint);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: String(err.message || err), titleChanged: err.titleChanged };

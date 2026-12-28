@@ -234,6 +234,103 @@ test('model list uses saved credentials, reads all pages and only publishes name
   assert.equal(config.loadConfig().llm.model, settings.llm.model);
 });
 
+test('web config persists fallback model, protects it from duplicate aliases, resets it on endpoint changes, and tests models independently', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  const baseUrl = 'https://fallback-config.invalid/v1';
+  const saved = await api('config', {
+    llm: { baseUrl, model: 'primary-model', fallbackModel: 'backup-model', modelAliases: {} },
+  });
+  assert.equal(saved.config.llm.model, 'primary-model');
+  assert.equal(saved.config.llm.fallbackModel, 'backup-model');
+  assert.equal((await api('config')).config.llm.fallbackModel, 'backup-model');
+
+  const duplicate = await api('config', { llm: { fallbackModel: 'primary-model' } }, 500);
+  assert.match(duplicate.error, /备选模型/);
+  assert.equal((await api('config')).config.llm.fallbackModel, 'backup-model');
+
+  const aliasDuplicate = await api('config', {
+    llm: { modelAliases: { 'backup-alias': 'primary-model' }, fallbackModel: 'backup-alias' },
+  }, 500);
+  assert.match(aliasDuplicate.error, /备选模型/);
+  assert.equal((await api('config')).config.llm.fallbackModel, 'backup-model');
+
+  const originalFetch = globalThis.fetch;
+  const models = [];
+  context.mock.method(globalThis, 'fetch', async (request, options) => {
+    if (!String(request).startsWith(baseUrl + '/')) return originalFetch(request, options);
+    models.push(JSON.parse(options.body).model);
+    return Response.json({ choices: [{ message: { content: JSON.stringify({
+      title: '数据库连接池超时', state: 'done', keepTitle: false,
+    }) } }] });
+  });
+  await api('test-llm', { baseUrl, model: 'primary-model' });
+  await api('test-llm', { baseUrl, model: 'backup-model' });
+  assert.deepEqual(models, ['primary-model', 'backup-model']);
+  assert.equal(config.loadConfig().llm.model, 'primary-model');
+  assert.equal(config.loadConfig().llm.fallbackModel, 'backup-model');
+
+  const changed = await api('config', { llm: { baseUrl: 'https://new-provider.invalid/v1' } });
+  assert.equal(changed.config.llm.fallbackModel, '');
+  assert.equal((await api('config')).config.llm.fallbackModel, '');
+});
+
+test('web regeneration uses the backup model after a primary 401 and keeps saved model settings', async context => {
+  const settings = config.loadConfig();
+  const originalAdapter = ADAPTERS.codex;
+  context.after(() => {
+    ADAPTERS.codex = originalAdapter;
+    config.saveConfig(settings);
+  });
+  const baseUrl = 'https://fallback-regenerate.invalid/v1';
+  await api('config', {
+    titleStyle: 'keywords', prefixPosition: 'prefix', keywordSeparator: '•',
+    llm: { baseUrl, model: 'primary-model', fallbackModel: 'backup-model', modelAliases: {} },
+  });
+  const sessionId = 'fallback-regenerate-session';
+  let title = '✅ 旧标题';
+  config.upsertSessionRecord('codex', sessionId, {
+    coreTitle: '旧标题', lastWrittenCore: '旧标题', lastWrittenTitle: title,
+    status: 'done', statusDetail: 'done', turnCount: 1, llmTitledTurn: 0,
+    locked: false, eventId: 'fallback-regenerate-event', cwd: 'F:/Project',
+  });
+  ADAPTERS.codex = {
+    readTitle: async () => ({ rawTitle: title, titleSource: 'unknown', cwd: 'F:/Project' }),
+    readContext: async () => ({
+      rawTitle: title, titleSource: 'unknown', userMessages: ['修复数据库连接池超时'],
+      assistantMessage: '已完成。', cwd: 'F:/Project', transcriptPath: '',
+    }),
+    writeTitle: async (id, next) => { assert.equal(id, sessionId); title = next; return { ok: true }; },
+  };
+  const originalFetch = globalThis.fetch;
+  const models = [];
+  let requests = 0;
+  context.mock.method(globalThis, 'fetch', async (request, options) => {
+    if (!String(request).startsWith(baseUrl + '/')) return originalFetch(request, options);
+    models.push(JSON.parse(options.body).model);
+    requests++;
+    if (requests === 1) return new Response('', { status: 401 });
+    return Response.json({ choices: [{ message: { content: JSON.stringify({
+      keyword: '数据库', keepTitle: false, state: 'done',
+      summaries: { short: '查超时', standard: '修复连接池超时', detailed: '排查连接池超时并优化重连' },
+    }) } }] });
+  });
+
+  const candidate = await api('sessions/regenerate', { agent: 'codex', sessionId });
+  assert.ok(candidate.candidateId, candidate.error);
+  assert.equal(candidate.newTitle, '✅ 数据库 • 修复连接池超时');
+  assert.deepEqual(models, ['primary-model', 'backup-model']);
+  assert.equal(title, '✅ 旧标题');
+  assert.equal(config.loadConfig().llm.model, 'primary-model');
+  assert.equal(config.loadConfig().llm.fallbackModel, 'backup-model');
+
+  const adopted = await api('sessions/adopt', { candidateId: candidate.candidateId });
+  assert.equal(adopted.ok, true, adopted.error);
+  assert.equal(title, candidate.newTitle);
+  assert.equal(config.loadConfig().llm.model, 'primary-model');
+  assert.equal(config.loadConfig().llm.fallbackModel, 'backup-model');
+});
+
 test('web regeneration requires explicit adoption and respects intervening manual edits', async context => {
   const { names, model } = mockOutdated(context, [['one-preview', '✅ 旧标题'], ['two-preview', '✅ 第二条']]);
   const suggest = sessionId => api('sessions/regenerate', { agent: 'codex', sessionId });

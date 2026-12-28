@@ -156,6 +156,7 @@ export function defaultConfig() {
       language: 'zh-CN',
       baseUrl: process.env.AGENT_TITLE_BASE_URL || process.env.OPENAI_BASE_URL || 'http://127.0.0.1:11434/v1',
       model: process.env.AGENT_TITLE_MODEL || 'qwen2.5:3b',
+      fallbackModel: '',
       apiKey: process.env.AGENT_TITLE_API_KEY || process.env.OPENAI_API_KEY || '',
       modelAliases: {},
       timeoutMs: 15000,
@@ -200,6 +201,13 @@ export function normalizeModelId(model, aliases = null) {
     }
   }
   return trimmed;
+}
+
+export function fallbackModelId(llm) {
+  if (typeof llm?.fallbackModel !== 'string' || !llm.fallbackModel.trim()) return '';
+  const fallback = normalizeModelId(llm.fallbackModel, llm.modelAliases);
+  const primary = normalizeModelId(llm.model, llm.modelAliases);
+  return fallback.toLowerCase() === primary.toLowerCase() ? '' : fallback;
 }
 
 export function projectKey(value) {
@@ -274,6 +282,7 @@ export function loadConfig() {
       ? DEFAULT_TITLE_CHARS : limit;
     merged.version = base.version;
     merged.llm.model = normalizeModelId(merged.llm.model, merged.llm.modelAliases);
+    merged.llm.fallbackModel = fallbackModelId(merged.llm);
     if (!SUPPORTED_LANGUAGES.includes(merged.llm.language)) {
       merged.llm.language = 'zh-CN';
     }
@@ -304,6 +313,10 @@ export function saveConfig(cfg) {
     throw new Error(`标题总字数上限须为 ${MIN_TITLE_CHARS}–${MAX_TITLE_CHARS} 之间的整数`);
   }
   merged.llm.model = normalizeModelId(merged.llm.model, merged.llm.modelAliases);
+  if (typeof merged.llm.fallbackModel !== 'string') throw new Error('备选模型 ID 须为字符串');
+  const fallback = fallbackModelId(merged.llm);
+  if (merged.llm.fallbackModel.trim() && !fallback) throw new Error('备选模型须与主模型不同');
+  merged.llm.fallbackModel = fallback;
   if (!SUPPORTED_LANGUAGES.includes(merged.llm.language)) {
     merged.llm.language = 'zh-CN';
   }
@@ -326,6 +339,7 @@ export function saveConfig(cfg) {
 export function updateConfig(patch) {
   const current = loadConfig();
   const next = deepMerge(current, patch);
+  if (next.llm.baseUrl !== current.llm.baseUrl && patch?.llm?.fallbackModel === undefined) next.llm.fallbackModel = '';
   if (patch?.prefixStyle && PREFIX_PRESETS[patch.prefixStyle] && !patch.prefixes) {
     next.prefixes = { ...PREFIX_PRESETS[patch.prefixStyle] };
   }
@@ -388,7 +402,7 @@ export function getSessionRecord(agent, sessionId) {
   return withState(db => JSON.parse(db.prepare('SELECT record FROM sessions WHERE key = ?').get(sessionKey(agent, sessionId))?.record ?? 'null'));
 }
 
-export function upsertSessionRecord(agent, sessionId, patch, expectedEventId, { replace = false, history } = {}) {
+export function upsertSessionRecord(agent, sessionId, patch, expectedEventId, { replace = false, history, guard } = {}) {
   return withState(db => {
     const key = sessionKey(agent, sessionId);
     const record = db.prepare('SELECT record FROM sessions WHERE key = ?').get(key);
@@ -396,6 +410,7 @@ export function upsertSessionRecord(agent, sessionId, patch, expectedEventId, { 
       coreTitle: '', status: '', locked: false, turnCount: 0, llmTitledTurn: 0, createdAt: Date.now(),
     };
     if (expectedEventId !== undefined && (previous.eventId ?? null) !== expectedEventId) return null;
+    if (guard && !guard(previous)) return null;
     const next = { ...(replace ? {} : previous), ...patch, agent, sessionId, updatedAt: Date.now() };
     db.prepare('INSERT OR REPLACE INTO sessions VALUES (?, ?)').run(key, JSON.stringify(next));
     if (history) recordTitleChange(db, key, previous, next, history);

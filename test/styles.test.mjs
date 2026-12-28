@@ -306,6 +306,97 @@ test('diagnostics distinguish HTTP errors, invalid schema, side topics and legac
   assert.equal(valid.sampleTitle, titles.standard);
 });
 
+test('summary fallback model takes over only after an actual primary failure', async context => {
+  const primary = 'primary-model';
+  const fallback = 'fallback-model';
+  const models = [];
+  const replies = [
+    new Response('', { status: 401 }), completion(keywordReply),
+    new Response('', { status: 503 }), completion(keywordReply),
+    new Response(JSON.stringify({ choices: [{ message: { content: 'not-json' } }] }), {
+      headers: { 'Content-Type': 'application/json' },
+    }), completion(keywordReply),
+    completion(keywordReply),
+  ];
+  context.mock.method(globalThis, 'fetch', async (url, request) => {
+    models.push(JSON.parse(request.body).model);
+    const reply = replies.shift();
+    if (!reply) throw new Error('unexpected model request');
+    return reply;
+  });
+  const config = { llm: { ...gateway, model: primary, fallbackModel: fallback }, titleStyle: 'keywords' };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await summarizeTitleAndState(conversation, config);
+    assert.equal(result.source, 'llm');
+    assert.equal(result.model, fallback);
+    assert.equal(result.title, keywordTitles.standard);
+  }
+  assert.equal((await summarizeTitleAndState(conversation, config)).model, primary);
+  assert.deepEqual(models, [primary, fallback, primary, fallback, primary, fallback, primary]);
+  assert.equal(config.llm.model, primary);
+  assert.equal(config.llm.fallbackModel, fallback);
+});
+
+test('an oversized response can use one fallback request within the sidebar budget', async context => {
+  const calls = [];
+  const config = { llm: { ...gateway, fallbackModel: 'backup' }, titleStyle: 'keywords', titleLength: 'short' };
+  context.mock.method(globalThis, 'fetch', async (url, request) => {
+    const { model } = JSON.parse(request.body);
+    calls.push(model);
+    const short = model === 'mock' ? '排查数据库连接池的启动问题' : '排查连接超时并重试';
+    return completion({ ...keywordReply, summaries: { short } });
+  });
+  const result = await summarizeTitleAndState({ ...conversation, titleBudget: { chars: 16, sidebarColumns: 18 } }, config);
+  assert.equal(result.title, '数据库 • 排查连接超时并重试');
+  assert.deepEqual(calls, ['mock', 'mock', 'backup']);
+});
+
+test('summary fallback does not call a missing or duplicate model and keeps both failures bounded', async context => {
+  const calls = [];
+  context.mock.method(globalThis, 'fetch', async (url, request) => {
+    calls.push(JSON.parse(request.body).model);
+    return new Response('', { status: 503 });
+  });
+  const noFallback = await summarizeTitleAndState(conversation, {
+    llm: { ...gateway, model: 'primary-model' }, titleStyle: 'keywords',
+  });
+  assert.equal(noFallback.source, 'fallback-http');
+  assert.equal(calls.length, 1);
+
+  calls.length = 0;
+  const duplicate = await summarizeTitleAndState(conversation, {
+    llm: { ...gateway, model: 'same-model', fallbackModel: 'same-model' }, titleStyle: 'keywords',
+  });
+  assert.equal(duplicate.source, 'fallback-http');
+  assert.deepEqual(calls, ['same-model']);
+
+  calls.length = 0;
+  globalThis.fetch.mock.mockImplementation(async (url, request) => {
+    calls.push(JSON.parse(request.body).model);
+    return new Response('', { status: calls.length === 1 ? 503 : 401 });
+  });
+  const bothFailed = await summarizeTitleAndState(conversation, {
+    llm: { ...gateway, model: 'primary-model', fallbackModel: 'fallback-model' }, titleStyle: 'keywords',
+  });
+  assert.equal(bothFailed.source, 'fallback-http');
+  assert.match(bothFailed.error, /HTTP 503/);
+  assert.match(bothFailed.error, /HTTP 401/);
+  assert.deepEqual(calls, ['primary-model', 'fallback-model']);
+});
+
+test('summary fallback is not used by the standalone model connection test', async context => {
+  const calls = [];
+  context.mock.method(globalThis, 'fetch', async (url, request) => {
+    calls.push(JSON.parse(request.body).model);
+    return new Response('', { status: 503 });
+  });
+  const result = await testLlmConnection({
+    llm: { ...gateway, model: 'primary-model', fallbackModel: 'fallback-model' },
+  });
+  assert.equal(result.transportOk, false);
+  assert.deepEqual(calls, ['primary-model']);
+});
+
 test('all three preferences use a single visible character limit and never split a generated candidate', () => {
   const long = '中'.repeat(58);
   for (const titleLength of ['short', 'standard', 'detailed']) {
@@ -469,6 +560,13 @@ test('current blockers outrank completed substeps, while historical errors and p
     ['用模拟数据覆盖首次刷新失败场景，实际测试失败。', 'error'],
     ['模拟测试仍失败、用例 2 未执行。', 'error'],
     ['模拟测试中数据库连接失败、用例被跳过。', 'error'],
+    ['### 三、常见失败排查与避坑提醒\n* **审核失败常见原因**：资料不全。', 'done'],
+    ['请留足余额，防止预授权导致余额不足扣款失败。', 'done'],
+    ['* 如果提示地址校验失败，请核对邮编，不要反复试错（连续失败多次容易触发风控）。', 'done'],
+    ['如果校验失败，请检查地址。实际校验仍失败。', 'error'],
+    ['本次部署失败可能会影响服务。', 'error'],
+    ['部署失败。如果重试失败，请联系维护人员。', 'error'],
+    ['不要忽略这次部署失败，当前仍无法完成。', 'error'],
     ['测试仍失败。本次交验范围为 v19。', 'error'],
     ['本轮交验范围为失败诊断。已验收并推送。', 'done'],
     ['测试已通过。本次交验范围为失败诊断。', 'waiting', 'review'],

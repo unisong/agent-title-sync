@@ -27,7 +27,7 @@ const { handleHookEvent, runAsyncWorker, renameSession, lockSession, regenerateS
 const { parseTitlePrefix } = await import('../src/title-utils.mjs');
 config.saveConfig({ llm: { enabled: true, baseUrl: 'https://mock.invalid', apiKey: '' } });
 
-function mockThread(context, title, duringGeneration = () => {}) {
+function mockCodexAdapter(context, title) {
   const thread = { agent: 'codex', id: context.name, title, titleSource: 'unknown' };
   const original = ADAPTERS.codex;
   context.after(() => { ADAPTERS.codex = original; });
@@ -40,6 +40,11 @@ function mockThread(context, title, duringGeneration = () => {}) {
       return { ok: true };
     },
   };
+  return thread;
+}
+
+function mockThread(context, title, duringGeneration = () => {}) {
+  const thread = mockCodexAdapter(context, title);
   context.mock.method(globalThis, 'fetch', async () => {
     duringGeneration(thread);
     const content = JSON.stringify({ title: '问候交流', state: 'done', keepTitle: false });
@@ -770,6 +775,9 @@ test('WorkBuddy skips working, archived and deleted sessions even after a batch 
   for (const [status, deleted] of [['running', null], ['archived', null], ['completed', 1]]) {
     update.run(status, deleted, sessionId);
     assert.equal((await write()).ok, false);
+    const retry = { variant: hint.variant, automaticRetry: true, expectedTitle: original };
+    assert.equal((await adapter.writeTitle(sessionId, '✅ 重算', retry)).ok, false);
+    if (status !== 'running') assert.equal(adapter.readTitle(sessionId, retry).archived, true);
     assert.equal(adapter.readTitle(sessionId, hint).rawTitle, original);
   }
   update.run('completed', null, sessionId);
@@ -1142,14 +1150,14 @@ function mockAntigravityInitialRace(context, { initialTitle, initialSource, tran
     }),
     readContext: async () => {
       contextReads++;
-      if (transitionTitle && contextReads >= transitionAfter) {
+      if (transitionTitle && contextReads === transitionAfter) {
         session.title = transitionTitle;
         session.titleSource = transitionSource;
       }
       return {
         sessionId: session.id, rawTitle: session.title, titleSource: session.titleSource,
         createdAt: session.createdAt, userMessages: [...session.userMessages],
-        assistantMessage: '正在处理', runState: 'RUN_STATE_RUNNING', cwd: 'F:/Project', transcriptPath: '',
+        assistantMessage: '正在处理', runState: session.runState || 'RUN_STATE_RUNNING', cwd: 'F:/Project', transcriptPath: '',
       };
     },
     writeTitle: async (id, next, hint = {}) => {
@@ -1169,6 +1177,172 @@ function mockAntigravityInitialRace(context, { initialTitle, initialSource, tran
   }) } }] }));
   return session;
 }
+
+async function unavailableSummary(context, { prompt = 'example如何申请开通，都需要什么资料', native = 'Example 申请开通指南' } = {}) {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleStyle: 'keywords', protectionMode: 'strict', keywordSeparator: '▪', llm: { retitleOnTurns: [1, 3] } });
+  const session = mockAntigravityInitialRace(context, {
+    initialTitle: prompt, initialSource: 'automatic', transitionTitle: native, prompt, transitionAfter: 1,
+  });
+  const fetchModel = globalThis.fetch;
+  fetchModel.mock.mockImplementation(async () => new Response(null, { status: 401 }));
+  const record = () => config.getSessionRecord('antigravity', session.id);
+  async function hook(event, input) {
+    const jobs = [];
+    await handleHookEvent('antigravity', event, {
+      conversationId: session.id, invocationNum: 0, prompt: input,
+      lastAssistantMessage: event === 'Stop' ? '如果校验失败，请检查资料。' : '',
+    }, job => jobs.push(job));
+    for (const job of jobs) await runAsyncWorker(job);
+  }
+  await hook('PreInvocation', prompt);
+  return { session, record, hook, fetchModel };
+}
+
+test('Antigravity formats the verified native title on HTTP 401 and recovers beyond the last scheduled turn', async context => {
+  const { session, record, hook, fetchModel } = await unavailableSummary(context);
+  assert.equal(session.title, '⏳ Example ▪ 申请开通指南');
+  assert.equal(record().lastHookModelError, 'HTTP 401');
+  assert.equal(record().llmTitledTurn, 0);
+  assert.equal(record().locked, false);
+  assert.equal((await listAllSessions({ agent: 'antigravity' }))[0].needsRetitle, true);
+  await hook('Stop');
+  assert.equal(fetchModel.mock.callCount(), 1);
+  assert.equal(session.title, '✅ Example ▪ 申请开通指南');
+  config.upsertSessionRecord('antigravity', session.id, { turnCount: 3 });
+  fetchModel.mock.mockImplementation(async () => Response.json({ choices: [{ message: { content: JSON.stringify({
+    keyword: 'Example', summaries: { standard: '核对开户材料' }, state: 'done', keepTitle: true,
+  }) } }] }));
+  await hook('PreInvocation', '继续');
+  await hook('Stop');
+  assert.equal(session.title, '✅ Example ▪ 核对开户材料');
+  assert.equal(record().llmTitledTurn, 4);
+  assert.equal(record().lastHookModelError, '');
+  assert.equal(fetchModel.mock.callCount(), 2);
+});
+
+test('Antigravity keeps an unsplittable native title during an outage and respects a later manual rename', async context => {
+  const { session, record, hook, fetchModel } = await unavailableSummary(context, {
+    prompt: '请帮我看看应该如何申请开通，都需要什么资料', native: '申请开通指南',
+  });
+  assert.equal(session.title, '⏳ 申请开通指南');
+  await hook('Stop');
+  session.title = '我的私人笔记';
+  await hook('PreInvocation', '继续');
+  assert.equal(session.title, '⏳ 我的私人笔记');
+  assert.equal(record().locked, true);
+  assert.equal(fetchModel.mock.callCount(), 1);
+});
+
+test('a hook with no native title keeps a marked temporary summary when both models fail', async context => {
+  const settings = config.loadConfig();
+  context.after(() => config.saveConfig(settings));
+  config.updateConfig({ titleStyle: 'keywords', keywordSeparator: '│', llm: { model: 'main', fallbackModel: 'backup' } });
+  const prompt = '帮我排查图片加载超时的原因';
+  const thread = mockCodexAdapter(context, '⏳ 排查图片加载超时的原因');
+  ADAPTERS.codex.readContext = async () => ({ rawTitle: thread.title, userMessages: [prompt], assistantMessage: '完成' });
+  const models = [];
+  context.mock.method(globalThis, 'fetch', async (url, options) => {
+    models.push(JSON.parse(options.body).model);
+    throw new Error('offline');
+  });
+  const coreTitle = '排查图片加载超时的原因';
+  const record = config.upsertSessionRecord('codex', thread.id, {
+    coreTitle, lastWrittenTitle: thread.title, lastWrittenCore: coreTitle, eventId: 'both-offline', turnCount: 1,
+  });
+  await runAsyncWorker({ ...record, mode: 'refine', event: 'stop', status: 'done' });
+  assert.deepEqual(models, ['main', 'backup']);
+  assert.equal(thread.title, '✅ 待摘要 │ 排查图片加载超时的原因');
+  const saved = config.getSessionRecord('codex', thread.id);
+  assert.equal(saved.llmTitledTurn, 0);
+  assert.equal(saved.titles, undefined);
+  assert.match(saved.lastHookModelError, /主模型 offline，备选模型 offline/);
+});
+
+for (const edited of [false, true]) {
+  test('a later successful summary revisits a failed idle title once, external edit ' + edited, async context => {
+    const { session, record, hook } = await unavailableSummary(context);
+    await hook('Stop');
+    session.runState = 'RUN_STATE_IDLE';
+    if (edited) session.title = '长期笔记';
+    const thread = mockCodexAdapter(context, '⏳ 旧标题');
+    globalThis.fetch.mock.resetCalls();
+    globalThis.fetch.mock.mockImplementation(async () => Response.json({ choices: [{ message: { content: JSON.stringify({
+      keyword: 'Example', summaries: { standard: '核对开户材料' }, state: 'waiting', keepTitle: false,
+    }) } }] }));
+    const job = seedWorker(thread);
+    config.upsertSessionRecord('codex', thread.id, { turnCount: 1, eventId: 'online' });
+    await runAsyncWorker({ ...job, eventId: 'online' });
+    assert.equal(session.title, edited ? '长期笔记' : '✅ Example ▪ 核对开户材料');
+    assert.equal(record().status, 'done');
+    assert.equal(record().llmTitledTurn, edited ? 0 : 1);
+    assert.equal(record().manualAt, undefined);
+    assert.equal(record().pendingTitleRetry, undefined);
+    assert.equal(globalThis.fetch.mock.callCount(), edited ? 1 : 2);
+  });
+}
+
+test('Antigravity rechecks active and archived conversations at the automatic write', async context => {
+  config.saveAgyEndpoint('127.0.0.1:12345', 'mock');
+  const conversation = { id: context.name, annotations: { title: '现有标题' }, state: { runState: 'RUN_STATE_RUNNING' } };
+  const read = context.mock.method(globalThis, 'fetch', async () => Response.json({ conversation }));
+  const retry = { automaticRetry: true, expectedTitle: conversation.annotations.title };
+  const write = () => ADAPTERS.antigravity.writeTitle(conversation.id, '补算标题', retry);
+  assert.equal((await write()).ok, false);
+  conversation.state.runState = 'RUN_STATE_IDLE';
+  conversation.annotations.archived = true;
+  assert.equal((await write()).ok, false);
+  assert.equal(read.mock.callCount(), 2);
+});
+
+test('a second outage keeps the idle title eligible after a cooldown without duplicating requests', async context => {
+  const { session, record, hook } = await unavailableSummary(context);
+  await hook('Stop');
+  session.runState = 'RUN_STATE_IDLE';
+  const previousEvent = record().eventId;
+  const thread = mockCodexAdapter(context, '⏳ 旧标题');
+  let attempts = 0;
+  let now = Date.now();
+  context.mock.method(Date, 'now', () => now);
+  globalThis.fetch.mock.mockImplementation(async (url, request) => {
+    if (request.body.includes('example如何申请') && ++attempts === 1) return new Response(null, { status: 503 });
+    const content = JSON.stringify({ keyword: 'Example', summaries: { standard: '核对开户材料' }, state: 'done' });
+    return Response.json({ choices: [{ message: { content } }] });
+  });
+  async function successfulHook(eventId) {
+    const job = seedWorker(thread);
+    thread.title = '⏳ 旧标题';
+    config.upsertSessionRecord('codex', thread.id, { turnCount: 1, llmTitledTurn: 0, titles: undefined, eventId });
+    await runAsyncWorker({ ...job, eventId });
+  }
+  await successfulHook('online');
+  assert.equal(record().eventId, previousEvent);
+  assert.equal(record().lastHookModelError, 'HTTP 503');
+  assert.equal(session.title, '✅ Example ▪ 申请开通指南');
+  await successfulHook('too-soon');
+  assert.equal(attempts, 1);
+  now += 6 * 60 * 1000;
+  await successfulHook('recovered');
+  assert.equal(attempts, 2);
+  assert.equal(session.title, '✅ Example ▪ 核对开户材料');
+  assert.equal(record().lastHookModelError, '');
+  assert.equal(record().pendingTitleRetry, undefined);
+});
+
+test('Codex retains a first summary failure across status changes and retries on the next prompt', async context => {
+  const thread = mockThread(context, '⏳ 旧标题');
+  seedWorker(thread);
+  config.upsertSessionRecord('codex', thread.id, { turnCount: 4, lastHookModelError: 'HTTP 401' });
+  const jobs = [];
+  await handleHookEvent('codex', 'PermissionRequest', { session_id: thread.id }, job => jobs.push(job));
+  assert.equal(config.getSessionRecord('codex', thread.id).lastHookModelError, 'HTTP 401');
+  await handleHookEvent('codex', 'UserPromptSubmit', { session_id: thread.id, prompt: '继续处理' }, job => jobs.push(job));
+  for (const job of jobs) await runAsyncWorker(job);
+  assert.equal(thread.title, '⏳ 问候交流');
+  assert.equal(config.getSessionRecord('codex', thread.id).lastHookModelError, '');
+  assert.equal(globalThis.fetch.mock.callCount(), 1);
+});
 
 test('Antigravity normalizes a string invocation number and wrapped last_user_input', async context => {
   const settings = config.loadConfig();

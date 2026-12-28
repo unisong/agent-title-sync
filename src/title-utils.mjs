@@ -441,6 +441,13 @@ const BLOCKER = /(?:未能|无法)(?:执行|连接|部署|完成|通过|恢复)|
 const NON_BLOCKING_FAILURE = /(?:历史|此前|之前|日志中|记录|报告|期间|单项|辅助|检查命令|上游)[^。！？!；;\n]{0,100}(?:失败(?:记录|项)?|报错|HTTP\s*[45]\d\d|请求超时|socket hang up|timed out)[^。！？!；;\n]{0,100}(?:正常显示|已(?:记录|归类|处理)|诊断(?:信息)?|不影响(?:结果|发布|本轮)|不是(?:脚本|本轮|任务)错误|结果(?:有效|正确))/i;
 const RECOVERED_FAILURE = /(?:失败|报错|error|failed|HTTP\s*[45]\d\d|请求超时|socket hang up|timed out|fatal error)[^。！？!；;\n]{0,100}(?:(?:已|已经|后来|随后|恢复|处理|修复|解决)[^。！？!；;\n]{0,40}(?:修复|解决|通过|成功|恢复|回滚成功|处理)|(?:重试|重跑|复测|重新(?:请求|运行|执行|测试))(?:后|并)?(?:已|均|全部)?(?:通过|成功))(?!率)/i;
 
+function describesFailureRisk(clause) {
+  if (!FAILURE.test(clause) || BLOCKER.test(clause) || INTERRUPTION.test(clause)) return false;
+  const text = clause.replace(/^[\s*#>\d.、-]+/u, '');
+  return /^(?:如果|假如|若|倘若|假设|防止|以免|(?:请)?避免|(?:if|unless)\b)/iu.test(text) ||
+    /(?:常见失败(?:原因|排查)|失败的?常见原因|(?:连续|多次|反复)失败(?:多次)?(?:容易|可能会|会导致|会触发))/u.test(text);
+}
+
 export function statusDetail(status, text = '') {
   if (status === 'error' && INTERRUPTION.test(text)) return 'interrupted';
   if (status === 'waiting') {
@@ -481,7 +488,7 @@ export function heuristicInferFinalState(assistantText, eventName = 'stop', defa
       continue;
     }
     if (APPROVAL.test(clause) || REVIEW.test(clause) || /(?:请|需要|等待)(?:你|用户)?(?:先|手动)?(?:选择|确认|提供|告诉我|补充|回复|决定|测试)|(?:确认|选择)后(?:我?才能|我(?:就|再))|please (?:choose|confirm|provide|select)|which (?:one|option)/i.test(clause)) return 'waiting';
-    if (NON_BLOCKING_FAILURE.test(clause)) {
+    if (NON_BLOCKING_FAILURE.test(clause) || describesFailureRisk(clause)) {
       resolved = true;
       continue;
     }

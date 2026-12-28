@@ -1088,7 +1088,7 @@ function showCodexSetup(hook, config, health, canOpen, command, cliRunning) {
     : '可以关闭 CLI。回到 Codex 桌面端，新建会话并发送一条具体任务。若仍无触发记录，请完全退出并重新打开 Codex。';
   if (ready && written && expectSummary) hint = '请发送一条具体任务。自动命名按设置的轮次运行，已有会话可通过「更多 → AI 重算」预览。';
   if (ready && triggered && expectSummary && health.lastHookModelError) {
-    hint = health.lastHookModelError + '。请在「设置」中点「用示例测试」，再通过「更多 → AI 重算」重试。';
+    hint = health.lastHookModelError + '。请在「设置 → AI 摘要模型」中分别测试已配置的模型，再通过「更多 → AI 重算」重试。';
   }
   if (complete) {
     panel.dataset.step = 'done';
@@ -1196,7 +1196,8 @@ function renderHooks(data) {
     panel.dataset.cliRunning = String(data.cliRunning);
     showCodexSetup(data.hooks.codex, data.config, health, data.canOpenCodexCli, data.codexCommand, data.cliRunning);
     if (!data.agy) return;
-    document.getElementById('llmInfo').textContent = (data.config.llm.baseUrl || '') + ' · ' + (data.config.llm.model || '');
+    const { baseUrl, model, fallbackModel } = data.config.llm;
+    document.getElementById('llmInfo').textContent = [baseUrl, [model, fallbackModel].filter(Boolean).join(' → ')].filter(Boolean).join(' · ');
     const agyNote = data.agy?.ok
       ? ('Antigravity 本地 RPC 已连接 (' + data.agy.address + ')')
       : ('Antigravity 本地 RPC 离线，请启动 Antigravity 后刷新。');
@@ -1775,9 +1776,12 @@ async function loadLogs() {
   try {
     const data = await api('/api/logs?limit=60');
     if (!data.logs.length) { box.textContent = '(暂无事件日志)'; return; }
-    box.textContent = data.logs.map(l =>
-      \`[\${fmtTime(l.ts)}] [\${l.displayAgent||l.agent||'-'}] \${l.event||l.action||''} → \${l.displayTitle||l.title||''} \${l.error || ''} \${l.latencyMs ? '('+l.latencyMs+'ms)' : ''}\`
-    ).join('\\n');
+    box.textContent = data.logs.map(entry => {
+      const model = entry.primaryError && !entry.error ? entry.primaryError + ' → ' + entry.model : entry.model;
+      return ['[' + fmtTime(entry.ts) + ']', '[' + (entry.displayAgent || entry.agent || '-') + ']',
+        entry.event || entry.action, '→', entry.displayTitle || entry.title, model && '[' + model + ']', entry.error,
+        entry.latencyMs && '(' + entry.latencyMs + 'ms)'].filter(Boolean).join(' ');
+    }).join('\\n');
   } catch (e) { box.textContent = '加载日志失败：' + e.message; }
 }
 

@@ -16,11 +16,11 @@ import {
   statusDetail,
   heuristicInferFinalState,
 } from '../src/title-utils.mjs';
-import { resolvePolicy } from '../src/title-policy.mjs';
+import { canRetitle, hasGeneratedTitle, resolvePolicy } from '../src/title-policy.mjs';
 import { dshActivity, dshTitleSource } from '../src/adapters/dsh.mjs';
 import { PROGRESS_INTERVAL, attentionReason, stageFields } from '../src/progress.mjs';
 import { generatedTitleFields, summarizeTitleAndState, titleRuleId } from '../src/llm.mjs';
-import { generatedDisplay, modelCurrentTitle } from '../src/naming.mjs';
+import { generatedDisplay, modelCurrentTitle, provisionalKeywordTitle } from '../src/naming.mjs';
 
 export const name = 'dsh-agent-title-sync';
 export const inject = ['sessions', 'sessionTitle'];
@@ -105,7 +105,7 @@ export function apply(ctx) {
       locked: current.locked,
       lockSource: current.lockSource,
       ...(patch.titles ? { aliasOriginal: patch.aliasOriginal } : current.locked && core !== record.lastWrittenCore ? { aliasOriginal: undefined } : {}),
-      ...(current.locked ? { titles: undefined, titleRule: null } : {}),
+      ...(current.locked ? { titles: undefined, titleRule: null, lastHookModelError: '', failedTitleTurn: undefined } : {}),
       unlockedCore: undefined,
       lastWriteAt: Date.now(),
       lastWriteError: '',
@@ -119,7 +119,7 @@ export function apply(ctx) {
         userMessages: messages.userMessages,
         assistantMessage: messages.lastAssistant,
         currentTitle: modelCurrentTitle(record, record.coreTitle),
-        forceRetitle: !record.llmTitledTurn || !record.titles,
+        forceRetitle: !hasGeneratedTitle(record),
         eventHint: eventKind,
         titleBudget: titleBudget(cfg, 'dsh', record.statusDetail, byteLimit()),
       }, cfg);
@@ -134,10 +134,15 @@ export function apply(ctx) {
       const display = eligible && !llmRes.keepTitle ? generatedDisplay(llmRes.titles, active, 'dsh', detail, latest.cwd, byteLimit()) : {};
       const candidate = display.coreTitle;
       const accepted = eligible && (llmRes.keepTitle || Boolean(candidate));
-      const core = accepted && candidate ? candidate : current.coreTitle;
+      const error = llmRes.error || display.error;
+      let core = accepted && candidate ? candidate : current.coreTitle;
+      if (error && !current.preserve && active.llm.enabled && !hasGeneratedTitle(latest)) {
+        const prompt = messages.userMessages.find(message => !isGreeting(message));
+        core = provisionalKeywordTitle(core, prompt, active, 'dsh', detail, latest.cwd, byteLimit()) || core;
+      }
       const saved = writeTitle(session, current, core, active, latest, {
         status, statusDetail: detail,
-        lastHookModelError: llmRes.error || display.error || '',
+        lastHookModelError: error || '', failedTitleTurn: error ? latest.turnCount : undefined,
         progress: status === 'running' ? latest.progress : undefined,
         attentionReason: attentionReason(detail, messages.lastAssistant),
         ...(accepted ? { llmTitledTurn: latest.turnCount } : {}),
@@ -149,6 +154,7 @@ export function apply(ctx) {
         event: eventKind,
         action: `dsh-live-${llmRes.source}`,
         model: llmRes.model,
+        primaryError: llmRes.primaryError,
         latencyMs: llmRes.latencyMs,
         status,
         title: ctx.sessionTitle.get(session)?.title,
@@ -232,8 +238,7 @@ export function apply(ctx) {
         ? current.coreTitle : extractFallbackCoreTitle(prompt, budget.chars, budget.bytes);
       const saved = writeTitle(session, current, core, cfg, record, { status, statusDetail: detail });
       const eventKind = starting ? 'start' : failed ? 'error' : 'stop';
-      const scheduled = record.llmTitledTurn !== turnCount &&
-        (turnCount === 1 || record.unlockedCore !== undefined || cfg.llm.retitleOnTurns?.includes(turnCount));
+      const scheduled = canRetitle(record, cfg, eventKind);
       if (!failed && !current.preserve && !greeting && scheduled && cfg.llm.enabled && messages.userMessages.length &&
           budget.chars > 0 && budget.bytes > 0 && ctx.sessions.get(sid) === session &&
           (saved || (ctx.sessionTitle.get(session)?.title || '') === current.rawTitle)) {

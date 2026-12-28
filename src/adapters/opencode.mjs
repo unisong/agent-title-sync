@@ -95,11 +95,15 @@ export async function listSessions({ limit = 30 } = {}) {
   }
 }
 
-export function readTitle(sessionId) {
+function retryGuard(hint) {
+  return hint.automaticRetry ? " AND time_archived IS NULL AND COALESCE(parent_id, '') = ''" : '';
+}
+
+export function readTitle(sessionId, hint = {}) {
   const db = openDb(true);
   if (!db) throw new Error('OpenCode database not found');
   try {
-    const row = db.prepare('SELECT title FROM session WHERE id = ?').get(sessionId);
+    const row = db.prepare('SELECT title FROM session WHERE id = ?' + retryGuard(hint)).get(sessionId);
     if (!row) throw new Error(`OpenCode session ${sessionId} not found`);
     return { rawTitle: row.title || '', titleSource: titleSource(row.title) };
   } finally {
@@ -116,12 +120,14 @@ export async function readContext(sessionId, hint = {}) {
       userMessages: hint.prompt ? [hint.prompt] : [],
       assistantMessage: '',
       cwd: hint.cwd || '',
+      ...(hint.automaticRetry ? { offline: true } : {}),
     };
   }
   try {
     const row = db
-      .prepare('SELECT id, directory, title FROM session WHERE id = ?')
+      .prepare('SELECT id, directory, title FROM session WHERE id = ?' + retryGuard(hint))
       .get(sessionId);
+    if (!row && hint.automaticRetry) return { sessionId, rawTitle: '', offline: true };
     const { userMessages, lastAssistant } = readMessagesForSession(db, sessionId);
     if (hint.prompt && (!userMessages.length || userMessages[userMessages.length - 1] !== hint.prompt)) {
       userMessages.push(hint.prompt);
@@ -145,7 +151,7 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
   const db = openDb(false);
   if (!db) return { ok: false, error: 'OpenCode database not found' };
   try {
-    const info = db.prepare("UPDATE session SET title = ? WHERE id = ? AND (? IS NULL OR COALESCE(title, '') = ?)")
+    const info = db.prepare('UPDATE session SET title = ? WHERE id = ?' + retryGuard(hint) + " AND (? IS NULL OR COALESCE(title, '') = ?)")
       .run(newTitle, sessionId, hint.expectedTitle ?? null, hint.expectedTitle ?? null);
     if (!info.changes && hint.expectedTitle !== undefined && db.prepare('SELECT 1 FROM session WHERE id = ?').get(sessionId)) {
       return { ok: false, titleChanged: true, error: 'Title changed before write' };

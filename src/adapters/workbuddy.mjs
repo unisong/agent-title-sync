@@ -142,13 +142,16 @@ export function readTitle(sessionId, hint = {}) {
     const db = openWbDb(root.dir, true);
     if (!db) continue;
     try {
-      const row = db.prepare('SELECT cwd, title, custom_title, status FROM sessions WHERE id = ?').get(sessionId);
+      const columns = hint.automaticRetry ? 'cwd, title, custom_title, status, deleted_at' : 'cwd, title, custom_title, status';
+      const row = db.prepare('SELECT ' + columns + ' FROM sessions WHERE id = ?').get(sessionId);
       if (!row) continue;
+      const archived = row.deleted_at != null || row.status === 'archived';
       return {
         variant: root.variant,
         rawTitle: row.custom_title || row.title || '',
         titleSource: row.custom_title ? 'manual' : 'automatic',
         ...(row.status === 'running' ? { runState: 'RUN_STATE_RUNNING' } : {}),
+        ...(archived ? { archived: true } : {}),
         cwd: row.cwd || hint.cwd || '',
         transcriptPath: findWbTranscript(root.dir, sessionId, hint.transcriptPath),
       };
@@ -166,7 +169,8 @@ export async function readContext(sessionId, hint = {}) {
   try {
     context = readTitle(sessionId, hint);
   } catch {
-    context = { rawTitle: hint.currentTitle || '', cwd: hint.cwd || '', transcriptPath: hint.transcriptPath || '' };
+    context = { rawTitle: hint.currentTitle || '', cwd: hint.cwd || '', transcriptPath: hint.transcriptPath || '',
+      ...(hint.automaticRetry ? { offline: true } : {}) };
   }
   const { userMessages, lastAssistant } = parseWbTranscript(context.transcriptPath);
   if (hint.prompt && (!userMessages.length || userMessages[userMessages.length - 1] !== hint.prompt)) {
@@ -191,7 +195,7 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
     const db = openWbDb(root.dir, false);
     if (!db) continue;
     try {
-      const batchGuard = hint.full || hint.outdatedOnly
+      const batchGuard = hint.full || hint.outdatedOnly || hint.automaticRetry
         ? "AND deleted_at IS NULL AND COALESCE(status, '') NOT IN ('running', 'archived')" : '';
       const info = db.prepare(`UPDATE sessions SET custom_title = ?, title = ? WHERE id = ? ${batchGuard}
           AND (? IS NULL OR COALESCE(NULLIF(custom_title, ''), title, '') = ?)`)

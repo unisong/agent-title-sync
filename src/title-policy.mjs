@@ -38,6 +38,20 @@ export function hasManualLock(record) {
     record.lockSource === 'manual' || (!record.lockSource && record.manualAt))));
 }
 
+export function hasGeneratedTitle(record) {
+  return Boolean(record?.titles && record.llmTitledTurn);
+}
+
+export function canRetitle(record, cfg, event) {
+  if (record.locked || record.fullyLocked || record.greeting || cfg.protectionMode === 'status-only') return false;
+  const turn = record.turnCount || 1;
+  if (event === 'stop' && record.failedTitleTurn === turn && /HTTP (?:401|403)/.test(record.lastHookModelError)) return false;
+  const missing = record.lastHookModelError && !hasGeneratedTitle(record);
+  return record.nativeTitlePending || (record.llmTitledTurn !== turn &&
+    (turn === 1 || record.desktopPreviewPending || record.unlockedCore !== undefined ||
+      cfg.llm.retitleOnTurns?.includes(turn) || Boolean(missing)));
+}
+
 function lockSource(record, live) {
   if (hasManualLock(record)) return record.lockSource === 'manual' ? 'manual' : 'explicit';
   if (live.titleSource === 'manual') return 'manual';

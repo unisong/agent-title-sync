@@ -68,11 +68,13 @@ export const settingsStyles = `
   #tab-config #settingsForm .settings-group:first-child { padding-top: 0; border-top: 0; }
   #tab-config #settingsForm .settings-group h3 { margin: 0 0 10px; font-size: 14px; }
   #tab-config #settingsForm .settings-group p { margin: 0 0 10px; }
-  #tab-config #settingsForm #testModelResult { white-space: pre-wrap; }
+  #tab-config #settingsForm :is(#testModelResult, #testFallbackModelResult) { white-space: pre-wrap; overflow-wrap: anywhere; }
   #tab-config #settingsForm .preview-pane { min-width: 0; }
   #tab-config #settingsForm .model-browser { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 8px; }
   #tab-config #settingsForm .model-browser input { min-width: 0; }
   #tab-config #settingsForm .model-browser select { grid-column: 1 / -1; width: 100%; min-height: 128px; }
+  #tab-config #settingsForm .model-role { display: flex; gap: 8px; flex-wrap: wrap; }
+  #tab-config #settingsForm .model-role input { flex: 1 1 170px; }
   #tab-config #settingsForm .provider-presets { display: flex; flex-wrap: wrap; gap: 6px; }
   @media (max-width: 900px) {
     #tab-config #settingsForm .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
@@ -162,6 +164,9 @@ export const settingsForm = `
             </div>
             <div class="form-row"><label for="cfgBaseUrl">接口地址</label><input type="text" id="cfgBaseUrl" placeholder="http://127.0.0.1:11434/v1" /></div>
             <div class="form-row"><label for="cfgApiKey">API 密钥（可选）</label><input type="password" id="cfgApiKey" autocomplete="off" placeholder="留空则保持已保存密钥或使用环境变量" /></div>
+            <div class="form-row"><label for="modelTarget">列表选中后填入</label>
+              <select id="modelTarget"><option value="primary">主模型</option><option value="fallback">备选模型</option></select>
+            </div>
             <div class="form-row"><label for="modelSearch">可用模型</label>
               <div class="model-browser">
                 <input type="search" id="modelSearch" aria-label="搜索可用模型" placeholder="按名称或 ID 搜索" autocomplete="off" />
@@ -169,12 +174,18 @@ export const settingsForm = `
                 <select id="availableModels" size="7" aria-label="可用模型列表"><option disabled>点「读取可用模型」查看已保存接口中的模型</option></select>
               </div>
             </div>
-            <div class="form-row"><label for="cfgModel">模型 ID</label>
-              <div class="switch-row"><input type="text" id="cfgModel" placeholder="可直接输入模型 ID" autocomplete="off" /><button type="button" id="testModel">用示例测试</button></div>
-            </div>
-            <p class="note">可直接输入模型 ID。示例测试使用当前填写的模型，可能产生费用。</p>
             <p id="modelListStatus" class="note" role="status" aria-live="polite"></p>
+            <div class="form-row"><label for="cfgModel">主模型 ID</label>
+              <div class="model-role"><input type="text" id="cfgModel" placeholder="可直接输入模型 ID" autocomplete="off" /><button type="button" id="testModel">测试主模型</button></div>
+            </div>
             <p id="testModelResult" class="note" role="status" aria-live="polite"></p>
+            <div class="form-row"><label for="cfgFallbackModel">备选模型 ID</label>
+              <div class="model-role"><input type="text" id="cfgFallbackModel" placeholder="留空关闭备选" autocomplete="off" aria-describedby="fallbackHint modelError" /><button type="button" id="testFallbackModel">测试备选模型</button></div>
+            </div>
+            <p id="modelError" class="issue" role="status"></p>
+            <p id="testFallbackModelResult" class="note" role="status" aria-live="polite"></p>
+            <p class="note" id="fallbackHint">主模型失败时，用同一接口和密钥尝试一次备选模型。使用 Magpie 时，建议选另一个供应商的模型。</p>
+            <p class="note">示例测试只调用所选模型，可能产生费用。</p>
             <div class="form-row"><label for="cfgRetitleTurns">自动更新轮次</label><input type="text" id="cfgRetitleTurns" placeholder="1, 3" /></div>
             <div class="form-row"><label for="cfgCustomInstr">额外命名要求</label><textarea id="cfgCustomInstr" rows="2" placeholder="例如，保留核心模块名称"></textarea></div>
           </div>
@@ -308,6 +319,12 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
   let loadingModels = false;
   let availableModels = null;
   let savedBaseUrl = '';
+  const modelInput = target => get(target === 'fallback' ? 'cfgFallbackModel' : 'cfgModel');
+  const modelResult = target => get(target === 'fallback' ? 'testFallbackModelResult' : 'testModelResult');
+  const duplicateModels = () => {
+    const fallback = get('cfgFallbackModel').value.trim();
+    return fallback !== '' && fallback.toLowerCase() === get('cfgModel').value.trim().toLowerCase();
+  };
   const scope = () => agentSelect.value === 'all' ? draft : draft.agents[agentSelect.value];
   const selectedPreset = () => Object.keys(recommended).find(name => presetFields.every(field => draft[field] === recommended[name][field])) || '';
   const scopedConfig = agent => {
@@ -339,7 +356,9 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
 
   function renderAvailableModels() {
     const list = get('availableModels');
-    const selectedModel = get('cfgModel').value.trim();
+    const target = get('modelTarget').value;
+    const selectedModel = modelInput(target).value.trim();
+    const otherModel = modelInput(target === 'fallback' ? 'primary' : 'fallback').value.trim();
     const query = get('modelSearch').value.trim().toLocaleLowerCase();
     if (!availableModels) return;
     const matches = availableModels.filter(model => !query || `${model.id} ${model.label}`.toLocaleLowerCase().includes(query));
@@ -348,33 +367,37 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
       option.value = model.id;
       option.textContent = model.label === model.id ? model.id : `${model.label} · ${model.id}`;
       option.title = option.textContent;
+      option.disabled = model.id.toLowerCase() === otherModel.toLowerCase();
       return option;
     });
     if (!options.length) {
       const option = document.createElement('option');
       option.disabled = true;
-      option.textContent = matches.length ? '没有可用模型' : '没有匹配的模型；可清空搜索或手动输入模型 ID。';
+      option.textContent = '没有匹配的模型，可清空搜索或手动输入模型 ID。';
       options.push(option);
     }
     list.replaceChildren(...options);
     list.value = matches.some(model => model.id === selectedModel) ? selectedModel : '';
     get('modelListStatus').textContent = query
       ? `显示 ${matches.length} / ${availableModels.length} 个模型。清空搜索可滚动浏览完整列表。`
-      : `已读取 ${availableModels.length} 个模型。选择模型会填入下方字段；也可以手动输入。`;
+      : `已读取 ${availableModels.length} 个模型。`;
   }
 
   function updateModelControls() {
     const sameEndpoint = savedBaseUrl && get('cfgBaseUrl').value.trim() === savedBaseUrl;
-    const ready = Boolean(sameEndpoint && get('cfgModel').value.trim());
-    get('testModel').disabled = testingModel || !ready;
+    const primary = get('cfgModel').value.trim();
+    const fallback = get('cfgFallbackModel').value.trim();
+    get('testModel').disabled = testingModel || !sameEndpoint || !primary;
+    get('testFallbackModel').disabled = testingModel || !sameEndpoint || !fallback || duplicateModels();
     get('availableModels').disabled = !sameEndpoint || loadingModels;
     get('refreshModels').disabled = loadingModels || !sameEndpoint;
-    if (!sameEndpoint) get('testModelResult').textContent = '先保存新接口地址，再读取模型或测试。';
+    get('modelError').textContent = duplicateModels() ? '备选模型须与主模型不同' : '';
+    if (!sameEndpoint) get('modelListStatus').textContent = '先保存新接口地址，再读取模型或测试。';
   }
 
   function updateSaveButton() {
     const modelReady = !get('cfgLlmEnabled').checked || Boolean(get('cfgBaseUrl').value.trim() && get('cfgModel').value.trim());
-    const valid = maxChars.validity.valid && stallMinutes.validity.valid && uiIdleMinutes.validity.valid && !aliasError && modelReady;
+    const valid = maxChars.validity.valid && stallMinutes.validity.valid && uiIdleMinutes.validity.valid && !aliasError && modelReady && !duplicateModels();
     get('saveConfig').disabled = saving || !valid;
     get('settingsState').textContent = !uiIdleMinutes.validity.valid ? '管理台空闲退出时间请填 5–1440 分钟或 0'
       : !stallMinutes.validity.valid ? '停滞提醒请填 5–1440 分钟或 0'
@@ -603,17 +626,20 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
     preview();
   }
 
+  function resetModelList() {
+    availableModels = null;
+    get('availableModels').replaceChildren(Object.assign(document.createElement('option'), {
+      disabled: true,
+      textContent: '接口地址已更改，请重新读取模型列表。',
+    }));
+    get('modelSearch').value = '';
+    get('modelListStatus').textContent = '';
+    get('modelTarget').value = 'primary';
+  }
+
   function populate(config) {
     const nextBaseUrl = config.llm.baseUrl || '';
-    if (draft && savedBaseUrl !== nextBaseUrl) {
-      availableModels = null;
-      get('availableModels').replaceChildren(Object.assign(document.createElement('option'), {
-        disabled: true,
-        textContent: '接口地址已更改，请重新读取模型列表。',
-      }));
-      get('modelSearch').value = '';
-      get('modelListStatus').textContent = '接口地址已更改，旧模型列表已清空。';
-    }
+    if (draft && savedBaseUrl !== nextBaseUrl) resetModelList();
     draft = config;
     draft.projectAliases ??= [];
     savedBaseUrl = nextBaseUrl;
@@ -627,7 +653,9 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
     get('cfgBaseUrl').value = draft.llm.baseUrl;
     get('cfgApiKey').value = '';
     get('cfgModel').value = draft.llm.model;
+    get('cfgFallbackModel').value = draft.llm.fallbackModel || '';
     get('testModelResult').textContent = '';
+    get('testFallbackModelResult').textContent = '';
     renderAvailableModels();
     savedMaxChars = draft.llm.maxTitleChars ?? Number(maxChars.defaultValue);
     maxChars.value = savedMaxChars;
@@ -668,10 +696,7 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
     button.addEventListener('click', () => {
       get('cfgBaseUrl').value = button.dataset.providerUrl || '';
       get('cfgModel').value = button.dataset.providerModel || '';
-      get('testModelResult').textContent = '';
-      otherChanges = true;
-      setDirty(true);
-      updateModelControls();
+      get('cfgBaseUrl').dispatchEvent(new Event('input', { bubbles: true }));
       toast(`已填入 ${button.dataset.providerLabel || button.dataset.providerPreset} 预设，保存设置后生效。`);
     });
   });
@@ -685,10 +710,19 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
   get('modelSearch').addEventListener('keydown', event => {
     if (event.key === 'Enter') event.preventDefault();
   });
+  get('modelTarget').addEventListener('change', renderAvailableModels);
+  for (const target of ['primary', 'fallback']) {
+    modelInput(target).addEventListener('focus', () => {
+      if (get('modelTarget').value === target) return;
+      get('modelTarget').value = target;
+      renderAvailableModels();
+    });
+  }
   get('availableModels').addEventListener('change', event => {
     if (!availableModels?.some(model => model.id === event.target.value)) return;
-    get('cfgModel').value = event.target.value;
-    get('cfgModel').dispatchEvent(new Event('input', { bubbles: true }));
+    const input = modelInput(get('modelTarget').value);
+    input.value = event.target.value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 
   get('refreshModels').addEventListener('click', async () => {
@@ -700,7 +734,7 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
     status.textContent = '正在读取当前已保存接口的可用模型…';
     try {
       const result = await api('/api/models', { signal: AbortSignal.timeout(30000) });
-      if (endpoint !== savedBaseUrl) return;
+      if (endpoint !== savedBaseUrl || endpoint !== get('cfgBaseUrl').value.trim()) return;
       availableModels = result.models.map(({ id, label }) => ({ id, label: label || id }));
       renderAvailableModels();
       if (!availableModels.length) status.textContent = '接口未返回模型 ID；仍可手动输入模型名称。';
@@ -712,14 +746,15 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
     }
   });
 
-  get('testModel').addEventListener('click', async () => {
-    if (testingModel || get('testModel').disabled) return;
+  async function testSelectedModel(target) {
+    const button = get(target === 'fallback' ? 'testFallbackModel' : 'testModel');
+    if (testingModel || button.disabled) return;
     testingModel = true;
     updateModelControls();
-    const resultNode = get('testModelResult');
+    const resultNode = modelResult(target);
     const baseUrl = savedBaseUrl;
-    const model = get('cfgModel').value.trim();
-    const stillSelected = () => baseUrl === savedBaseUrl && baseUrl === get('cfgBaseUrl').value.trim() && model === get('cfgModel').value.trim();
+    const model = modelInput(target).value.trim();
+    const stillSelected = () => baseUrl === savedBaseUrl && baseUrl === get('cfgBaseUrl').value.trim() && model === modelInput(target).value.trim();
     resultNode.textContent = '正在用示例文本测试模型…';
     resultNode.className = 'note';
     try {
@@ -729,11 +764,13 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
       const samples = result.schemaOk && result.sampleTitles
         ? ['简洁 · ' + (result.sampleTitles.short || '无可用候选'), '标准 · ' + (result.sampleTitles.standard || '无可用候选'), '详细 · ' + (result.sampleTitles.detailed || '无可用候选')]
         : [];
-      resultNode.textContent = [
+      const lines = [
         `连接${check(result.transportOk)} · 格式${check(result.schemaOk)} · 主题${check(result.topicOk)} · ${result.latencyMs ?? '?'} ms`,
         result.error,
+        /^HTTP (?:401|403)$/.test(result.error) && '请检查接口密钥、供应商登录状态和模型权限。',
         ...samples,
-      ].filter(Boolean).join('\n');
+      ].filter(Boolean);
+      resultNode.replaceChildren(...lines.map(line => document.createTextNode(line + '\n')));
       resultNode.className = result.ok ? 'success' : 'issue';
     } catch (error) {
       if (!stillSelected()) return;
@@ -743,7 +780,10 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
       testingModel = false;
       updateModelControls();
     }
-  });
+  }
+
+  get('testModel').addEventListener('click', () => testSelectedModel('primary'));
+  get('testFallbackModel').addEventListener('click', () => testSelectedModel('fallback'));
 
   form.addEventListener('input', event => {
     const input = event.target;
@@ -752,8 +792,15 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
       if (agentSelect.value !== 'all') previewAgent.value = agentSelect.value;
       return renderScope();
     }
-    if (input.id === 'previewAgent' || input.id === 'modelSearch' || input.id === 'availableModels') return;
+    if (input.id === 'previewAgent' || input.id === 'modelSearch' || input.id === 'availableModels' || input.id === 'modelTarget') return;
     if (input.id === 'previewWidth') return resizePreview();
+    if (input.id === 'cfgBaseUrl') {
+      if (input.value.trim() !== savedBaseUrl) {
+        get('cfgFallbackModel').value = '';
+        resetModelList();
+      } else if (availableModels) renderAvailableModels();
+      else get('modelListStatus').textContent = '';
+    }
     if (input === maxChars || input === stallMinutes || input === uiIdleMinutes || input === autoCheckUpdates) {
       const minutes = stallMinutes.valueAsNumber;
       const idleMinutes = uiIdleMinutes.valueAsNumber;
@@ -794,8 +841,9 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
     draft.enabled = get('cfgEnabled').checked;
     draft.llm.enabled = get('cfgLlmEnabled').checked;
     draft.llm.language = get('cfgLanguage').value;
-    if (input.id === 'cfgModel' && availableModels) get('availableModels').value = input.value.trim();
+    if (availableModels && input === modelInput(get('modelTarget').value)) get('availableModels').value = input.value.trim();
     if (['cfgBaseUrl', 'cfgModel'].includes(input.id)) get('testModelResult').textContent = '';
+    if (['cfgBaseUrl', 'cfgFallbackModel'].includes(input.id)) get('testFallbackModelResult').textContent = '';
     if (input.id === 'cfgTitleStyle' || input.id === 'cfgTitleLength') showSuggestions();
     updateModelControls();
     updatePresetState();
@@ -809,10 +857,12 @@ export function mountSettings({ api, toast, confirmAction, updateGlobalBadge, on
     const turns = get('cfgRetitleTurns').value.trim().split(/[,，\s]+/).map(Number);
     if (!turns.every(turn => Number.isInteger(turn) && turn > 0)) return toast('请用逗号分隔正整数轮次，例如 1, 3。');
     const llm = { ...draft.llm, baseUrl: get('cfgBaseUrl').value.trim() || draft.llm.baseUrl, model: get('cfgModel').value.trim() || draft.llm.model,
+      fallbackModel: get('cfgFallbackModel').value.trim(),
       retitleOnTurns: turns, customInstruction: get('cfgCustomInstr').value.trim() };
     const nextApiKey = get('cfgApiKey').value.trim();
     if (nextApiKey) llm.apiKey = nextApiKey;
     if (llm.enabled && (!get('cfgBaseUrl').value.trim() || !get('cfgModel').value.trim())) return toast('启用 AI 摘要时，请填写接口地址与模型名称。');
+    if (duplicateModels()) return toast('备选模型须与主模型不同');
     const patch = { enabled: draft.enabled, agents: draft.agents, llm, prefixes: draft.prefixes, stallMinutes: stallMinutes.valueAsNumber,
       ui: { ...draft.ui, idleShutdownMinutes: uiIdleMinutes.valueAsNumber, autoCheckUpdates: autoCheckUpdates.checked },
       projectAliases: draft.projectAliases, learnPreferences: draft.learnPreferences === true };

@@ -138,7 +138,8 @@ function titleInfo(row, indexed, hint) {
   const promptFallback = Boolean(rawTitle && rawTitle.trim() === row?.first_user_message?.trim());
   const needsSync = Boolean(name && (indexedName !== name || (row && !row.name)));
   const titleSource = !rawTitle || (!name && promptFallback) ? 'automatic' : promptFallback ? 'prompt' : 'unknown';
-  const info = { rawTitle, titleSource, promptFallback, needsSync };
+  const info = { rawTitle, titleSource, promptFallback, needsSync, ...(row?.archived ? { archived: true } : {}) };
+  if (hint?.automaticRetry && !row) return { ...info, offline: true };
   if (!(hint?.event || hint?.verifyDesktop || hint?.full) || !name || !row?.id || row.archived) return info;
   const record = hint.records ? hint.records['codex:' + row.id] : getSessionRecord('codex', row.id);
   if ((record?.locked || record?.lastWrittenTitle !== name) && manuallyNamed(CODEX_DIR, row.id)) {
@@ -320,7 +321,8 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
       indexedName !== getSessionRecord('codex', sessionId)?.lastWrittenTitle;
     const changedNative = hint.expectedNativeAt != null && indexedAt !== hint.expectedNativeAt;
     const changedPreview = hint.expectedPreviewAt != null && previewAt !== hint.expectedPreviewAt;
-    if (hint.expectedTitle !== undefined && (rawTitle !== hint.expectedTitle || conflict || changedNative || changedPreview)) {
+    if ((hint.automaticRetry && (!row || row.archived)) ||
+        (hint.expectedTitle !== undefined && (rawTitle !== hint.expectedTitle || conflict || changedNative || changedPreview))) {
       return { ok: false, titleChanged: true, error: 'Title changed before write' };
     }
     if (row && Object.hasOwn(row, 'name')) {

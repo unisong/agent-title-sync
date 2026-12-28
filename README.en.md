@@ -57,7 +57,8 @@ When running multiple local AI coding agents side by side (**Claude Code, OpenAI
 <img src="./assets/console-settings.png" width="100%" alt="Settings console with title and progress presets and a sample sidebar preview" />
 
 - Use **Adjust title and progress** (调整标题与进度) to change the naming style, detail level, shared title limit, progress markers and protection. Project aliases and learning from manual renames are under **More settings** (更多设置).
-- AI configuration is in its own **AI summary model** (AI 摘要模型) disclosure. **Load available models** (读取可用模型) asks the saved compatible endpoint for `/models` through the local console and shows the IDs and labels it returns. The list may reflect only the models the endpoint exposes. You can still type an ID manually. **Test with sample** (用示例测试) runs the entered model against the saved endpoint only when you select it, and may incur charges.
+- In **Settings → AI Summary Model**, choose **Load available models** to list the models returned by the saved endpoint’s `/models` API. Set **Select a model for** to **Fallback model**, then search the list or enter an ID manually. Save to enable the fallback, or clear the field and save to disable it. **Test primary** and **Test fallback** each call the selected model independently. Charges may apply.
+- Both models use the same endpoint and API key. With Magpie, choose models from different providers. For automatic titles, single regenerations and batch previews, a failed request, timeout or invalid title triggers one fallback attempt. The next generation starts with the primary again. If both return 401 or 403, check the gateway sign-in, API key and model access.
 - Learning from manual renames is off by default. Enable it under **More settings** to collect local suggestions. Adopting and saving a suggestion never changes existing titles. Forgetting a suggestion or clearing statistics does not remove title history.
 
 ## Task progress and actions
@@ -96,6 +97,7 @@ Updates and rollbacks preserve settings and session history in `~/.agent-title-s
 
 - **Status before or after the title**. Default markers cover `⏳` running, `⏸️` awaiting a reply, `🔐` awaiting permission, `📋` awaiting review, `✅` done, `❌` error, `⏹️` interrupted and `⚪` unknown. Detection depends on client events and the assistant's reply.
 - **Independent topic and progress updates**. The model samples the opening request, intermediate turns and latest prompt. It can return `keepTitle` for a side question. By default, it attempts a title on turns 1 and 3. An opening greeting defers generation until the first task.
+- **Recovery after a failed first summary**. Continuing that conversation can retry naming beyond the scheduled turns. A successful automatic naming hook can also retry one completed, tool-managed conversation from the past 24 hours. Each pending title gets up to three such attempts, with at least five minutes and then one hour between attempts. Retries use the configured models and may incur charges. The tool rechecks the current title, locks and activity before writing.
 - **Manual rename protection**. Strict protection is on by default. Before writing, the tool checks the current name against its last write. It preserves external edits and names of uncertain origin. When a client omits the source, native auto-generated names may also be protected.
 - **Zero npm Dependencies & Cross-Platform**: Built solely on Node.js `>= 22.15` standard library (`node:sqlite`, native `zlib.zstd`, `fetch`, `http`) for **macOS, Linux, and Windows**.
 - **Scoped hook installation**. The installer manages entries tagged `agent-title-sync` and keeps backups of existing configurations in `~/.agent-title-sync/backups/`.
@@ -176,7 +178,7 @@ Codex task_complete / turn_complete lifecycle events take precedence over histor
 
 Starting with v1.5.4, the console hides the setup guide after a successful verification. If only one session keeps its old name, check its row for **标题受保护** (title protected) or a summary error before reinstalling hooks.
 
-Codex runs the naming hooks when you submit a message and when a turn ends. The Web Console can stay closed. Keep your model gateway available. On a network failure, timeout, or HTTP 408, 429 or 5xx, a first-turn worker rechecks the session, title and settings before one retry. The retry uses twice the configured timeout, capped at 60 seconds.
+Codex runs the naming hooks when you submit a message and when a turn ends. The Web Console can stay closed. Keep your model gateway available. With only a primary model configured, a first-turn worker rechecks the session, title and settings before retrying a network failure, timeout, or HTTP 408, 429 or 5xx once. The retry uses twice the configured timeout, capped at 60 seconds.
 
 Codex Desktop on Windows can write its own title during the first turn. The tool checks prompt previews (including thread link labels, short prompts and truncated echoes), the title index, Desktop generation and rename logs, and the manual naming marker. Status changes alone do not permanently lock a verified native name. Explicit locks, manual edits, unrelated title changes and ambiguous names remain protected. An unknown origin is not a confirmed manual rename.
 
@@ -207,7 +209,7 @@ The presets use these global combinations: Daily uses standard title detail with
 
 When loading a v1 configuration, the tool treats the old defaults of 22 and 28 as 60 and preserves other valid custom values. DeepSeek Harness also enforces a client limit of 80 UTF-8 bytes by default. For example, `⏸️` counts as one grapheme cluster and takes six bytes.
 
-The **keyword + project summary** style puts one recognizable project, product or topic on the left and a short action on the right, as in `Magpie • Configure gemini-4-neon1`. The tool assembles all three title variants locally and skips writing a new title if the model response fails the format check.
+The **keyword + project summary** style puts one recognizable project, product or topic on the left and a short action on the right, as in `Magpie • Configure gemini-4-neon1`. The tool assembles all three title variants locally. If the first automatic summary fails, it tries to format a verified native title with your separator. It keeps a native title that cannot be reliably split or uses a temporary **Pending** label when only the prompt is available.
 
 Across all clients, the short setting for keyword + project summary estimates sidebar space and prefers a shorter complete title for the same project. The summary aims for the width of 4–7 Chinese characters. If it still runs long, the tool may make one extra model request within the original timeout, sending only the project name and summary. It keeps the complete candidate if compression fails. Clients with progress stages drop step counts and stage text first when space is tight. Sidebar width and font scaling affect how much text fits.
 

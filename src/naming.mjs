@@ -1,6 +1,9 @@
 import { DSH_TITLE_BYTES, forAgent, getPreferenceStats, projectKey } from './config.mjs';
 import { resolveKeywordSeparator } from './keyword-separators.mjs';
-import { composeTitle, parseKeywordTitle, selectDisplayTitle } from './title-utils.mjs';
+import {
+  composeTitle, countGraphemes, extractFallbackCoreTitle, formatKeywordTitles, needsRetitle, parseKeywordTitle,
+  parseTitlePrefix, selectDisplayTitle, titleBudget, titleWidths,
+} from './title-utils.mjs';
 
 function matchingDirectory(config, cwd) {
   const directory = projectKey(cwd);
@@ -58,6 +61,27 @@ export function generatedDisplay(titles, cfg, agent, detail, cwd, byteLimit = ag
   const level = aliased !== titles && !Object.values(titles).includes(coreTitle) &&
     Object.keys(aliased).find(key => aliased[key] === coreTitle);
   return { coreTitle, newTitle: composeTitle(detail, coreTitle, cfg, visible, true), ...(level ? { aliasOriginal: titles[level] } : {}) };
+}
+
+export function provisionalKeywordTitle(title, prompt, cfg, agent, detail, cwd, byteLimit) {
+  if (cfg.titleStyle !== 'keywords' || !prompt) return '';
+  const widths = titleWidths(cfg);
+  const budget = titleBudget(cfg, agent, detail, byteLimit);
+  const task = extractFallbackCoreTitle(prompt, budget.chars, budget.bytes);
+  const core = parseTitlePrefix(title, cfg).coreTitle || task;
+  const parsed = parseKeywordTitle(core);
+  const split = /^([A-Za-z][\w+.-]*|[\p{Script=Han}]{2,12})(?:\s+|[：:]\s*|(?=如何|怎么|怎样))(.+)$/u.exec(core);
+  let keyword = parsed?.keyword || split?.[1];
+  let summary = parsed?.summary || split?.[2].replace(/^(?:如何|怎么|怎样)/u, '').split(/[，,。！？!?]/u)[0];
+  if (!keyword || !prompt.toLowerCase().includes(keyword.toLowerCase()) || /^(?:please|how|what|why|fix|help|帮我|请问)$/iu.test(keyword)) {
+    if (!task || (core !== task && core !== prompt.trim())) return '';
+    keyword = { en: 'Pending', ja: '要約待ち', ko: '요약 대기' }[cfg.llm.language] || '待摘要';
+    const prefix = keyword + ' ' + resolveKeywordSeparator(cfg.keywordSeparator) + ' ';
+    summary = extractFallbackCoreTitle(task, budget.chars - countGraphemes(prefix), budget.bytes - Buffer.byteLength(prefix));
+  }
+  const titles = formatKeywordTitles(keyword, { standard: summary }, widths, cfg.keywordSeparator);
+  if (!titles?.standard || needsRetitle(titles.standard, cfg.llm.language, widths.standard)) return '';
+  return generatedDisplay(titles, cfg, agent, detail, cwd, byteLimit).coreTitle || '';
 }
 
 export function modelCurrentTitle(record, core) {

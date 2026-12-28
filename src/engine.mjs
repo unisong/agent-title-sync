@@ -40,11 +40,11 @@ import {
 import { generatedTitleFields, summarizeTitleAndState, titleRuleId } from './llm.mjs';
 import { getAdapter } from './adapters/index.mjs';
 import { cleanAntigravityPrompt } from './adapters/antigravity.mjs';
-import { looksLikeManualTitle, promptHash, resolvePolicy } from './title-policy.mjs';
+import { canRetitle, hasGeneratedTitle, looksLikeManualTitle, promptHash, resolvePolicy } from './title-policy.mjs';
 import { confirmedDesktopStop, readLifecycle } from './adapters/codex-rollout.mjs';
 import { ATTENTION_TYPES, PROGRESS_INTERVAL, attentionReason, currentActivity, describeSession, stageFields } from './progress.mjs';
 import { planReconciliation } from './reconcile.mjs';
-import { applyProjectAliases, generatedDisplay, markDuplicates, modelCurrentTitle } from './naming.mjs';
+import { applyProjectAliases, generatedDisplay, markDuplicates, modelCurrentTitle, provisionalKeywordTitle } from './naming.mjs';
 import { matchingPreviewCandidates } from './web-previews.mjs';
 
 export { generatedDisplay };
@@ -198,17 +198,6 @@ function normalizePayload(agent, event, rawPayload) {
   };
 }
 
-function canRetitle(record, cfg) {
-  if (record.locked || record.fullyLocked || record.greeting || cfg.protectionMode === 'status-only') return false;
-  const turn = record.turnCount || 1;
-  return record.nativeTitlePending || (record.llmTitledTurn !== turn &&
-    (turn === 1 || record.desktopPreviewPending || record.unlockedCore !== undefined || cfg.llm.retitleOnTurns?.includes(turn)));
-}
-
-function hasGeneratedTitle(record) {
-  return Boolean(record?.titles && record.llmTitledTurn);
-}
-
 function initialAntigravityTitleContext(record, live, job) {
   if (job.initialTitlePending && record.initialTitlePending && !record.lastWrittenTitle && !record.locked &&
       record.turnCount === 1 && record.initialTitleValidated && record.initialTitleValidatedTitle &&
@@ -245,7 +234,8 @@ function saveWrittenTitle(agent, sessionId, title, coreTitle, locked, patch, exp
     lastWrittenTitle: title,
     locked,
     ...(!locked ? { lockSource: undefined, deferredInput: undefined } : {}),
-    ...(locked || patch.titles ? { nativeTitlePending: undefined, desktopPreviewPending: undefined } : {}),
+    ...(locked || patch.titles ? { nativeTitlePending: undefined, desktopPreviewPending: undefined,
+      lastHookModelError: '', failedTitleTurn: undefined, pendingTitleRetry: undefined } : {}),
     ...(!patch.progress ? { progress: undefined, lastProgressAt: undefined } : {}),
     ...(history ? { promptFallback: history.beforePrompt && history.promptCore === coreTitle || undefined } : {}),
     ...(patch.titles ? { aliasOriginal: patch.aliasOriginal } : {}),
@@ -538,7 +528,7 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     turnId: info.turnId || (starting ? undefined : prev?.turnId),
     lastHookEvent: info.event,
     lastHookAt: Date.now(),
-    ...(agent === 'codex' ? { lastWriteError: '', lastHookWriteAt: undefined, lastHookModelError: '',
+    ...(agent === 'codex' ? { lastWriteError: '', lastHookWriteAt: undefined,
       desktopPreviewPending: live.desktopPreview || undefined } : {}),
     progress: undefined, lastProgressAt: undefined,
     greeting: Boolean(greeting),
@@ -562,7 +552,7 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   }, prev?.eventId ?? null);
   if (!updatedRec) return hookSuccessOutput(agent, rawEvent);
 
-  const canRename = agentCfg.autoRename !== false && canRetitle(updatedRec, cfg);
+  const canRename = agentCfg.autoRename !== false && canRetitle(updatedRec, cfg, info.event);
   const classify = info.event === 'stop' && !info.assistantMessage && !greeting;
   const recheckInput = agent === 'antigravity' && info.event === 'stop' && updatedRec.deferredInput && canUpdateTitle(cfg, agent);
   const refine = initialTitlePending || recheckDesktop || recheckInput || ((starting || info.event === 'stop') &&
@@ -604,8 +594,9 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
  */
 export async function runAsyncWorker(job) {
   try {
-    await processWorker(job);
+    const generated = await processWorker(job);
     if (job.agent === 'codex' && job.checkFirstTitle) await checkFirstCodexTitle(job);
+    if (generated) await retryPendingTitle();
   } catch (err) {
     appendEventLog({ agent: job.agent, sessionId: job.sessionId, event: job.event,
       action: job.mode, ok: false, error: err.message });
@@ -613,7 +604,45 @@ export async function runAsyncWorker(job) {
 }
 
 function transientTitleFailure(result) {
-  return result.source === 'fallback-error' || /^HTTP (?:408|429|5\d\d)$/.test(result.error);
+  return !result.primaryError && (result.source === 'fallback-error' || /^HTTP (?:408|429|5\d\d)$/.test(result.error));
+}
+
+function retryKey(cfg) {
+  return promptHash(JSON.stringify([cfg.llm.baseUrl, titleRuleId(cfg)]));
+}
+
+async function retryPendingTitle() {
+  const config = loadConfig();
+  const now = Date.now();
+  const since = now - 24 * 60 * 60 * 1000;
+  const pending = Object.values(loadState().sessions).filter(record =>
+    record.pendingTitleRetry?.after <= now && record.pendingTitleRetry.attempts < 3 &&
+    record.lastHookModelError && !hasGeneratedTitle(record) && record.eventId &&
+    record.lastHookEvent === 'stop' && record.lastHookAt >= since && record.lastWriteAt >= record.lastHookAt &&
+    !record.manualAt && !record.batchId && unchangedManagedTitle(record, record.lastWrittenTitle));
+  for (const record of pending.sort((first, second) => second.lastHookAt - first.lastHookAt)) {
+    const { agent, sessionId, variant, eventId, pendingTitleRetry: retry } = record;
+    const cfg = forAgent(config, agent);
+    if (!canUpdateTitle(cfg, agent) || retryKey(cfg) !== retry.key) continue;
+    try {
+      const delayMinutes = retry.attempts === 0 ? 5 : 60;
+      const claimed = upsertSessionRecord(agent, sessionId, {
+        pendingTitleRetry: { key: retry.key, attempts: retry.attempts + 1, after: now + delayMinutes * 60000 },
+      }, eventId, { guard: latest => latest.pendingTitleRetry?.after === retry.after });
+      if (!claimed) return;
+      const result = await regenerateSingleSession(agent, sessionId, { variant, retryEventId: eventId });
+      if (result.ok) return;
+      appendEventLog({ agent, sessionId, event: 'retry', action: 'deferred', ok: false, error: result.error });
+    } catch (error) {
+      appendEventLog({ agent, sessionId, event: 'retry', action: 'deferred', ok: false, error: error.message });
+    }
+    return;
+  }
+}
+
+function retryTitleUnchanged(record, live) {
+  return !live.offline && !live.internal && !live.archived && !live.needsSync && live.runState !== 'RUN_STATE_RUNNING' &&
+    unchangedManagedTitle(record, live.rawTitle) && (!live.cwd || !record.cwd || projectKey(live.cwd) === projectKey(record.cwd));
 }
 
 async function readWorkerContext(adapter, job, rec) {
@@ -758,7 +787,7 @@ async function processWorker(job) {
 
   const assistantMessage = job.assistantMessage || ctx.assistantMessage || '';
   const allowTitle = !locked && !rec.greeting && agentCfg.autoRename !== false && cfg.protectionMode !== 'status-only' &&
-    (job.event === 'start' || job.event === 'stop') && (recovered || (job.canRename ?? canRetitle(rec, cfg)));
+    (job.event === 'start' || job.event === 'stop') && (recovered || (job.canRename ?? canRetitle(rec, cfg, job.event)));
   const request = {
     userMessages: ctx.userMessages,
     assistantMessage,
@@ -779,7 +808,7 @@ async function processWorker(job) {
     const automatic = (latest.firstPromptPending && ['automatic', 'prompt'].includes(live.titleSource)) ||
       (live.titleSource === 'automatic' && (live.nativeTitle || live.desktopPreview));
     const retryPolicy = resolvePolicy(latest, live, retry, latest.firstPromptPending);
-    if ((own || automatic) && canUpdateTitle(retry, job.agent) && (retryPolicy.recovered || canRetitle(latest, retry)) &&
+    if ((own || automatic) && canUpdateTitle(retry, job.agent) && (retryPolicy.recovered || canRetitle(latest, retry, job.event)) &&
         retry.llm.baseUrl === cfg.llm.baseUrl && titleRuleId(retry) === titleRuleId(cfg) &&
         !retryPolicy.locked) {
       const timeoutMs = Math.min(60000, (Number(retry.llm.timeoutMs) || 15000) * 2);
@@ -793,22 +822,32 @@ async function processWorker(job) {
   const candidate = display.coreTitle;
   const accepted = allowTitle && llmRes.source === 'llm' && (llmRes.keepTitle || candidate) && active.llm.enabled && active.agents[job.agent].autoRename &&
     active.protectionMode !== 'status-only' && titleRuleId(cfg) === titleRuleId(active);
-  if (ctx.desktopPreview && allowTitle && !accepted && (llmRes.error || display.error)) {
-    const error = llmRes.error || display.error;
-    const saved = upsertSessionRecord(job.agent, job.sessionId, { lastHookModelError: error }, job.eventId);
+  const error = llmRes.error || display.error;
+  const modelState = allowTitle ? { lastHookModelError: error || '', failedTitleTurn: error ? rec.turnCount : undefined } : {};
+  if (ctx.desktopPreview && allowTitle && !accepted && error) {
+    const saved = upsertSessionRecord(job.agent, job.sessionId, modelState, job.eventId);
     if (saved) appendEventLog({ agent: job.agent, sessionId: job.sessionId, event: job.event, action: llmRes.source,
       model: llmRes.model, latencyMs: llmRes.latencyMs, ok: false, error });
     return;
   }
-  const finalCore = accepted && candidate ? candidate
+  let finalCore = accepted && candidate ? candidate
     : baseCore || job.coreTitle || (llmRes.source.startsWith('fallback') ? llmRes.title : '');
+  if (error && allowTitle && !hasGeneratedTitle(rec) && canUpdateTitle(active, job.agent)) {
+    const native = rec.initialTitleValidated || ctx.nativeTitle ? parseTitlePrefix(ctx.rawTitle, active).coreTitle : '';
+    const seed = native || finalCore;
+    const prompt = ctx.userMessages?.find(message => !isGreeting(message));
+    finalCore = provisionalKeywordTitle(seed, prompt, active, job.agent, detail, ctx.cwd || rec.cwd) || seed;
+    if (['fallback-http', 'fallback-error', 'fallback-invalid'].includes(llmRes.source)) {
+      modelState.pendingTitleRetry = { key: retryKey(cfg), attempts: 0, after: 0 };
+    }
+  }
 
   const wr = await publishStatus(job, active, finalCore, finalStatus, {
     firstStopDone: job.event === 'stop' || Boolean(rec.firstStopDone),
     firstPromptPending: job.event === 'start' && rec.firstPromptPending,
     statusDetail: detail,
     attentionReason: attentionReason(detail, assistantMessage),
-    ...(allowTitle ? { lastHookModelError: llmRes.error || display.error || '' } : {}),
+    ...modelState,
     ...(accepted ? {
       desktopPreviewPending: undefined,
       ...clearedInitialTitle,
@@ -827,12 +866,14 @@ async function processWorker(job) {
     action: wr.locked && llmRes.source === 'llm' ? 'status-only' : llmRes.source,
     initialTitleCheck,
     model: llmRes.model,
+    primaryError: llmRes.primaryError,
     latencyMs: llmRes.latencyMs,
     status: finalStatus,
     title: wr.loggedTitle,
     ok: wr.ok,
-    error: wr.error || llmRes.error || display.error,
+    error: wr.error || error,
   });
+  return accepted && wr.ok && !wr.locked && Boolean(job.eventId);
 }
 
 async function collectSessions({ agent = 'all', status = 'all', query = '', limit = 30, offset = 0, includeInternal = false, activity = true, compareNames = false } = {}) {
@@ -890,8 +931,9 @@ async function collectSessions({ agent = 'all', status = 'all', query = '', limi
             lockReason: rec?.fullyLocked ? '完全锁定' : protectionSource === 'explicit' ? '正文已锁定'
               : protectionSource === 'manual' ? '手动命名' : protectionSource === 'external' ? '外部改名'
                 : protectionSource === 'pending' ? '正在核实来源' : protection.locked ? '标题来源未知' : '',
-            needsRetitle: !item.internal && !protection.locked && !rec?.greeting && needsRetitle(core, cfg.llm.language,
-              titleBudget(cfg, ag, rec?.statusDetail || effectiveStatus).chars),
+            needsRetitle: !item.internal && !protection.locked && !rec?.greeting &&
+              (Boolean(rec?.lastHookModelError && !hasGeneratedTitle(rec) && canUpdateTitle(cfg, ag)) ||
+                needsRetitle(core, cfg.llm.language, titleBudget(cfg, ag, rec?.statusDetail || effectiveStatus).chars)),
           };
           let recent = clientActivity;
           if (activity && ag === 'codex' && own && effectiveStatus === 'running' && item.transcriptPath && !row.fullyLocked && !row.internal) {
@@ -1170,12 +1212,22 @@ export function matchesGeneratedTitle(item, cfg) {
   return !display.error && display.coreTitle === item.coreTitle && display.newTitle === item.newTitle;
 }
 
-export async function regenerateSingleSession(agent, sessionId, { apply = true, variant } = {}) {
+export async function regenerateSingleSession(agent, sessionId, { apply = true, variant, retryEventId } = {}) {
   const cfg = forAgent(loadConfig(), agent);
   const adapter = getAdapter(agent);
   const rec = getSessionRecord(agent, sessionId) || {};
+  if (retryEventId && (rec.eventId !== retryEventId || !canUpdateTitle(cfg, agent) || retryKey(cfg) !== rec.pendingTitleRetry?.key)) {
+    return { ok: false, skipped: true, error: '会话或模型配置已变化' };
+  }
   if (rec.variant && variant && rec.variant !== variant) return { ok: false, error: '会话来源不匹配，请刷新后重试' };
-  const ctx = await adapter.readContext(sessionId, { transcriptPath: rec.transcriptPath, variant: variant ?? rec.variant, verifyDesktop: agent === 'codex' });
+  const ctx = await adapter.readContext(sessionId, { transcriptPath: rec.transcriptPath, variant: variant ?? rec.variant,
+    verifyDesktop: agent === 'codex', automaticRetry: Boolean(retryEventId) });
+  if (retryEventId && (!retryTitleUnchanged(rec, ctx) || getSessionRecord(agent, sessionId)?.eventId !== retryEventId)) {
+    if (!ctx.offline && ctx.rawTitle && ctx.rawTitle !== rec.lastWrittenTitle) {
+      upsertSessionRecord(agent, sessionId, { pendingTitleRetry: undefined }, retryEventId);
+    }
+    return { ok: false, skipped: true, error: '标题或会话状态已变化' };
+  }
   if (ctx.offline || ctx.internal || (variant && variant !== ctx.variant) || (rec.variant && rec.variant !== ctx.variant) ||
       rec.fullyLocked || resolvePolicy(rec, ctx, cfg).locked) {
     return { ok: false, skipped: true, error: ctx.offline ? '客户端离线' : '此标题已受保护，请先解锁' };
@@ -1195,7 +1247,10 @@ export async function regenerateSingleSession(agent, sessionId, { apply = true, 
     },
     cfg,
   );
-  if (llmRes.error) return { ok: false, skipped: true, error: llmRes.error };
+  if (llmRes.error) {
+    if (retryEventId) upsertSessionRecord(agent, sessionId, { lastHookModelError: llmRes.error }, retryEventId);
+    return { ok: false, skipped: true, error: llmRes.error };
+  }
   const status = rec.status || existing.status || llmRes.state || 'done';
   const detail = rec.statusDetail || status;
   const cwd = ctx.cwd || rec.cwd || '';
@@ -1204,21 +1259,27 @@ export async function regenerateSingleSession(agent, sessionId, { apply = true, 
   const candidate = {
     ok: true, dryRun: true, agent, sessionId, oldTitle: ctx.rawTitle, newTitle: finalTitle,
     status, statusDetail: detail, source: llmRes.source, model: llmRes.model, coreTitle, cwd, aliasOriginal,
+    primaryError: llmRes.primaryError,
     variant: ctx.variant, transcriptPath: ctx.transcriptPath || rec.transcriptPath || '', eventId: rec.eventId,
     ...(ctx.desktopPreview ? { previewAt: ctx.previewAt } : {}),
     ...(ctx.nativeTitle ? { indexedAt: ctx.indexedAt } : {}),
     ...generatedTitleFields(llmRes, cfg),
   };
-  return apply ? applyRegeneratedTitle(candidate) : candidate;
+  return apply ? applyRegeneratedTitle(candidate, retryEventId ? retryKey(cfg) : undefined) : candidate;
 }
 
-export async function applyRegeneratedTitle(candidate) {
+export async function applyRegeneratedTitle(candidate, automaticRetryKey) {
   const { agent, sessionId, oldTitle, newTitle: finalTitle, status, statusDetail, source, model,
     coreTitle, cwd, aliasOriginal, variant, transcriptPath, eventId, titles, titleRule, titleStyle, titleLanguage } = candidate;
   const adapter = getAdapter(agent);
-  const live = await readLiveTitle(adapter, sessionId, { variant, transcriptPath, verifyDesktop: agent === 'codex' });
+  const live = await readLiveTitle(adapter, sessionId, { variant, transcriptPath, verifyDesktop: agent === 'codex',
+    automaticRetry: Boolean(automaticRetryKey) });
   const latest = getSessionRecord(agent, sessionId);
   const active = forAgent(loadConfig(), agent);
+  if (automaticRetryKey && (!canUpdateTitle(active, agent) || retryKey(active) !== automaticRetryKey ||
+      latest?.pendingTitleRetry?.key !== automaticRetryKey || !retryTitleUnchanged(latest, live))) {
+    return { ok: false, skipped: true, error: '自动补算期间会话或模型配置已变化' };
+  }
   if (source === 'llm' && !matchesGeneratedTitle({ ...candidate, cwd: live.cwd || cwd }, active)) {
     return { ok: false, skipped: true, error: '生成期间命名规则已改变，请重新生成' };
   }
@@ -1227,6 +1288,7 @@ export async function applyRegeneratedTitle(candidate) {
     return { ok: false, skipped: true, error: '生成期间标题或会话状态已改变，已保留当前标题' };
   }
   const wr = await adapter.writeTitle(sessionId, finalTitle, { ...live, variant, transcriptPath, expectedTitle: live.rawTitle,
+    automaticRetry: Boolean(automaticRetryKey),
     expectedPreviewAt: live.previewAt, expectedNativeAt: live.indexedAt });
   if (wr.ok) {
     const saved = saveWrittenTitle(agent, sessionId, finalTitle, coreTitle, false, {
@@ -1234,7 +1296,7 @@ export async function applyRegeneratedTitle(candidate) {
       ...clearedInitialTitle,
       status, statusDetail, titles, titleRule, titleStyle, titleLanguage,
       ...(latest?.desktopTurn && latest.status === 'running' && status === 'running' ? desktopState(latest, coreTitle, active) : {}),
-      manualAt: Date.now(), greeting: false, desktopPreviewPending: undefined, lastHookModelError: '',
+      ...(automaticRetryKey ? {} : { manualAt: Date.now() }), greeting: false, desktopPreviewPending: undefined, lastHookModelError: '',
       llmTitledTurn: Math.max(1, latest?.turnCount || 1),
       cwd: live.cwd || cwd, aliasOriginal,
       transcriptPath,
@@ -1245,9 +1307,10 @@ export async function applyRegeneratedTitle(candidate) {
   appendEventLog({
     agent,
     sessionId,
-    event: 'regenerate',
+    event: automaticRetryKey ? 'retry' : 'regenerate',
     action: source,
     model,
+    primaryError: candidate.primaryError,
     status,
     title: finalTitle,
     ok: wr.ok,

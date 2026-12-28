@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { LEGACY_TITLE_DEFAULTS, normalizeModelId } from './config.mjs';
+import { fallbackModelId, LEGACY_TITLE_DEFAULTS, normalizeModelId } from './config.mjs';
 import { resolveKeywordSeparator } from './keyword-separators.mjs';
 import {
   countGraphemes,
@@ -311,6 +311,21 @@ async function compactSummary(candidate, parts, columns, config, request) {
 }
 
 export async function summarizeTitleAndState(context, config) {
+  const llm = config?.llm || {};
+  const model = normalizeModelId(llm.model, llm.modelAliases);
+  const fallback = context.probe ? '' : fallbackModelId(llm);
+  const primary = await summarizeWithModel(context, config, model);
+  if (!fallback || !['fallback-http', 'fallback-error', 'fallback-invalid'].includes(primary.source)) return primary;
+  const secondary = await summarizeWithModel(context, config, fallback, false);
+  return {
+    ...secondary,
+    primaryError: primary.error,
+    latencyMs: primary.latencyMs + secondary.latencyMs,
+    ...(secondary.error ? { error: '主模型 ' + primary.error + '，备选模型 ' + secondary.error } : {}),
+  };
+}
+
+async function summarizeWithModel(context, config, model, allowCompression = true) {
   const llmCfg = config?.llm || {};
   const language = llmCfg.language || 'zh-CN';
   const widths = titleWidths(config);
@@ -347,7 +362,6 @@ export async function summarizeTitleAndState(context, config) {
   }
 
   const baseUrl = String(llmCfg.baseUrl || 'http://127.0.0.1:11434/v1').replace(/\/+$/, '');
-  const model = normalizeModelId(llmCfg.model, llmCfg.modelAliases);
   const timeoutMs = Math.max(3000, Math.min(60000, Number(llmCfg.timeoutMs) || 15000));
 
   const userPrompt = buildUserPrompt({
@@ -383,6 +397,7 @@ export async function summarizeTitleAndState(context, config) {
     if (!resp.ok) {
       return {
         ...fallback,
+        model,
         source: 'fallback-http',
         error: `HTTP ${resp.status}`,
         latencyMs: Date.now() - startedAt,
@@ -396,15 +411,15 @@ export async function summarizeTitleAndState(context, config) {
     let candidate = parsed?.titles && selectTitle(parsed.titles, config);
     if (!candidate) {
       return {
-        ...fallback, transportOk: true, source: 'fallback-invalid',
+        ...fallback, model, transportOk: true, source: 'fallback-invalid',
         error: parsed.error || `完整${structured ? '的“关键词＋项目摘要”' : '标题'}超过当前长度上限 ${widths.detailed} 个字符`,
         latencyMs: Date.now() - startedAt,
       };
     }
     let keepTitle = !context.forceRetitle && parsed.keepTitle && currentTitleClean;
     const columns = context.titleBudget?.sidebarColumns;
+    const fits = title => Boolean(title) && countGraphemes(title) <= chars && Buffer.byteLength(title) <= bytes;
     if (structured && config.titleLength === 'short' && Number.isFinite(columns)) {
-      const fits = title => countGraphemes(title) <= chars && Buffer.byteLength(title) <= bytes;
       if (!fits(candidate)) {
         const usable = Object.entries(parsed.titles).filter(([, title]) => title && fits(title));
         candidate = selectTitle(Object.fromEntries(usable), config) || candidate;
@@ -413,7 +428,7 @@ export async function summarizeTitleAndState(context, config) {
       const existing = keepTitle && parseKeywordTitle(existingCore);
       const canShorten = existing && existing.keyword === parts.keyword &&
         sidebarColumns(existing.summary) > summaryTarget(existing, columns);
-      if (!keepTitle || canShorten) {
+      if (allowCompression && (!keepTitle || canShorten)) {
         const shortened = await compactSummary(candidate, parts, columns, config, request);
         if (fits(shortened)) {
           candidate = shortened;
@@ -421,6 +436,12 @@ export async function summarizeTitleAndState(context, config) {
           parsed.titles.short = candidate;
         }
       }
+    }
+    if (!keepTitle && !Object.values(parsed.titles).some(fits)) {
+      return {
+        ...fallback, model, transportOk: true, source: 'fallback-invalid',
+        error: '预留进度标记后，全部候选均超过标题长度上限', latencyMs: Date.now() - startedAt,
+      };
     }
     const title = keepTitle ? existingCore : candidate;
     const validState = heuristicInferFinalState(context.assistantMessage, context.eventHint, parsed.state);
@@ -438,6 +459,7 @@ export async function summarizeTitleAndState(context, config) {
   } catch (err) {
     return {
       ...fallback,
+      model,
       source: 'fallback-error',
       error: controller.signal.aborted ? `摘要模型响应超时（${timeoutMs / 1000} 秒）` : String(err?.message || err),
       latencyMs: Date.now() - startedAt,
