@@ -45,6 +45,7 @@
     "launch-ui.vbs",
     "README.md",
     "README.en.md",
+    "TITLE_RELIABILITY.md",
     "LICENSE"
   ],
   "engines": {

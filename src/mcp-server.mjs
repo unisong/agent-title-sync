@@ -164,7 +164,7 @@ const TOOLS = [
         autoRename: { type: 'boolean' },
         statusPrefix: { type: 'boolean' },
         desktopSync: { type: 'boolean', description: '仅 Codex 使用，控制桌面侧栏同步' },
-        reconcile: { type: 'boolean', description: '仅 Codex 使用，控制自动核对状态' },
+        reconcile: { type: 'boolean', description: '仅 Codex 使用，控制后台补齐进度和遗漏的首次摘要' },
       },
     },
   },

@@ -1,8 +1,10 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { DSH_TITLE_BYTES } from '../config.mjs';
+import { DSH_TITLE_BYTES, getSessionRecord } from '../config.mjs';
+import { buildConversationArc } from '../llm.mjs';
 import { toolPhase } from '../progress.mjs';
 import { parseTitlePrefix } from '../title-utils.mjs';
 
@@ -66,6 +68,30 @@ export function dshTitleSource(snapshot) {
   const kind = snapshot.source?.kind;
   if (kind === 'user') return 'manual';
   return kind === 'provider' || kind === 'fallback' ? 'automatic' : 'unknown';
+}
+
+export function isDshInternal(header) {
+  return header?.origin === 'subagent' || header?.delegationDepth > 0;
+}
+
+let persistence;
+
+function dshPersistence() {
+  if (persistence) return persistence;
+  const nodeDir = path.dirname(process.execPath);
+  const roots = process.platform === 'win32'
+    ? [process.env.APPDATA && path.join(process.env.APPDATA, 'npm'), nodeDir]
+    : [path.resolve(nodeDir, '../lib'), '/usr/local/lib', '/usr/lib'];
+  for (const root of roots.filter(Boolean)) {
+    const manifest = path.join(root, 'node_modules', '@deepseek-ai', 'dsh', 'package.json');
+    if (!fs.existsSync(manifest)) continue;
+    const requireDsh = createRequire(manifest);
+    const { Context } = requireDsh('@deepseek-ai/cordis');
+    const { JsonlSessionPersistence } = requireDsh('@deepseek-ai/dsh-session-persistence-jsonl');
+    persistence = new JsonlSessionPersistence(new Context(), { root: DSH_SESSIONS_DIR });
+    return persistence;
+  }
+  throw new Error('未找到本机 DSH CLI 的存储接口，已保留原名。请通过 DSH 插件更新或安装兼容的 DSH CLI。');
 }
 
 const activitySteps = new Map([
@@ -135,6 +161,7 @@ export function parseDshSessionFile(filePath, { activityIds } = {}) {
   const text = decompressZstdFrames(raw);
   const lines = text.split('\n').filter(Boolean);
   let sessionId = path.basename(path.dirname(filePath));
+  let header;
   let cwd = '';
   let latestTitle;
   let maxSeq = -1;
@@ -150,6 +177,7 @@ export function parseDshSessionFile(filePath, { activityIds } = {}) {
     if (!o) continue;
     if (typeof o.seq === 'number' && o.seq > maxSeq) maxSeq = o.seq;
     if (o.type === 'session') {
+      header = o;
       if (o.id) sessionId = o.id;
       if (o.cwd) cwd = o.cwd;
     } else if (o.type === 'session/title' && o.data?.title) {
@@ -162,6 +190,7 @@ export function parseDshSessionFile(filePath, { activityIds } = {}) {
       if (txt) lastAssistant = txt;
     } else if (o.type === 'turn/start') {
       lastTurnEvent = 'turn/start';
+      lastTurnReason = '';
     } else if (o.type === 'turn/end') {
       lastTurnEvent = 'turn/end';
       lastTurnReason = o.data?.reason?.kind || 'completed';
@@ -176,6 +205,9 @@ export function parseDshSessionFile(filePath, { activityIds } = {}) {
   const rawTitle = latestTitle?.title || promptTitle;
   return {
     sessionId,
+    header,
+    internal: isDshInternal(header),
+    runState: lastTurnEvent === 'turn/start' ? 'RUN_STATE_RUNNING' : undefined,
     cwd,
     rawTitle,
     titleSource: dshTitleSource(latestTitle),
@@ -207,6 +239,8 @@ function buildListRow(parsed) {
   return {
     agent: 'dsh',
     id: parsed.sessionId,
+    internal: parsed.internal,
+    runState: parsed.runState,
     title: parsed.rawTitle,
     titleSource: parsed.titleSource,
     promptFallback: parsed.promptFallback,
@@ -233,7 +267,7 @@ function rememberListRow(item, parsed) {
   return entry;
 }
 
-export async function listSessions({ limit = 30, activityIds } = {}) {
+export async function listSessions({ limit = 30, activityIds, includeInternal = false } = {}) {
   if (!fs.existsSync(DSH_SESSIONS_DIR)) return [];
   const files = [];
   for (const ws of fs.readdirSync(DSH_SESSIONS_DIR, { withFileTypes: true })) {
@@ -253,7 +287,7 @@ export async function listSessions({ limit = 30, activityIds } = {}) {
   }
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const out = [];
-  for (const item of files.slice(0, limit)) {
+  for (const item of files) {
     try {
       let entry = cachedListRow(item);
       let activity;
@@ -262,10 +296,11 @@ export async function listSessions({ limit = 30, activityIds } = {}) {
         entry = rememberListRow(item, parsed);
         activity = parsed.activity;
       }
-      if (!entry.row.title) continue;
+      if (!entry.row.title || (!includeInternal && entry.row.internal)) continue;
       const row = { ...entry.row, updatedAt: item.mtimeMs };
       if (activity) row.activity = activity;
       out.push(row);
+      if (limit > 0 && out.length >= limit) break;
     } catch {}
   }
   return out;
@@ -283,12 +318,16 @@ export async function readContext(sessionId, hint = {}) {
     };
   }
   const parsed = parseDshSessionFile(fp);
+  if (parsed.header?.id && parsed.sessionId !== sessionId) throw new Error('DSH 会话与记录不匹配');
   const userMessages = [...parsed.userMessages];
   if (hint.prompt && (!userMessages.length || userMessages[userMessages.length - 1] !== hint.prompt)) {
     userMessages.push(hint.prompt);
   }
   return {
     sessionId: parsed.sessionId,
+    internal: parsed.internal,
+    runState: parsed.runState,
+    dshSeq: parsed.maxSeq,
     rawTitle: parsed.rawTitle,
     titleSource: parsed.titleSource,
     promptFallback: parsed.promptFallback,
@@ -300,6 +339,41 @@ export async function readContext(sessionId, hint = {}) {
   };
 }
 
+async function appendStoredTitle(parsed, event, hint) {
+  const store = dshPersistence();
+  const options = { signal: AbortSignal.timeout(10000) };
+  const { sessionId, transcriptPath } = parsed;
+  const meta = await store.stat(sessionId, options);
+  const changed = { ok: false, titleChanged: true, error: 'DSH 会话已变化，已保留原名' };
+  if (meta?.formatStatus !== 'current' || meta.location?.kind !== 'jsonl' ||
+      path.resolve(meta.location.path) !== path.resolve(transcriptPath)) return changed;
+  const handle = await store.open(sessionId, 'write', options);
+  try {
+    const { events } = await handle.read(0, undefined, options);
+    const title = events.findLast(entry => entry.type === 'session/title')?.data?.title;
+    if (handle.header.id !== sessionId || isDshInternal(handle.header) || events.length !== event.seq ||
+        (title && title !== parsed.rawTitle) || (hint.eventId !== undefined &&
+          (getSessionRecord('dsh', sessionId)?.eventId ?? null) !== hint.eventId)) return changed;
+    if (hint.source === 'llm' && !hint.manual && !hint.restore) {
+      const messages = events.filter(entry => entry.type === 'user/message' && entry.data?.source?.kind === 'user' &&
+        extractDshBlocks(entry.data.content ?? entry.data.message?.content));
+      if (!messages.length) return changed;
+      const arc = buildConversationArc(parsed.userMessages);
+      if (arc.totalTurns !== messages.length) return changed;
+      event.data.source = { kind: 'provider', provider: 'agent-title-sync' };
+      event.data.messageSeqs = [messages[0].seq, ...arc.middle.map(entry => messages[entry.turn - 1].seq)];
+      if (arc.latest) event.data.messageSeqs.push(messages.at(-1).seq);
+    }
+    await handle.append([event], options);
+    await handle.flush();
+    const [saved] = (await handle.read(event.seq, 1)).events;
+    if (saved?.type !== 'session/title' || saved.data?.title !== event.data.title) throw new Error('DSH 标题写入后校验失败');
+  } finally {
+    await handle.close();
+  }
+  return { ok: true, transcriptPath };
+}
+
 export async function writeTitle(sessionId, newTitle, hint = {}) {
   if (!hint.manual && !hint.restore && Buffer.byteLength(newTitle) > DSH_TITLE_BYTES) {
     return { ok: false, error: `DSH 自动标题及进度标记超过 ${DSH_TITLE_BYTES} 字节限制` };
@@ -308,7 +382,11 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
   if (!fp) return { ok: false, error: `DSH session file not found for ${sessionId}` };
   try {
     const parsed = parseDshSessionFile(fp);
-    if (hint.expectedTitle !== undefined && parsed.rawTitle !== hint.expectedTitle) {
+    if (parsed.header?.id !== sessionId || parsed.internal || (!hint.manual && !hint.restore && parsed.runState === 'RUN_STATE_RUNNING')) {
+      return { ok: false, titleChanged: true, error: 'DSH 会话不匹配、属于子任务或仍在运行，已跳过' };
+    }
+    if ((hint.expectedTitle !== undefined && parsed.rawTitle !== hint.expectedTitle) ||
+        (hint.dshSeq !== undefined && hint.dshSeq !== parsed.maxSeq)) {
       return { ok: false, titleChanged: true, error: 'Title changed before write' };
     }
     const evt = {
@@ -321,11 +399,15 @@ export async function writeTitle(sessionId, newTitle, hint = {}) {
         source: { kind: 'user' },
       },
     };
+    listCache.delete(fp);
+    if (parsed.header.version !== undefined) return await appendStoredTitle(parsed, evt, hint);
     const compressed = zlib.zstdCompressSync(Buffer.from(JSON.stringify(evt) + '\n', 'utf8'));
     fs.appendFileSync(fp, compressed);
-    listCache.delete(fp);
     return { ok: true, transcriptPath: fp };
   } catch (err) {
+    if (err.name === 'SessionAlreadyOwnedError') {
+      return { ok: false, titleChanged: true, error: 'DSH 正在使用此会话，请在客户端关闭该会话后重试' };
+    }
     return { ok: false, error: String(err.message || err) };
   }
 }

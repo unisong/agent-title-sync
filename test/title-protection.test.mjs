@@ -568,9 +568,11 @@ test('Antigravity verifies the original input when the same first title survives
 
 test('Antigravity Stop without a transcript keeps the native title and publishes the terminal status', async context => {
   const result = await runAntigravityTranscript(context, [], '查询示例站点', { stopFirst: true });
+  context.after(() => config.upsertSessionRecord('antigravity', result.record.sessionId, { pendingTitleRetry: undefined }));
   assert.equal(result.title, '✅ 示例站点的开发者计划');
   assert.equal(result.generations, 0);
   assert.equal(result.record.deferredInput.core, '示例站点的开发者计划');
+  assert.equal(result.record.pendingTitleRetry.attempts, 0);
 });
 
 test('a deferred Antigravity title retries outside configured turns only after verifying the original prompt', async context => {
@@ -1178,10 +1180,11 @@ function mockAntigravityInitialRace(context, { initialTitle, initialSource, tran
   return session;
 }
 
-async function unavailableSummary(context, { prompt = 'example如何申请开通，都需要什么资料', native = 'Example 申请开通指南' } = {}) {
+async function unavailableSummary(context, { prompt = 'example如何申请开通，都需要什么资料', native = 'Example 申请开通指南', llm = {} } = {}) {
   const settings = config.loadConfig();
   context.after(() => config.saveConfig(settings));
-  config.updateConfig({ titleStyle: 'keywords', protectionMode: 'strict', keywordSeparator: '▪', llm: { retitleOnTurns: [1, 3] } });
+  config.updateConfig({ titleStyle: 'keywords', protectionMode: 'strict', keywordSeparator: '▪',
+    llm: { retitleOnTurns: [1, 3], ...llm } });
   const session = mockAntigravityInitialRace(context, {
     initialTitle: prompt, initialSource: 'automatic', transitionTitle: native, prompt, transitionAfter: 1,
   });
@@ -1199,6 +1202,76 @@ async function unavailableSummary(context, { prompt = 'example如何申请开通
   await hook('PreInvocation', prompt);
   return { session, record, hook, fetchModel };
 }
+
+test('a failed Antigravity title is repaired by a background retry without another successful hook', async context => {
+  const { session, record, hook, fetchModel } = await unavailableSummary(context, {
+    llm: { model: 'main', fallbackModel: 'backup' },
+  });
+  await hook('Stop');
+  assert.equal(record().pendingTitleRetry.attempts, 0);
+  session.runState = 'RUN_STATE_IDLE';
+  const now = Date.now() + 2 * 60 * 1000;
+  context.mock.method(Date, 'now', () => now);
+  fetchModel.mock.mockImplementation(async () => Response.json({ choices: [{ message: { content: JSON.stringify({
+    keyword: 'Example', summaries: { standard: '核对开户材料' }, state: 'done', keepTitle: false,
+  }) } }] }));
+  const calls = fetchModel.mock.callCount();
+  const retryPendingTitle = (await import('../src/engine.mjs')).retryPendingTitle;
+  const result = await retryPendingTitle({ background: true });
+  assert.equal(result.ok, true);
+  assert.equal(fetchModel.mock.callCount(), calls + 1);
+  assert.equal(session.title, '✅ Example ▪ 核对开户材料');
+  assert.equal(record().pendingTitleRetry, undefined);
+});
+
+test('a failed background title retry keeps its attempt budget across the next conversation turn', async context => {
+  const { session, record, hook, fetchModel } = await unavailableSummary(context, {
+    llm: { model: 'main', fallbackModel: 'backup' },
+  });
+  await hook('Stop');
+  session.runState = 'RUN_STATE_IDLE';
+  let now = Date.now() + 2 * 60 * 1000;
+  context.mock.method(Date, 'now', () => now);
+  fetchModel.mock.mockImplementation(async () => {
+    now += 2000;
+    return new Response(null, { status: 503 });
+  });
+  const retryPendingTitle = (await import('../src/engine.mjs')).retryPendingTitle;
+  await retryPendingTitle({ background: true });
+  const firstRetry = record().pendingTitleRetry;
+  assert.equal(firstRetry.attempts, 1);
+  assert.equal(firstRetry.after, now + 5 * 60000);
+
+  await hook('PreInvocation', '继续');
+  await hook('Stop');
+  assert.equal(record().pendingTitleRetry.attempts, firstRetry.attempts);
+  assert.equal(record().pendingTitleRetry.after, firstRetry.after);
+  assert.equal(record().pendingTitleRetry.failedAt, firstRetry.failedAt);
+
+  const beforeCooldown = fetchModel.mock.callCount();
+  now = firstRetry.after - 1;
+  await retryPendingTitle({ background: true });
+  assert.equal(fetchModel.mock.callCount(), beforeCooldown);
+  now = firstRetry.after;
+  const beforeSecondRetry = fetchModel.mock.callCount();
+  await retryPendingTitle({ background: true });
+  const secondRetry = record().pendingTitleRetry;
+  assert.equal(fetchModel.mock.callCount(), beforeSecondRetry + 2);
+  assert.equal(secondRetry.attempts, 2);
+
+  now = secondRetry.after;
+  const beforeThirdRetry = fetchModel.mock.callCount();
+  await retryPendingTitle({ background: true });
+  const finalRetry = record().pendingTitleRetry;
+  assert.equal(fetchModel.mock.callCount(), beforeThirdRetry + 2);
+  assert.equal(finalRetry.attempts, 3);
+
+  now = finalRetry.after;
+  const afterFinalRetry = fetchModel.mock.callCount();
+  await retryPendingTitle({ background: true });
+  assert.equal(fetchModel.mock.callCount(), afterFinalRetry);
+  assert.equal(record().pendingTitleRetry.attempts, 3);
+});
 
 test('Antigravity formats the verified native title on HTTP 401 and recovers beyond the last scheduled turn', async context => {
   const { session, record, hook, fetchModel } = await unavailableSummary(context);

@@ -236,6 +236,7 @@ test('DSH live callbacks preserve locked text through detailed progress, approva
   async function exercise() {
     const { default: assert } = await import('node:assert/strict');
     const { default: path } = await import('node:path');
+    const { parseTitlePrefix } = await import('./src/title-utils.mjs');
     const { DATA_DIR, saveConfig, updateConfig, getSessionRecord, listTitleHistory, getPreferenceStats } = await import('./src/config.mjs');
     const { PROGRESS_INTERVAL } = await import('./src/progress.mjs');
     const { apply } = await import('./dsh-plugin/index.mjs');
@@ -363,6 +364,109 @@ test('DSH live callbacks preserve locked text through detailed progress, approva
       assert.equal(history().length, 2);
     }
     assert.equal(getPreferenceStats().samples, 0);
+
+    const modernEvents = [];
+    const modernReads = [];
+    const modernTitle = new Map();
+    const modernSessions = new Map();
+    let modernCallback;
+    let callbackDepth = 0;
+    let reentryErrors = 0;
+    function dispatchModern(session, event) {
+      modernEvents.push({ ...event, sessionId: session.id });
+      callbackDepth++;
+      try { modernCallback(session, event); } finally { callbackDepth--; }
+    }
+    const modernSession = (id, delegationDepth = 0) => ({
+      id,
+      header: { cwd: 'C:/Work/Atlas', delegationDepth },
+      readEvents: async (from, end) => {
+        modernReads.push([from, end]);
+        return modernEvents.filter(event => event.sessionId === id).slice(from, end);
+      },
+      append: (type, data) => {
+        if (callbackDepth) {
+          reentryErrors++;
+          throw new Error('session append cannot re-enter session/event publication');
+        }
+        const event = { seq: modernEvents.filter(row => row.sessionId === id).length, time: now, type, data };
+        if (type === 'session/title') modernTitle.set(id, { title: data.title, source: data.source });
+        dispatchModern(modernSessions.get(id), event);
+        return event;
+      },
+    });
+    const modernCtx = {
+      sessions: modernSessions,
+      sessionTitle: {
+        config: { maxTitleBytes: 80 },
+        get: session => modernTitle.get(session.id),
+        rename: (session, next) => {
+          if (callbackDepth) {
+            reentryErrors++;
+            throw new Error('session/title cannot re-enter session/event publication');
+          }
+          return session.append('session/title', { title: next, messageSeqs: [], source: { kind: 'user' } });
+        },
+      },
+      on(name, listener) { assert.equal(name, 'session/event'); modernCallback = listener; },
+    };
+    updateConfig({ titleStyle: 'keywords', projectAliases: [] });
+    const modernSummaries = { short: '查超时', standard: '修复连接超时', detailed: '修复连接超时并补充重试' };
+    globalThis.fetch = async () => {
+      calls++;
+      return Response.json({ choices: [{ message: { content: JSON.stringify({
+        keyword: 'Atlas', summaries: modernSummaries, state: 'done', keepTitle: false,
+      }) } }] });
+    };
+    apply(modernCtx);
+    const appendModern = (session, type, data) => dispatchModern(session, {
+      seq: modernEvents.filter(event => event.sessionId === session.id).length, time: now, type, data,
+    });
+    const mainSession = modernSession('live-sdk');
+    modernSessions.set(mainSession.id, mainSession);
+    assert.equal('log' in mainSession, false);
+    appendModern(mainSession, 'turn/start', { turn: 1 });
+    appendModern(mainSession, 'user/message', { source: { kind: 'user' }, content: '修复 Atlas 连接超时' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(modernTitle.has(mainSession.id) && getSessionRecord('dsh', mainSession.id)?.titles);
+    assert.equal(parseTitlePrefix(modernTitle.get(mainSession.id).title).coreTitle, 'Atlas • 修复连接超时');
+    appendModern(mainSession, 'assistant/message', { message: { content: '连接超时已修复并通过测试。' } });
+    appendModern(mainSession, 'turn/end', { turn: 1, reason: { kind: 'completed' } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(parseTitlePrefix(modernTitle.get(mainSession.id).title).status, 'done');
+    assert.equal(getSessionRecord('dsh', mainSession.id).status, 'done');
+    assert.equal(reentryErrors, 0);
+
+    const protectedCore = '用户自定义任务名称';
+    modernCtx.sessionTitle.rename(mainSession, '⏸️ ' + protectedCore);
+    const callsBeforeManualEdit = calls;
+    const turnStart = modernEvents.length;
+    appendModern(mainSession, 'turn/start', { turn: 2 });
+    appendModern(mainSession, 'user/message', { source: { kind: 'user' }, content: '继续执行' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(getSessionRecord('dsh', mainSession.id)?.turnCount, 2);
+    assert.equal(parseTitlePrefix(modernTitle.get(mainSession.id).title).coreTitle, protectedCore);
+    assert.equal(calls, callsBeforeManualEdit);
+    updateConfig({ agents: { dsh: { progressMode: 'basic' } } });
+    const basicReads = modernReads.length;
+    appendModern(mainSession, 'tool/call', { callId: 'read', name: 'read' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(modernReads.length, basicReads);
+    appendModern(mainSession, 'approval/asked', { id: 'permission' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(modernReads.at(-1)[0], turnStart);
+    assert.equal(getSessionRecord('dsh', mainSession.id)?.statusDetail, 'permission');
+
+    const childSession = modernSession('live-sdk-child', 1);
+    modernSessions.set(childSession.id, childSession);
+    const childTitle = { title: '子任务初始标题', source: { kind: 'fallback' } };
+    modernTitle.set(childSession.id, childTitle);
+    const callsBeforeChild = calls;
+    appendModern(childSession, 'user/message', { source: { kind: 'user' }, content: '更新子任务标题' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(modernTitle.get(childSession.id), childTitle);
+    assert.equal(getSessionRecord('dsh', childSession.id), null);
+    assert.equal(calls, callsBeforeChild);
   }
   execFileSync(process.execPath, ['--no-warnings', '--input-type=module', '--eval', `await (${exercise.toString()})()`], {
     cwd: REPO_ROOT, env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 15000, windowsHide: true,
@@ -419,16 +523,26 @@ test('DSH listing invalidates a cached title after a write in the same process',
   context.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const directory = path.join(home, '.dsh', 'sessions', 'ws', 'sample');
   fs.mkdirSync(directory, { recursive: true });
-  const records = [{ type: 'session', id: 'sample' }, { type: 'pad', data: Array.from({ length: 512 }, (_, index) => index) },
+  const records = [{ type: 'session', id: 'sample', origin: 'side', parentSession: 'root' }, { type: 'pad', data: Array.from({ length: 512 }, (_, index) => index) },
     { type: 'session/title', data: { title: 'FIRST', source: { kind: 'user' } } }];
   fs.writeFileSync(path.join(directory, 'session.v4.jsonl.zstd'),
+    zlib.zstdCompressSync(Buffer.from(records.map(record => JSON.stringify(record)).join('\n') + '\n')));
+  const child = path.join(directory, '..', 'child');
+  fs.mkdirSync(child);
+  records[0] = { type: 'session', id: 'child', origin: 'subagent' };
+  fs.writeFileSync(path.join(child, 'session.v4.jsonl.zstd'),
     zlib.zstdCompressSync(Buffer.from(records.map(record => JSON.stringify(record)).join('\n') + '\n')));
   execFileSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', `
     import assert from 'node:assert/strict';
     import fs from 'node:fs';
     import zlib from 'node:zlib';
-    import { listSessions, writeTitle } from ${JSON.stringify(new URL('../src/adapters/dsh.mjs', import.meta.url).href)};
-    const [first] = await listSessions();
+    import { listSessions, readContext, writeTitle } from ${JSON.stringify(new URL('../src/adapters/dsh.mjs', import.meta.url).href)};
+    const [first] = await listSessions({ limit: 1 });
+    assert.equal(first.id, 'sample');
+    assert.equal((await listSessions({ includeInternal: true, limit: 0 })).length, 2);
+    assert.equal((await readContext('child')).internal, true);
+    assert.equal((await writeTitle('child', 'CHANGE')).ok, false);
+    assert.equal((await writeTitle('wrong', 'CHANGE', first)).ok, false);
     assert.equal(first.title, 'FIRST');
     assert.deepEqual(await listSessions(), [first]);
     assert.ok(!('userMessages' in first || 'lastAssistant' in first));
@@ -437,6 +551,9 @@ test('DSH listing invalidates a cached title after a write in the same process',
     assert.equal((await listSessions())[0].title, 'EXTERNAL');
     assert.ok((await writeTitle(first.id, 'SECOND', { ...first, expectedTitle: 'EXTERNAL' })).ok);
     assert.equal((await listSessions())[0].title, 'SECOND');
+    fs.appendFileSync(first.transcriptPath, zlib.zstdCompressSync(Buffer.from('{"type":"turn/start"}\\n')));
+    assert.equal((await readContext(first.id)).runState, 'RUN_STATE_RUNNING');
+    assert.equal((await writeTitle(first.id, 'THIRD')).ok, false);
   `], { env: { ...process.env, USERPROFILE: home, HOME: home }, timeout: 10000, windowsHide: true });
 });
 

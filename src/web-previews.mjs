@@ -6,7 +6,7 @@ import { generatedDisplay } from './naming.mjs';
 import { compatiblePreviewRule } from './llm.mjs';
 
 const legacyFile = path.join(RUNTIME_DIR, 'title-previews.json');
-const fields = ['agent', 'sessionId', 'variant', 'oldTitle', 'expectedTitle', 'eventId', 'indexedAt', 'previewAt', 'status', 'statusDetail', 'promptFallback',
+const fields = ['agent', 'sessionId', 'variant', 'oldTitle', 'expectedTitle', 'eventId', 'indexedAt', 'previewAt', 'dshSeq', 'status', 'statusDetail', 'promptFallback',
   'titleRule', 'titleLimit', 'titleLanguage', 'titleStyle', 'titleSource', 'titles', 'coreTitle', 'newTitle', 'source', 'ok', 'skipped', 'error', 'lastError'];
 
 export function previewKey(item) {

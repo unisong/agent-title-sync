@@ -42,11 +42,22 @@ export function hasGeneratedTitle(record) {
   return Boolean(record?.titles && record.llmTitledTurn);
 }
 
+export function canUpdateTitle(cfg, agent) {
+  const options = cfg.agents[agent];
+  return cfg.enabled && cfg.llm.enabled && options?.enabled && options.autoRename &&
+    !['manual', 'status-only'].includes(cfg.protectionMode);
+}
+
+export function unchangedManagedTitle(record, title) {
+  return title && record?.lastWrittenTitle === title && record.lastWrittenCore && record.coreTitle === record.lastWrittenCore &&
+    !record.locked && !record.fullyLocked && !record.greeting && !record.unlockedCore && record.status !== 'running';
+}
+
 export function canRetitle(record, cfg, event) {
   if (record.locked || record.fullyLocked || record.greeting || cfg.protectionMode === 'status-only') return false;
   const turn = record.turnCount || 1;
   if (event === 'stop' && record.failedTitleTurn === turn && /HTTP (?:401|403)/.test(record.lastHookModelError)) return false;
-  const missing = record.lastHookModelError && !hasGeneratedTitle(record);
+  const missing = (record.lastHookModelError || record.pendingTitleRetry) && !hasGeneratedTitle(record);
   return record.nativeTitlePending || (record.llmTitledTurn !== turn &&
     (turn === 1 || record.desktopPreviewPending || record.unlockedCore !== undefined ||
       cfg.llm.retitleOnTurns?.includes(turn) || Boolean(missing)));
@@ -66,8 +77,13 @@ function lockSource(record, live) {
 }
 
 export function resolvePolicy(record, live, cfg, fresh = false) {
+  if (cfg.agent === 'codex' && live.titleSource === 'manual' && !record?.manualAt &&
+      record?.lastWrittenCore && record.lastWrittenTitle === live.rawTitle && !hasManualLock(record)) {
+    return { locked: true, lockSource: 'manual', coreTitle: record.lastWrittenCore };
+  }
   const verifiedDesktop = live.titleSource === 'automatic' && (live.desktopPreview || live.nativeTitle);
-  if (record?.locked && !hasManualLock(record) && (verifiedDesktop || initialAntigravityLock(record, live))) {
+  if (record?.locked && !hasManualLock(record) && record.lockSource !== 'external' &&
+      (verifiedDesktop || initialAntigravityLock(record, live))) {
     const decision = resolveTitleProtection({ ...record, locked: false }, live);
     if (!decision.locked) return { ...decision, recovered: true };
   }

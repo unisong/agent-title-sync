@@ -380,7 +380,7 @@ export function needsRetitle(rawTitle, language = 'zh-CN', maxChars = DEFAULT_TI
   const { coreTitle } = parseTitlePrefix(rawTitle);
   if (!coreTitle || isGreeting(coreTitle) || countGraphemes(rawTitle) > maxChars) return true;
   // Detect generic / system / raw path / raw prompt titles
-  if (/^(new chat|untitled|session-|# files mentioned|\[orca:|https?:\/\/|[a-z]:\\|\/)/i.test(coreTitle)) {
+  if (/^(new chat|untitled|session-|# files mentioned|\[orca:|https?\\?:\/\/|[a-z]:\\|\/)/i.test(coreTitle)) {
     return true;
   }
   if (language === 'en') return !/[a-z]{2}/i.test(coreTitle) || /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(coreTitle);
@@ -408,7 +408,7 @@ export function extractFallbackCoreTitle(userText, maxChars = DEFAULT_TITLE_CHAR
   s = s
     .replace(/<system[-_]?(?:reminder|instruction|message)[^>]*>[\s\S]*?<\/system[-_]?(?:reminder|instruction|message)>/gi, ' ')
     .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/https?\\?:\/\/\S+/gi, ' ')
     .replace(/[A-Za-z]:\\[^\s"'<>]+/g, ' ')
     .replace(/^(?:\/[^\s/]+){2,}\s*/gm, '')
     .replace(/^#+\s*Files mentioned by the user:[\s\S]*?(?:\n\n|$)/i, ' ')

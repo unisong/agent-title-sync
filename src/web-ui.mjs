@@ -892,7 +892,10 @@ async function loadSessions(offset = pageOffset, quiet = false, preserve = quiet
           <div class="title-main">\${esc(s.title || '(无标题)')}</div>
           <div class="title-sub" title="\${esc([s.cwd, s.id].filter(Boolean).join(' · '))}">\${esc(s.cwd || sidShort)}</div>
           \${s.locked ? '<div class="note">标题受保护 · ' + esc(s.lockReason) + '</div>' : ''}
-          \${s.locked && !s.offline && s.titleOrigin === 'unknown' ? '<div class="note">如需自动命名，在「更多」中选择「未锁定」，再点「AI 重算」预览。</div>' : ''}
+          \${s.titleRecovery === 'verify' ? '<div class="note">后台会复核标题来源，确认是自动标题后再生成摘要。</div>'
+            : s.locked && !s.offline && ['unknown', 'pending'].includes(s.titleOrigin) ? '<div class="note">缺少自动命名记录。确认可以改名时，在「更多」里选择「未锁定」，再点「AI 重算」。</div>' : ''}
+          \${s.titleRecovery === 'pending' && progress !== 'running' ? '<div class="note">首次摘要待补算</div>' : ''}
+          \${s.titleRecovery === 'exhausted' ? '<div class="note">已达后台补算次数上限，可在「更多」里点「AI 重算」。</div>' : ''}
           \${taskDetail(s)}
           \${duplicateDetail(s)}
           \${lengths.length && !s.locked ? '<details class="note"' + (expanded.has(key) ? ' open' : '') + '><summary>标题候选</summary>' + lengths.map(esc).join('<br>') + '</details>' : ''}
@@ -1210,6 +1213,7 @@ function renderHooks(data) {
         : health.lastHookHasSummary ? '最近触发的会话已有 AI 标题' : '最近触发的会话尚无 AI 标题'),
       health.pending ? [health.pendingDone ? health.pendingDone + ' 条会话可补完成标记' : '',
         health.pending > health.pendingDone ? (health.pending - health.pendingDone) + ' 条会话可更新其他进度' : ''].filter(Boolean).join(' · ') : '暂无待补进度',
+      health.pendingTitles ? health.pendingTitles + ' 条首次摘要待核实或补算' : '',
       '最近模型耗时 ' + (health.lastModelMs == null ? '尚未记录' : health.lastModelMs + ' ms'),
       health.desktop === 'verified' ? '桌面侧栏已验证' : '桌面侧栏尚未核验。写入成功后，客户端可能尚未刷新。',
       health.lastError ? '最近异常 ' + when(health.lastErrorAt) + '   ' + health.lastError : '',

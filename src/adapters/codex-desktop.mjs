@@ -48,7 +48,7 @@ function titleEvents(file) {
   return events;
 }
 
-function matchesGeneration(root, sessionId, indexedAt) {
+function matchesDesktopWrite(root, sessionId, indexedAt, preview) {
   const dates = new Set([indexedAt - 1000, indexedAt + 1000].map(time => new Date(time).toISOString().slice(0, 10)));
   const generated = [];
   const writes = [];
@@ -70,14 +70,14 @@ function matchesGeneration(root, sessionId, indexedAt) {
       }
     }
   }
-  if (generated.length !== 1 || writes.length !== 1) return false;
+  if (writes.length !== 1) return false;
   const [write] = writes;
   const duration = Number(write.line.match(/\bdurationMs=(\d+)\b/)?.[1]);
   const started = write.at - duration;
-  return generated[0].instance === write.instance && write.line.includes(`conversationId=${sessionId} `) &&
-    write.line.includes('errorCode=null ') && write.line.includes('originWebcontentsId=null ') &&
-    started >= generated[0].at - 1 && started - generated[0].at <= 100 &&
-    indexedAt >= started - 1 && indexedAt <= write.at + 1;
+  if (!write.line.includes(`conversationId=${sessionId} `) || !write.line.includes('errorCode=null ') ||
+      !write.line.includes('originWebcontentsId=null ') || !(indexedAt >= started - 1 && indexedAt <= write.at + 1)) return false;
+  return preview || (generated.length === 1 && generated[0].instance === write.instance &&
+    started >= generated[0].at - 1 && started - generated[0].at <= 100);
 }
 
 export function manuallyNamed(codexDir, sessionId) {
@@ -93,12 +93,12 @@ export function manuallyNamed(codexDir, sessionId) {
   }
 }
 
-export function desktopTitleSource(codexDir, sessionId, indexedAt) {
+export function desktopTitleSource(codexDir, sessionId, indexedAt, { preview = false } = {}) {
   const manual = manuallyNamed(codexDir, sessionId);
   if (manual === null) return 'unknown';
   if (manual) return 'manual';
   try {
-    if (desktopLogRoots().some(root => matchesGeneration(root, sessionId, indexedAt))) return 'automatic';
+    if (desktopLogRoots().some(root => matchesDesktopWrite(root, sessionId, indexedAt, preview))) return 'automatic';
   } catch { return 'unknown'; }
   return 'unknown';
 }

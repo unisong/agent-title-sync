@@ -40,7 +40,12 @@ import {
 import { generatedTitleFields, summarizeTitleAndState, titleRuleId } from './llm.mjs';
 import { getAdapter } from './adapters/index.mjs';
 import { cleanAntigravityPrompt } from './adapters/antigravity.mjs';
-import { canRetitle, hasGeneratedTitle, looksLikeManualTitle, promptHash, resolvePolicy } from './title-policy.mjs';
+import {
+  canRetitle, canUpdateTitle, hasGeneratedTitle, looksLikeManualTitle, promptHash, resolvePolicy, unchangedManagedTitle,
+} from './title-policy.mjs';
+import {
+  claimPendingTitle, deferTitleCheck, delayFailedRetry, failedFirstTitle, pendingFirstTitle, retryKey, retryTitleUnchanged, titleRecoveryState,
+} from './title-recovery.mjs';
 import { confirmedDesktopStop, readLifecycle } from './adapters/codex-rollout.mjs';
 import { ATTENTION_TYPES, PROGRESS_INTERVAL, attentionReason, currentActivity, describeSession, stageFields } from './progress.mjs';
 import { planReconciliation } from './reconcile.mjs';
@@ -226,6 +231,7 @@ function historyFor(record, live, source, learn = false) {
 }
 
 function saveWrittenTitle(agent, sessionId, title, coreTitle, locked, patch, expectedEventId, history) {
+  const verifying = patch.lockSource === 'pending' || (agent === 'codex' && patch.lockSource === 'unknown');
   return upsertSessionRecord(agent, sessionId, {
     ...patch,
     ...(history?.variant ? { variant: history.variant } : {}),
@@ -234,7 +240,7 @@ function saveWrittenTitle(agent, sessionId, title, coreTitle, locked, patch, exp
     lastWrittenTitle: title,
     locked,
     ...(!locked ? { lockSource: undefined, deferredInput: undefined } : {}),
-    ...(locked || patch.titles ? { nativeTitlePending: undefined, desktopPreviewPending: undefined,
+    ...((locked && !verifying) || patch.titles || patch.manualAt ? { nativeTitlePending: undefined, desktopPreviewPending: undefined,
       lastHookModelError: '', failedTitleTurn: undefined, pendingTitleRetry: undefined } : {}),
     ...(!patch.progress ? { progress: undefined, lastProgressAt: undefined } : {}),
     ...(history ? { promptFallback: history.beforePrompt && history.promptCore === coreTitle || undefined } : {}),
@@ -268,7 +274,7 @@ async function publishStatus(job, cfg, proposedCore, status, extra = {}) {
   if ((variant && variant !== live.variant) || (latest.variant && latest.variant !== live.variant)) return { skipped: true };
   if (job.eventId && latest.eventId !== job.eventId) return { skipped: true };
   if (latest.desktopPreviewPending && !live.desktopPreview && !live.nativeTitle && extra.llmTitledTurn) return { skipped: true };
-  if (!cfg.enabled || !cfg.agents[agent]?.enabled || latest.fullyLocked || live.internal || cfg.protectionMode === 'manual') return { skipped: true };
+  if (!cfg.enabled || !cfg.agents[agent]?.enabled || latest.fullyLocked || live.internal || live.archived || cfg.protectionMode === 'manual') return { skipped: true };
   const policyLive = initialAntigravityTitleContext(latest, live, job);
   const protection = resolvePolicy(latest, policyLive, cfg, latest.firstPromptPending || job.checkFirstTitle);
   const preserve = protection.locked || cfg.protectionMode === 'status-only' || cfg.agents[agent].autoRename === false;
@@ -283,7 +289,7 @@ async function publishStatus(job, cfg, proposedCore, status, extra = {}) {
   if (!title) return { skipped: true };
   const result = live.rawTitle === title && !live.needsSync ? { ok: true } : await adapter.writeTitle(sessionId, title, {
     ...job, variant: live.variant, expectedTitle: live.rawTitle, expectedNativeAt: live.indexedAt,
-    expectedPreviewAt: live.previewAt, lifecycle: true,
+    expectedPreviewAt: live.previewAt, lifecycle: true, guardManual: !preserve && !latest.manualAt && live.titleSource !== 'manual',
   });
   if (job.eventId && getSessionRecord(agent, sessionId)?.eventId !== job.eventId) return { skipped: true };
   const history = historyFor(latest, live, extra.titles && !preserve ? 'model' : latest.lastWrittenCore ? 'status' : 'fallback');
@@ -326,6 +332,8 @@ async function checkFirstCodexTitle(job) {
 }
 
 function spawnAsyncWorker(payloadObj) {
+  const failed = error => appendEventLog({ agent: payloadObj.agent, sessionId: payloadObj.sessionId, event: payloadObj.event,
+    action: 'spawn-worker', ok: false, error: error.message });
   try {
     const shim = ensureRunnerShim();
     const encoded = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64');
@@ -335,10 +343,11 @@ function spawnAsyncWorker(payloadObj) {
       stdio: 'ignore',
       env: { ...process.env },
     });
+    child.once('error', failed);
     child.unref();
     return true;
   } catch (err) {
-    appendEventLog({ level: 'error', stage: 'spawn-worker', error: String(err?.message || err) });
+    failed(err);
     return false;
   }
 }
@@ -454,7 +463,7 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
       (agent === 'antigravity' && info.event === 'start' && firstAntigravityInvocation)) {
     try {
       const stored = await readLiveTitle(getAdapter(agent), info.sessionId, { ...info, immediate: true });
-      if (stored.internal) return hookSuccessOutput(agent, rawEvent);
+      if (stored.internal || stored.archived) return hookSuccessOutput(agent, rawEvent);
       live = stored;
       if (!stored.rawTitle && info.currentTitle) {
         live = agent === 'antigravity' ? { ...stored, rawTitle: info.currentTitle, titleSource: 'unknown' } : { rawTitle: info.currentTitle };
@@ -481,7 +490,8 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   const starting = info.event === 'start';
   const greeting = starting ? (!prev?.turnCount || prev.greeting) && isGreeting(info.prompt) : prev?.greeting;
   const recheckDesktop = agent === 'codex' && locked && !greeting && canUpdateTitle(cfg, agent) &&
-    ((!prev && starting && lockSource === 'unknown' && live.createdAt > Date.now() - 120000) ||
+    ((!prev && (starting || info.event === 'stop') && lockSource === 'unknown' &&
+      (live.needsSync || live.createdAt > Date.now() - 120000)) ||
       (lockSource === 'pending' && prev?.coreTitle === coreTitle && !prev.lastWrittenTitle));
   const firstTask = starting && prev?.greeting && !greeting;
   const preserve = locked || agentCfg.autoRename === false || cfg.protectionMode === 'status-only';
@@ -520,6 +530,8 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   const eventId = randomUUID();
   const desktopSync = agent === 'codex' && agentCfg.desktopSync === true && agentCfg.statusPrefix !== false && cfg.prefixStyle !== 'off' &&
     rawEvent === 'UserPromptSubmit' && getAdapter(agent).isDesktopThread?.(info.sessionId, info.transcriptPath);
+  const verifySource = recovered || recheckDesktop || (agent === 'codex' && lockSource === 'unknown' && prev?.pendingTitleRetry) ||
+    (agent === 'antigravity' && prev?.deferredInput && prev.deferredInput.core === knownCore);
   const updatedRec = upsertSessionRecord(agent, info.sessionId, {
     eventId,
     batchId: undefined,
@@ -528,6 +540,7 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     turnId: info.turnId || (starting ? undefined : prev?.turnId),
     lastHookEvent: info.event,
     lastHookAt: Date.now(),
+    pendingTitleRetry: pendingFirstTitle(prev, cfg, { turnCount, event: info.event, greeting, locked, verifySource }),
     ...(agent === 'codex' ? { lastWriteError: '', lastHookWriteAt: undefined,
       desktopPreviewPending: live.desktopPreview || undefined } : {}),
     progress: undefined, lastProgressAt: undefined,
@@ -585,7 +598,7 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   }
   if (refine || !immediateTitle || job.checkFirstTitle) schedule(job);
 
-  if (desktopSync && immediateTitle) return desktopHookOutput(info.sessionId, eventId);
+  if (desktopSync && (immediateTitle || (refine && live.desktopPreview && canRename))) return desktopHookOutput(info.sessionId, eventId);
   return hookSuccessOutput(agent, rawEvent, immediateTitle);
 }
 
@@ -607,42 +620,20 @@ function transientTitleFailure(result) {
   return !result.primaryError && (result.source === 'fallback-error' || /^HTTP (?:408|429|5\d\d)$/.test(result.error));
 }
 
-function retryKey(cfg) {
-  return promptHash(JSON.stringify([cfg.llm.baseUrl, titleRuleId(cfg)]));
-}
-
-async function retryPendingTitle() {
-  const config = loadConfig();
-  const now = Date.now();
-  const since = now - 24 * 60 * 60 * 1000;
-  const pending = Object.values(loadState().sessions).filter(record =>
-    record.pendingTitleRetry?.after <= now && record.pendingTitleRetry.attempts < 3 &&
-    record.lastHookModelError && !hasGeneratedTitle(record) && record.eventId &&
-    record.lastHookEvent === 'stop' && record.lastHookAt >= since && record.lastWriteAt >= record.lastHookAt &&
-    !record.manualAt && !record.batchId && unchangedManagedTitle(record, record.lastWrittenTitle));
-  for (const record of pending.sort((first, second) => second.lastHookAt - first.lastHookAt)) {
-    const { agent, sessionId, variant, eventId, pendingTitleRetry: retry } = record;
-    const cfg = forAgent(config, agent);
-    if (!canUpdateTitle(cfg, agent) || retryKey(cfg) !== retry.key) continue;
-    try {
-      const delayMinutes = retry.attempts === 0 ? 5 : 60;
-      const claimed = upsertSessionRecord(agent, sessionId, {
-        pendingTitleRetry: { key: retry.key, attempts: retry.attempts + 1, after: now + delayMinutes * 60000 },
-      }, eventId, { guard: latest => latest.pendingTitleRetry?.after === retry.after });
-      if (!claimed) return;
-      const result = await regenerateSingleSession(agent, sessionId, { variant, retryEventId: eventId });
-      if (result.ok) return;
+export async function retryPendingTitle(options) {
+  const claimed = claimPendingTitle(loadConfig(), options);
+  if (!claimed) return;
+  const { agent, sessionId, variant, eventId } = claimed;
+  try {
+    const result = await regenerateSingleSession(agent, sessionId, { variant, retryEventId: eventId, completion: claimed.completion });
+    if (!result.ok && delayFailedRetry(claimed)) {
       appendEventLog({ agent, sessionId, event: 'retry', action: 'deferred', ok: false, error: result.error });
-    } catch (error) {
-      appendEventLog({ agent, sessionId, event: 'retry', action: 'deferred', ok: false, error: error.message });
     }
-    return;
+    return result;
+  } catch (error) {
+    delayFailedRetry(claimed);
+    appendEventLog({ agent, sessionId, event: 'retry', action: 'deferred', ok: false, error: error.message });
   }
-}
-
-function retryTitleUnchanged(record, live) {
-  return !live.offline && !live.internal && !live.archived && !live.needsSync && live.runState !== 'RUN_STATE_RUNNING' &&
-    unchangedManagedTitle(record, live.rawTitle) && (!live.cwd || !record.cwd || projectKey(live.cwd) === projectKey(record.cwd));
 }
 
 async function readWorkerContext(adapter, job, rec) {
@@ -737,10 +728,11 @@ async function processWorker(job) {
 
   if (!ctx || (job.eventId && getSessionRecord(job.agent, job.sessionId)?.eventId !== job.eventId)) return;
   if (ctx.offline) throw new Error('Cannot verify current session title while offline');
-  if (ctx.internal || (rec.variant && rec.variant !== ctx.variant) || (job.variant && job.variant !== ctx.variant)) return;
+  if (ctx.internal || ctx.archived || (rec.variant && rec.variant !== ctx.variant) || (job.variant && job.variant !== ctx.variant)) return;
   if (job.recheckDesktop && rec.lockSource === 'pending' && ctx.titleSource !== 'automatic') {
     const source = ctx.titleSource === 'manual' ? 'manual' : ctx.rawTitle !== rec.coreTitle ? 'external' : ctx.needsSync ? 'pending' : 'unknown';
-    rec = upsertSessionRecord(job.agent, job.sessionId, { lockSource: source }, job.eventId);
+    rec = upsertSessionRecord(job.agent, job.sessionId, { lockSource: source,
+      ...(['manual', 'external'].includes(source) ? { pendingTitleRetry: undefined } : {}) }, job.eventId);
     if (!rec) return;
     if (ctx.needsSync) {
       appendEventLog({ agent: job.agent, sessionId: job.sessionId, event: job.event, action: 'deferred', reason: 'index-pending' });
@@ -786,7 +778,7 @@ async function processWorker(job) {
   }
 
   const assistantMessage = job.assistantMessage || ctx.assistantMessage || '';
-  const allowTitle = !locked && !rec.greeting && agentCfg.autoRename !== false && cfg.protectionMode !== 'status-only' &&
+  const allowTitle = !locked && !rec.greeting && !ctx.retryBlocked && canUpdateTitle(cfg, job.agent) &&
     (job.event === 'start' || job.event === 'stop') && (recovered || (job.canRename ?? canRetitle(rec, cfg, job.event)));
   const request = {
     userMessages: ctx.userMessages,
@@ -820,26 +812,31 @@ async function processWorker(job) {
   const detail = job.desktopStop?.statusDetail ?? statusDetail(finalStatus, assistantMessage);
   const display = llmRes.source === 'llm' && !llmRes.keepTitle ? generatedDisplay(llmRes.titles, active, job.agent, detail, ctx.cwd || rec.cwd) : {};
   const candidate = display.coreTitle;
-  const accepted = allowTitle && llmRes.source === 'llm' && (llmRes.keepTitle || candidate) && active.llm.enabled && active.agents[job.agent].autoRename &&
-    active.protectionMode !== 'status-only' && titleRuleId(cfg) === titleRuleId(active);
+  const accepted = allowTitle && llmRes.source === 'llm' && (llmRes.keepTitle || candidate) &&
+    canUpdateTitle(active, job.agent) && retryKey(cfg) === retryKey(active);
   const error = llmRes.error || display.error;
   const modelState = allowTitle ? { lastHookModelError: error || '', failedTitleTurn: error ? rec.turnCount : undefined } : {};
-  if (ctx.desktopPreview && allowTitle && !accepted && error) {
+  const missingTitle = error && allowTitle && !hasGeneratedTitle(rec) && canUpdateTitle(active, job.agent);
+  if (missingTitle && !rec.manualAt && ['fallback-http', 'fallback-error', 'fallback-invalid', 'fallback-empty'].includes(llmRes.source)) {
+    modelState.pendingTitleRetry = failedFirstTitle(rec, cfg);
+  }
+  const prompt = missingTitle && ctx.userMessages?.find(message => !isGreeting(message));
+  const temporary = ctx.desktopPreview && prompt && provisionalKeywordTitle('', prompt, active, job.agent, detail, ctx.cwd || rec.cwd);
+  if (ctx.desktopPreview && allowTitle && !accepted && error && !temporary) {
     const saved = upsertSessionRecord(job.agent, job.sessionId, modelState, job.eventId);
     if (saved) appendEventLog({ agent: job.agent, sessionId: job.sessionId, event: job.event, action: llmRes.source,
-      model: llmRes.model, latencyMs: llmRes.latencyMs, ok: false, error });
+      model: llmRes.model, primaryError: llmRes.primaryError, latencyMs: llmRes.latencyMs, ok: false, error });
     return;
   }
   let finalCore = accepted && candidate ? candidate
     : baseCore || job.coreTitle || (llmRes.source.startsWith('fallback') ? llmRes.title : '');
-  if (error && allowTitle && !hasGeneratedTitle(rec) && canUpdateTitle(active, job.agent)) {
+  if (temporary) {
+    modelState.desktopPreviewPending = undefined;
+    finalCore = temporary;
+  } else if (missingTitle) {
     const native = rec.initialTitleValidated || ctx.nativeTitle ? parseTitlePrefix(ctx.rawTitle, active).coreTitle : '';
     const seed = native || finalCore;
-    const prompt = ctx.userMessages?.find(message => !isGreeting(message));
     finalCore = provisionalKeywordTitle(seed, prompt, active, job.agent, detail, ctx.cwd || rec.cwd) || seed;
-    if (['fallback-http', 'fallback-error', 'fallback-invalid'].includes(llmRes.source)) {
-      modelState.pendingTitleRetry = { key: retryKey(cfg), attempts: 0, after: 0 };
-    }
   }
 
   const wr = await publishStatus(job, active, finalCore, finalStatus, {
@@ -908,6 +905,8 @@ async function collectSessions({ agent = 'all', status = 'all', query = '', limi
           const protection = resolvePolicy(rec, { ...item, rawTitle: item.title }, cfg);
           const own = isWrittenTitle(rec, item.title, item.titleSource);
           const protectionSource = protection.lockSource;
+          const checkSource = ['pending', 'unknown'].includes(protectionSource);
+          const recovery = !item.offline && (!protection.locked || checkSource) ? titleRecoveryState(rec, cfg, now) : undefined;
           const statusFromTitle = protection.locked ? '' : parsed.status || item.status;
           const effectiveStatus = item.runState === 'RUN_STATE_RUNNING' ? 'running'
             : (own ? rec?.status : statusFromTitle || rec?.status) || 'untagged';
@@ -928,11 +927,12 @@ async function collectSessions({ agent = 'all', status = 'all', query = '', limi
             fullyLocked: !!rec?.fullyLocked,
             lastWriteError: rec?.lastWriteError || undefined,
             lastHookModelError: !protection.locked && canUpdateTitle(cfg, ag) ? rec?.lastHookModelError || undefined : undefined,
+            titleRecovery: recovery === 'verify' && !checkSource ? 'pending' : recovery,
             lockReason: rec?.fullyLocked ? '完全锁定' : protectionSource === 'explicit' ? '正文已锁定'
               : protectionSource === 'manual' ? '手动命名' : protectionSource === 'external' ? '外部改名'
                 : protectionSource === 'pending' ? '正在核实来源' : protection.locked ? '标题来源未知' : '',
             needsRetitle: !item.internal && !protection.locked && !rec?.greeting &&
-              (Boolean(rec?.lastHookModelError && !hasGeneratedTitle(rec) && canUpdateTitle(cfg, ag)) ||
+              (Boolean((item.desktopPreview || rec?.lastHookModelError || recovery) && !hasGeneratedTitle(rec) && canUpdateTitle(cfg, ag)) ||
                 needsRetitle(core, cfg.llm.language, titleBudget(cfg, ag, rec?.statusDetail || effectiveStatus).chars)),
           };
           let recent = clientActivity;
@@ -1197,6 +1197,7 @@ export async function lockSession(agent, sessionId, locked, fullyLocked = false,
   const next = upsertSessionRecord(agent, sessionId, {
     locked: Boolean(locked), fullyLocked: Boolean(locked && fullyLocked), coreTitle, unlockedCore: locked ? undefined : coreTitle,
     lockSource: locked ? 'explicit' : undefined, nativeTitlePending: undefined, desktopPreviewPending: undefined, deferredInput: undefined,
+    pendingTitleRetry: undefined, failedTitleTurn: undefined, lastHookModelError: '',
     ...clearedInitialTitle,
     manualAt: Date.now(), desktopTurn: undefined, desktopTitles: undefined, desktopRunningTitles: undefined, variant: live.variant,
     ...(locked ? {} : { greeting: false, llmTitledTurn: 0 }),
@@ -1212,27 +1213,34 @@ export function matchesGeneratedTitle(item, cfg) {
   return !display.error && display.coreTitle === item.coreTitle && display.newTitle === item.newTitle;
 }
 
-export async function regenerateSingleSession(agent, sessionId, { apply = true, variant, retryEventId } = {}) {
+export async function regenerateSingleSession(agent, sessionId, { apply = true, variant, retryEventId, completion } = {}) {
   const cfg = forAgent(loadConfig(), agent);
   const adapter = getAdapter(agent);
   const rec = getSessionRecord(agent, sessionId) || {};
-  if (retryEventId && (rec.eventId !== retryEventId || !canUpdateTitle(cfg, agent) || retryKey(cfg) !== rec.pendingTitleRetry?.key)) {
+  if (retryEventId && (rec.eventId !== retryEventId || !canUpdateTitle(cfg, agent) ||
+      (agent === 'codex' && !cfg.agents.codex.reconcile) || retryKey(cfg) !== rec.pendingTitleRetry?.key)) {
     return { ok: false, skipped: true, error: '会话或模型配置已变化' };
   }
   if (rec.variant && variant && rec.variant !== variant) return { ok: false, error: '会话来源不匹配，请刷新后重试' };
-  const ctx = await adapter.readContext(sessionId, { transcriptPath: rec.transcriptPath, variant: variant ?? rec.variant,
-    verifyDesktop: agent === 'codex', automaticRetry: Boolean(retryEventId) });
-  if (retryEventId && (!retryTitleUnchanged(rec, ctx) || getSessionRecord(agent, sessionId)?.eventId !== retryEventId)) {
-    if (!ctx.offline && ctx.rawTitle && ctx.rawTitle !== rec.lastWrittenTitle) {
-      upsertSessionRecord(agent, sessionId, { pendingTitleRetry: undefined }, retryEventId);
-    }
+  let ctx;
+  try {
+    ctx = await adapter.readContext(sessionId, { transcriptPath: rec.transcriptPath, variant: variant ?? rec.variant,
+      verifyDesktop: agent === 'codex', automaticRetry: Boolean(retryEventId), expectedTurnId: completion?.turnId || rec.turnId });
+  } catch (error) {
+    if (retryEventId) deferTitleCheck(rec);
+    throw error;
+  }
+  if (retryEventId && (!retryTitleUnchanged(rec, ctx, cfg) || getSessionRecord(agent, sessionId)?.eventId !== retryEventId)) {
+    const edited = !ctx.offline && !ctx.needsSync && rec.lastWrittenTitle && ctx.rawTitle !== rec.lastWrittenTitle;
+    deferTitleCheck(rec, edited || ctx.archived || ctx.internal || (agent === 'codex' && ctx.titleSource === 'manual'));
     return { ok: false, skipped: true, error: '标题或会话状态已变化' };
   }
   if (ctx.offline || ctx.internal || (variant && variant !== ctx.variant) || (rec.variant && rec.variant !== ctx.variant) ||
       rec.fullyLocked || resolvePolicy(rec, ctx, cfg).locked) {
     return { ok: false, skipped: true, error: ctx.offline ? '客户端离线' : '此标题已受保护，请先解锁' };
   }
-  if (cfg.titleStyle === 'keywords' && !ctx.userMessages?.some(message => String(message || '').trim())) {
+  if ((retryEventId || cfg.titleStyle === 'keywords') && !ctx.userMessages?.some(message => String(message || '').trim())) {
+    if (retryEventId) deferTitleCheck(rec);
     return { ok: false, skipped: true, error: '没有可供生成摘要的对话，已保留原名' };
   }
   const existing = parseTitlePrefix(ctx.rawTitle, cfg);
@@ -1241,7 +1249,7 @@ export async function regenerateSingleSession(agent, sessionId, { apply = true, 
       userMessages: ctx.userMessages,
       assistantMessage: ctx.assistantMessage,
       currentTitle: modelCurrentTitle(rec, existing.coreTitle),
-      titleBudget: titleBudget(cfg, agent, rec.statusDetail || rec.status || existing.status || 'done'),
+      titleBudget: titleBudget(cfg, agent, completion?.detail || rec.statusDetail || rec.status || existing.status || 'done'),
       forceRetitle: true,
       eventHint: 'stop',
     },
@@ -1251,8 +1259,8 @@ export async function regenerateSingleSession(agent, sessionId, { apply = true, 
     if (retryEventId) upsertSessionRecord(agent, sessionId, { lastHookModelError: llmRes.error }, retryEventId);
     return { ok: false, skipped: true, error: llmRes.error };
   }
-  const status = rec.status || existing.status || llmRes.state || 'done';
-  const detail = rec.statusDetail || status;
+  const status = completion?.status || rec.status || existing.status || llmRes.state || 'done';
+  const detail = completion?.detail || rec.statusDetail || status;
   const cwd = ctx.cwd || rec.cwd || '';
   const { newTitle: finalTitle, coreTitle, error, aliasOriginal } = generatedDisplay(llmRes.titles, cfg, agent, detail, cwd);
   if (error) return { ok: false, skipped: true, error };
@@ -1261,7 +1269,10 @@ export async function regenerateSingleSession(agent, sessionId, { apply = true, 
     status, statusDetail: detail, source: llmRes.source, model: llmRes.model, coreTitle, cwd, aliasOriginal,
     primaryError: llmRes.primaryError,
     variant: ctx.variant, transcriptPath: ctx.transcriptPath || rec.transcriptPath || '', eventId: rec.eventId,
+    ...(ctx.dshSeq !== undefined ? { dshSeq: ctx.dshSeq } : {}),
     ...(ctx.desktopPreview ? { previewAt: ctx.previewAt } : {}),
+    ...(retryEventId ? { expectedTurnId: completion?.turnId || rec.turnId, retryAfter: rec.pendingTitleRetry.after,
+      completedAt: completion?.at } : {}),
     ...(ctx.nativeTitle ? { indexedAt: ctx.indexedAt } : {}),
     ...generatedTitleFields(llmRes, cfg),
   };
@@ -1273,11 +1284,15 @@ export async function applyRegeneratedTitle(candidate, automaticRetryKey) {
     coreTitle, cwd, aliasOriginal, variant, transcriptPath, eventId, titles, titleRule, titleStyle, titleLanguage } = candidate;
   const adapter = getAdapter(agent);
   const live = await readLiveTitle(adapter, sessionId, { variant, transcriptPath, verifyDesktop: agent === 'codex',
-    automaticRetry: Boolean(automaticRetryKey) });
+    automaticRetry: Boolean(automaticRetryKey), expectedTurnId: candidate.expectedTurnId });
   const latest = getSessionRecord(agent, sessionId);
   const active = forAgent(loadConfig(), agent);
-  if (automaticRetryKey && (!canUpdateTitle(active, agent) || retryKey(active) !== automaticRetryKey ||
-      latest?.pendingTitleRetry?.key !== automaticRetryKey || !retryTitleUnchanged(latest, live))) {
+  if (automaticRetryKey && (!canUpdateTitle(active, agent) || (agent === 'codex' && !active.agents.codex.reconcile) || retryKey(active) !== automaticRetryKey ||
+      latest?.pendingTitleRetry?.key !== automaticRetryKey || latest.pendingTitleRetry.after !== candidate.retryAfter ||
+      !retryTitleUnchanged(latest, live, active))) {
+    if (latest?.eventId === eventId && latest?.pendingTitleRetry?.after === candidate.retryAfter &&
+        (live.archived || live.internal || (agent === 'codex' && live.titleSource === 'manual') ||
+          (!live.needsSync && live.rawTitle !== oldTitle))) deferTitleCheck(latest, true);
     return { ok: false, skipped: true, error: '自动补算期间会话或模型配置已变化' };
   }
   if (source === 'llm' && !matchesGeneratedTitle({ ...candidate, cwd: live.cwd || cwd }, active)) {
@@ -1288,7 +1303,9 @@ export async function applyRegeneratedTitle(candidate, automaticRetryKey) {
     return { ok: false, skipped: true, error: '生成期间标题或会话状态已改变，已保留当前标题' };
   }
   const wr = await adapter.writeTitle(sessionId, finalTitle, { ...live, variant, transcriptPath, expectedTitle: live.rawTitle,
-    automaticRetry: Boolean(automaticRetryKey),
+    source, eventId: eventId ?? null, dshSeq: candidate.dshSeq ?? live.dshSeq,
+    automaticRetry: Boolean(automaticRetryKey), expectedTurnId: candidate.expectedTurnId,
+    guardManual: !latest?.manualAt && live.titleSource !== 'manual',
     expectedPreviewAt: live.previewAt, expectedNativeAt: live.indexedAt });
   if (wr.ok) {
     const saved = saveWrittenTitle(agent, sessionId, finalTitle, coreTitle, false, {
@@ -1296,7 +1313,10 @@ export async function applyRegeneratedTitle(candidate, automaticRetryKey) {
       ...clearedInitialTitle,
       status, statusDetail, titles, titleRule, titleStyle, titleLanguage,
       ...(latest?.desktopTurn && latest.status === 'running' && status === 'running' ? desktopState(latest, coreTitle, active) : {}),
-      ...(automaticRetryKey ? {} : { manualAt: Date.now() }), greeting: false, desktopPreviewPending: undefined, lastHookModelError: '',
+      ...(automaticRetryKey ? { lastHookWriteAt: Date.now(), firstStopDone: true, attentionReason: attentionReason(statusDetail) } : { manualAt: Date.now() }),
+      ...(automaticRetryKey && candidate.completedAt ? { turnId: candidate.expectedTurnId,
+        lastReconciledAt: candidate.completedAt, lastHookEvent: undefined, lastReconciledEvent: 'stop' } : {}),
+      greeting: false, desktopPreviewPending: undefined, lastHookModelError: '',
       llmTitledTurn: Math.max(1, latest?.turnCount || 1),
       cwd: live.cwd || cwd, aliasOriginal,
       transcriptPath,
@@ -1352,17 +1372,6 @@ function legacyTitleEvidence(sessions) {
     }
   }
   return evidence;
-}
-
-function canUpdateTitle(cfg, agent) {
-  const options = cfg.agents[agent];
-  return cfg.enabled && cfg.llm.enabled && options?.enabled && options.autoRename &&
-    !['manual', 'status-only'].includes(cfg.protectionMode);
-}
-
-function unchangedManagedTitle(record, title) {
-  return title && record?.lastWrittenTitle === title && record.lastWrittenCore && record.coreTitle === record.lastWrittenCore &&
-    !record.locked && !record.fullyLocked && !record.greeting && !record.unlockedCore && record.status !== 'running';
 }
 
 function outdatedTargets(rows, config) {
@@ -1461,6 +1470,7 @@ export async function backfillSessions({
       ...(full ? { full: true, oldTitle: target.title ?? item.oldTitle } : {}),
       ...(ctx?.nativeTitle ? { indexedAt: ctx.indexedAt } : {}),
       ...(ctx?.desktopPreview ? { previewAt: ctx.previewAt } : {}),
+      ...(ctx?.dshSeq !== undefined ? { dshSeq: ctx.dshSeq } : {}),
       transcriptPath: ctx?.transcriptPath ?? target.transcriptPath, variant: target.variant ?? ctx?.variant,
       cwd: ctx?.cwd || target.cwd, titleSource: ctx?.titleSource, promptFallback: ctx?.promptFallback,
     };
@@ -1643,6 +1653,9 @@ export async function getSyncHealth({ includePending = true } = {}) {
   }
   const failure = events.find(entry => entry.ok === false || entry.error);
   const pending = includePending ? await reconcileCodex() : null;
+  const cfg = forAgent(loadConfig(), 'codex');
+  const pendingTitles = records.filter(record => ['pending', 'verify'].includes(titleRecoveryState(record, cfg)) &&
+    record.status !== 'running' && record.lastHookEvent !== 'error').length;
   return { codex: {
     lastHookAt: hook ? new Date(hook).toISOString() : null,
     lastHookWriteAt: recent?.lastHookWriteAt >= hook ? new Date(recent.lastHookWriteAt).toISOString() : null,
@@ -1656,7 +1669,7 @@ export async function getSyncHealth({ includePending = true } = {}) {
     lastWriteAt: written ? new Date(written).toISOString() : events.find(entry => entry.ok && entry.title && entry.sessionId)?.ts ?? null,
     lastModelMs: events.find(entry => entry.latencyMs != null)?.latencyMs ?? null,
     lastErrorAt: failure?.ts ?? null, lastError: failure?.error || (failure ? failure.action : ''),
-    desktop: 'unverified', pending: pending?.processed,
+    desktop: 'unverified', pending: pending?.processed, pendingTitles,
     pendingDone: pending?.items.filter(item => item.statusDetail === 'done').length,
   } };
 }
@@ -1689,7 +1702,7 @@ export async function syncRunningProgress({ now = Date.now() } = {}) {
       if (!title || (title === record.lastWrittenTitle && !record.desktopRunningTitles?.length)) continue;
       const live = await readLiveTitle(adapter, sessionId, record);
       const latest = getSessionRecord(agent, sessionId);
-      if (!latest || live.internal || latest.eventId !== record.eventId || latest.lastWrittenCore !== core ||
+      if (!latest || live.internal || live.archived || latest.eventId !== record.eventId || latest.lastWrittenCore !== core ||
           latest.lastWrittenTitle !== record.lastWrittenTitle || latest.status !== 'running' || latest.fullyLocked ||
           (live.rawTitle !== record.lastWrittenTitle && (live.needsSync || !isRunningEcho(latest, live.rawTitle, live.titleSource))) ||
           (live.rawTitle === title && title === record.lastWrittenTitle)) continue;
@@ -1700,6 +1713,7 @@ export async function syncRunningProgress({ now = Date.now() } = {}) {
       }
       const saved = saveWrittenTitle(agent, sessionId, title, core, latest.locked, {
         status: 'running', statusDetail: 'running', progress, lastProgressAt: now,
+        lockSource: latest.lockSource,
         ...desktopState(latest, core, cfg, progress),
       }, record.eventId ?? null);
       if (saved) updated++;
@@ -1713,13 +1727,20 @@ export async function syncRunningProgress({ now = Date.now() } = {}) {
 export function startReconciliation() {
   const interval = PROGRESS_INTERVAL;
   let pending;
+  let recovery;
   async function check() {
     try {
       const config = loadConfig();
       const reconcile = config.agents.codex.enabled && config.agents.codex.reconcile;
-      if (config.enabled && (reconcile || config.agents.claude.enabled) && claimReconciliation(Date.now(), interval - 1000)) {
-        if (reconcile) await reconcileCodex({ auto: true, apply: true });
-        await syncRunningProgress();
+      if (config.enabled && claimReconciliation(Date.now(), interval - 1000)) {
+        try {
+          if (reconcile) await reconcileCodex({ auto: true, apply: true });
+          if (reconcile || config.agents.claude.enabled) await syncRunningProgress();
+        } finally {
+          if (config.llm.enabled) recovery ??= retryPendingTitle({ background: true })
+            .catch(error => appendEventLog({ event: 'retry', action: 'check', ok: false, error: error.message }))
+            .finally(() => { recovery = undefined; });
+        }
       }
     } catch (error) {
       appendEventLog({ agent: 'codex', event: 'reconcile', action: 'check', ok: false, error: error.message });
@@ -1730,10 +1751,11 @@ export function startReconciliation() {
   }
   const initial = setTimeout(schedule, 2500).unref();
   const timer = setInterval(schedule, interval).unref();
-  return () => {
+  return async () => {
     clearTimeout(initial);
     clearInterval(timer);
-    return pending;
+    await pending;
+    await recovery;
   };
 }
 
@@ -1839,6 +1861,7 @@ export async function applyBackfillPreview(preview, onProgress) {
       }
       const result = live.rawTitle === item.newTitle && !live.needsSync ? { ok: true } :
         await adapter.writeTitle(sessionId, item.newTitle, { ...item, expectedTitle: live.rawTitle,
+          guardManual: !item.styleOnly && !prev?.manualAt && live.titleSource !== 'manual',
           expectedNativeAt: live.indexedAt, expectedPreviewAt: live.previewAt });
       if (!result.ok) {
         Object.assign(item, { ok: !!result.titleChanged, skipped: !!result.titleChanged, error: result.error });
@@ -1849,6 +1872,7 @@ export async function applyBackfillPreview(preview, onProgress) {
       const saved = saveWrittenTitle(agent, sessionId, item.newTitle, item.coreTitle, protection.locked, {
         eventId: batchId, batchId, firstPromptPending: false, status: item.status, statusDetail: item.statusDetail || item.status,
         ...(continuing ? desktopState(prev, item.coreTitle, cfg) : {}),
+        lastReconciledEvent: correction && !item.activeTurn && item.status !== 'error' ? 'stop' : undefined,
         ...(correction ? { lastReconciledAt: item.lifecycleAt, turnId: item.turnId, lastHookEvent: undefined,
           attentionReason: item.attentionReason || attentionReason(item.statusDetail) } : {}),
         lockSource: protection.lockSource,
@@ -1917,7 +1941,7 @@ export async function restoreSnapshot(snapshotPath) {
         const afterPrompt = Boolean(it.promptFallback || previous.promptFallback || it.titleSource === 'prompt' ||
           isPromptPlaceholder(it.agent, it.oldTitle, live) || isPromptPlaceholder(it.agent, previous.coreTitle, live));
         const saved = upsertSessionRecord(it.agent, it.sessionId, {
-          ...previous, eventId: randomUUID(), batchId: undefined, firstPromptPending: false,
+          ...previous, eventId: randomUUID(), batchId: undefined, firstPromptPending: false, pendingTitleRetry: undefined,
           variant: live.variant, promptFallback: afterPrompt || undefined,
           desktopTurn: undefined, desktopTitles: undefined, desktopPrefixes: undefined, desktopRunningTitles: undefined,
           manualAt: Date.now(), lastWriteAt: Date.now(),

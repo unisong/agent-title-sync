@@ -120,7 +120,8 @@ export const settingsForm = `
               <div id="desktopOption" hidden>
                 <label class="check"><input id="desktopSync" type="checkbox">提示助手同步 Codex 桌面侧栏</label>
                 <p class="note">需要当前会话提供 codex_app.set_thread_title 工具并实际调用；此选项不能直接刷新客户端界面。</p>
-                <label class="check"><input id="reconcile" type="checkbox">运行时补齐已记录的遗漏状态</label>
+                <label class="check"><input id="reconcile" type="checkbox">后台补齐进度和遗漏的首次摘要</label>
+                <p class="note">核实来源后才会补算，最多重试 3 次，可能产生模型费用。</p>
               </div>
             </div>
             <div class="form-row"><label for="cfgTitleStyle">命名方式</label><select id="cfgTitleStyle"></select></div>

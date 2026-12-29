@@ -74,7 +74,7 @@
 
 在「设置 → 调整标题与进度」选择「进度详略」。阶段来自实际执行记录，如 `🧪 测试中`。详细模式仅在计划明确时附加已完成步数和总数，如 `🧪 测试中 2/5`。没有对应记录时退回阶段或基础状态。
 
-- Codex 和 Claude Code 需要运行新版 Web 管理台或 MCP 服务，约每 20 秒检查一次侧栏进度。Codex 还需启用「自动补齐已记录的遗漏状态」。
+- Codex 和 Claude Code 需要运行新版 Web 管理台或 MCP 服务，约每 20 秒检查一次侧栏进度。Codex 还需启用「后台补齐进度和遗漏的首次摘要」。
 - DeepSeek Harness 由原生插件根据事件更新。其他客户端继续使用基础状态。
 - 「疑似停滞」只提醒你核查任务，既不会终止进程，也不会改名。必须有本轮执行记录且超过设定时间没有活动。缺少证据、工具仍在执行或明确等待回复时，不报停滞。
 
@@ -104,9 +104,9 @@
 
 - **进度可放在标题前或后**。默认用 `⏳` 进行中、`⏸️` 等回复、`🔐` 待授权、`📋` 待验收、`✅` 已完成、`❌` 异常、`⏹️` 已中断、`⚪` 未知。实际可识别的状态取决于客户端事件和回复内容。
 - **标题和进度分别更新**。摘要模型参考开篇诉求、中间轮次抽样和最新输入。对临时追问，模型可返回 `keepTitle` 保留原主线。默认在第 1、3 轮尝试生成标题，开场寒暄会推迟到首个实际任务。
-- **首次摘要失败后自动补算**。继续对话时可超出设定轮次重试。其他会话的自动命名钩子成功后，也会尝试补算最近 24 小时内一条已结束、仍由工具管理的失败标题。每条最多补算 3 次，前两次失败后分别间隔至少 5 分钟和 1 小时。补算会调用已配置的模型，可能产生费用。写入前再次核对现名、锁定和会话状态。
+- **首次摘要自动补算**。钩子在派发首次命名任务前保存待办。MCP 或 Web 管理台运行期间会定期检查，其他会话成功命名也会触发检查。每次最多补算一条最近 24 小时内、已结束且来源可核实的待办。每条最多后台生成 3 次，前两次失败后分别间隔至少 5 分钟和 1 小时。补算会调用配置的模型，可能产生费用。继续对话时仍可超出设定轮次重试。DSH 常驻插件在后续对话事件中重试。
 - **手动改名保护**。默认开启严格保护。工具写入前会核对现名和上次写入记录，保留外部改名或来源不明的正文。客户端没有提供来源时，也可能保护其自动生成的名称。
-- **零第三方依赖、跨平台运行**：纯 Node.js（`>= 22.15`）标准库构建（内置 `node:sqlite` + 原生 `zlib.zstd` + `fetch` + `http`），支持 **Windows / macOS / Linux**，无需编译 C++ 扩展。
+- **跨平台运行**。核心只需 Node.js（`>= 22.15`），支持 **Windows / macOS / Linux**，不需要在本项目安装 npm 依赖。离线写入 DSH v4 历史标题时使用本机 DSH CLI 自带的存储接口。
 - **按标记安装钩子**。安装器管理 `agent-title-sync` 条目，保留其他钩子，已有配置的备份位于 `~/.agent-title-sync/backups/`。
 - **历史会话批量修复**。预览后选择要写入的会话，写入前保存标题快照，撤销时跳过后来有改动的会话。
 - **多语言标题可切换**：支持 `zh-CN`（默认简体中文）、`ja`（日本語）、`ko`（한국어）、`en`（English）。
@@ -127,7 +127,7 @@
 | **OpenCode**（TUI / Desktop） | `~/.config/opencode/plugins/agent-title-sync.mjs` 原生插件 | `session.status` / `session.idle` / `session.error` / `permission.asked` | 更新 `~/.local/share/opencode/opencode.db` `session.title` | 切会话或刷新列表即同步 |
 | **Cursor**（Cursor Agent IDE） | `~/.cursor/hooks.json` Hooks | `beforeSubmitPrompt` / `stop` | 写入本地 sidecar 索引并同步至统一 Web 看板 & MCP（不阻塞提示词） | 在统一看板与 MCP 实时追踪状态与中文摘要 |
 | **Gemini CLI**（`@google/gemini-cli`） | `~/.gemini/settings.json` Hooks | `BeforeAgent` / `AfterAgent` | 更新 `~/.gemini/tmp/*/chats/session-*.json` `title` / `summary` | 符合严格纯 JSON stdout 契约，零干扰 |
-| **DeepSeek Harness (DSH)**（Desktop / Web / Headless） | 原生 Cordis 插件 (`cordis.patch.yml`) | `session/event` (`user/message`, `turn/end`) | 活跃会话调用 `ctx.sessionTitle.rename()`；历史冷会话追加多帧 Zstd `session/title` | **进程内实时热更新**，自动 `source: user` 防覆盖 |
+| **DeepSeek Harness (DSH)**（Desktop / Web / Headless） | 原生 Cordis 插件 (`cordis.patch.yml`) | `session/event` (`user/message`, `turn/end`) | 实时改名用 `ctx.sessionTitle.rename()`，历史 v4 用 DSH 独占写入句柄 | 实时同步，跳过委派子任务，受占用的会话不在外部写入 |
 | **WorkBuddy / CodeBuddy**（含 WorkBuddy AI） | `~/.workbuddy` / `~/.workbuddy-ai` / `~/.codebuddy` `settings.json` Hooks | `UserPromptSubmit` / `PermissionRequest` / `Stop` | 更新 `workbuddy.db` / `codebuddy.db` `sessions(title, custom_title)` | 自动过滤 `<system-reminder>`，切列表刷新 |
 
 ### B. 通用兼容与可扩展生态（MCP / 自定义 Hook / 30 行适配器扩展）
@@ -209,10 +209,10 @@ Windows 桌面版自带的 CLI 若在欢迎页闪退并提示 `no complete local
 
 Codex 的钩子会在发送消息和结束对话轮次时按需启动。关闭 Web 管理台后，自动命名仍可运行。使用本地模型网关时，请保持网关可用。仅配置主模型时，首轮摘要遇到网络中断、超时或 HTTP 408、429、5xx，后台任务会核对当前会话、标题和设置，再重试一次。重试的超时上限为原设置的两倍，最长 60 秒。
 
-Windows 版 Codex Desktop 有时会在首轮写入自己的标题。工具核对首问预览（包括会话链接显示文字、短首句和截断回显）、标题索引、桌面端生成与改名日志、手动命名标记。已有进度标记不会让可核实的原生标题永久锁定。明确锁定、人工改名、历史中出现其他正文或证据不足时仍保护原名；「标题来源未知」不代表用户手动命名。
+Windows 版 Codex Desktop 有时会在首轮写入自己的标题。工具还原网址转义、链接文字和连续空白，再按桌面端 60 字预览规则精确核对首问、首次写入时间及后续变动。原生摘要另查桌面端生成和写入日志。「标题来源未知」表示工具暂时无法核实自动命名，期间保留正文。明确锁定、手动命名标记和无法解释的改名优先受保护。详见[自动标题可靠性审查与重构方案](./TITLE_RELIABILITY.md)。
 
 1. 打开「诊断 → Codex 同步诊断」，或查看 `status --test-llm` 返回的 `syncHealth.codex`。对比最近钩子时间和写入时间，查看模型耗时、最近错误和待补数量。钩子已安装不代表本轮实际触发。用 `list --agent codex --query <会话ID>` 核对持久化结果和锁定原因。
-2. 开启 `agents.codex.reconcile`（默认开启）后，运行中的新版 MCP 服务或 Web 管理台会约每 20 秒核对最近 24 小时内最多 80 条 Codex 会话。根据本轮明确的开始、等待、已回答、完成或中断记录校正进度。仅处理已有工具写入记录且现名未变的会话，保留手动名称正文，不生成缺失标题。跳过完全锁定、仅手动或关闭进度的会话。在「诊断 → 检查遗漏状态」可手动预览。
+2. 开启 `agents.codex.reconcile`（默认开启）后，MCP 服务或 Web 管理台约每 20 秒核对最近 24 小时内最多 80 条 Codex 会话的进度。后台另查首次命名待办和旧版误判的近期首问预览，核实本轮完成记录与现名后才补算。来源最多复核 6 次，核实前不调用模型。未收到钩子且无工具记录的会话不会自动重算。「显示进度」仅控制状态显示。「诊断 → 检查遗漏状态」可手动预览进度变更。
 3. 若存储已更新而侧栏未变，可尝试切换会话或刷新客户端。`desktop: "unverified"` 表示无法确认界面是否刷新。首轮钩子会短暂复查客户端是否把标题改回首句。手动名称恰好与首句一样时难以区分，建议显式锁定。
 
 可在「设置 → 更多设置 → 客户端差异」选择 Codex，开启「提示助手同步 Codex 桌面侧栏」（`agents.codex.desktopSync`，默认关闭）。`UserPromptSubmit` 会通过 `additionalContext` 提示当前桌面会话在开始与最终答复前分别查询 `agent-titles.title_list`，核对本轮标识和当前标题后用 `codex_app.set_thread_title` 同步。每轮最多额外调用四次工具。提示中不包含标题或对话内容。需要当前会话已加载新版 MCP 和桌面工具并实际调用改名工具；钩子本身只能更新本地持久化数据，不能直接刷新 Codex 界面，因此助手未执行提示、工具不可用或改名冲突时，侧栏仍可能延迟刷新。
@@ -373,7 +373,7 @@ agent-title-sync logs [--limit 30]
 
 ## 客户端刷新机制与已知边界
 
-- **Antigravity & DeepSeek Harness**：走官方 RPC / 进程内 Cordis API，标题和状态均支持**实时热更新**（DSH 首次安装插件后需重启一次生效）。
+- **Antigravity & DeepSeek Harness**：走官方 RPC / 进程内 Cordis API，标题和状态均支持**实时热更新**。DSH 安装或更新后请重载插件或重启 DSH。会话被客户端占用时，历史补算会跳过该条。退出会话后再试。无法找到兼容的全局 DSH CLI 时保留原名，实时插件仍可用。
 - **Claude Code**：`UserPromptSubmit` 走官方 `hookSpecificOutput.sessionTitle` 即时生效；`Stop` 阶段通过追加标准 `custom-title` 写入会话 `.jsonl`，在 `--resume`、重开列表或桌面端刷新时生效。
 - **Codex Desktop / OpenCode / WorkBuddy** 的持久化存储和侧栏缓存可能不同步。即使写入成功，工具也无法保证客户端何时刷新。
 - **Cursor**：通过 `~/.cursor/hooks.json` 实时捕获提交与停止事件，在统一 Web 看板与 MCP 中维护中文标题与状态（Cursor 私有 IndexedDB 侧边栏暂不做侵入式修改）。

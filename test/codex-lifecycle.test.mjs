@@ -1,5 +1,6 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -43,6 +44,28 @@ function transcript(name, entries) {
   const lines = entries.map(entry => JSON.stringify(entry) + '\n');
   fs.writeFileSync(file, name.endsWith('.zst') ? Buffer.concat(lines.map(line => zlib.zstdCompressSync(Buffer.from(line)))) : lines.join(''));
   return file;
+}
+
+async function indexedDesktopSession(context, { prompt, preview = prompt, firstUserMessage = prompt, titles }) {
+  const { loadConfig, saveConfig } = await import('../src/config.mjs');
+  const original = loadConfig();
+  const settings = new DatabaseSync(path.join(codex.CODEX_DIR, '.codex-global-state.sqlite'));
+  settings.exec('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)');
+  context.after(() => { settings.exec('DROP TABLE settings'); settings.close(); saveConfig(original); });
+  saveConfig({ protectionMode: 'strict', titleStyle: 'keywords', llm: { enabled: true, baseUrl: 'https://mock.invalid' } });
+  const id = randomUUID();
+  const created = Date.now() - 10000;
+  const file = transcript(id + '.jsonl', [
+    { type: 'session_meta', payload: { id, originator: 'Codex Desktop' } }, message('user', prompt),
+  ]);
+  database.exec('DROP TABLE IF EXISTS threads; CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, first_user_message TEXT, preview TEXT, created_at_ms INTEGER, rollout_path TEXT)');
+  database.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)').run(id, titles.at(-1) ?? null, firstUserMessage, preview, created, file);
+  function index(name, at = Date.now()) {
+    fs.appendFileSync(codex.CODEX_INDEX_PATH, JSON.stringify({ id, thread_name: name, updated_at: new Date(at) }) + String.fromCharCode(10));
+  }
+  titles.forEach((name, position) => index(name, created + 1000 * (position + 1)));
+  const manualKey = 'manually-named-thread:' + JSON.stringify(['local', null, id]);
+  return { id, file, index, settings, manualKey };
 }
 
 test('Codex protects a title-only legacy row and supports index-only lookups', async () => {
@@ -386,6 +409,278 @@ test('Desktop uses the first hook for a link label before the prompt lands, with
   assert.equal(model.mock.callCount(), 2);
   assert.equal(codex.readTitle(delayed).rawTitle, '⏳ 核实后续开发需求');
   assert.equal(getSessionRecord('codex', delayed).locked, false);
+});
+
+test('Desktop restores an escaped URL with nonbreaking spaces after a stop and protects edits during generation', async context => {
+  const { handleHookEvent, runAsyncWorker, listAllSessions } = await import('../src/engine.mjs');
+  const { getSessionRecord, upsertSessionRecord } = await import('../src/config.mjs');
+  const question = '我开通了此网站的一个月 Max 会员，介绍一下它可以用来做什么，帮我最大化利用其价值。';
+  const prompt = 'https\\://editor.example.org/\u00a0 ' + question;
+  const core = ('https://editor.example.org/ ' + question).slice(0, 59).trimEnd() + '…';
+  const final = '✅ ' + core;
+  const { id, file, index, settings, manualKey } = await indexedDesktopSession(context, {
+    prompt, titles: [core, '⏳ ' + core, '⏹️ ' + core, '⏳ ' + core, final],
+  });
+  upsertSessionRecord('codex', id, { eventId: 'stop', lastHookEvent: 'stop', lastHookAt: Date.now(), lastWriteAt: Date.now(),
+    lastWrittenTitle: final, lastWrittenCore: core, coreTitle: core, locked: true, lockSource: 'unknown', turnCount: 1 });
+  const [row] = await listAllSessions({ agent: 'codex', query: id });
+  assert.equal(row.desktopPreview, true);
+  assert.equal(row.locked, false);
+  assert.deepEqual((await codex.readContext(id, { event: 'stop', transcriptPath: file })).userMessages, [prompt]);
+  const manual = '我自己取的标题';
+  const calls = context.mock.method(globalThis, 'fetch', async () => {
+    settings.prepare('INSERT INTO settings VALUES (?,?)').run(manualKey, 'true');
+    database.prepare('UPDATE threads SET name=? WHERE id=?').run(manual, id);
+    index(manual);
+    return Response.json({ choices: [{ message: { content: JSON.stringify({
+      keyword: '会员权益', summaries: { standard: '规划使用方案' }, state: 'done', keepTitle: false,
+    }) } }] });
+  });
+  const jobs = [];
+  await handleHookEvent('codex', 'UserPromptSubmit', {
+    session_id: id, turn_id: 'resume', prompt: '继续', transcript_path: file,
+  }, job => jobs.push(job));
+  assert.equal(jobs[0].canRename, true);
+  await runAsyncWorker(jobs[0]);
+  assert.equal(calls.mock.callCount(), 1);
+  assert.equal(codex.readTitle(id, { verifyDesktop: true }).rawTitle, manual);
+  assert.equal(getSessionRecord('codex', id).llmTitledTurn, 0);
+  assert.equal((await listAllSessions({ agent: 'codex', query: id }))[0].titleOrigin, 'manual');
+});
+
+test('Desktop validates threads.preview when the first message and hook prompt are missing', async context => {
+  const { handleHookEvent, runAsyncWorker } = await import('../src/engine.mjs');
+  const question = '建立示例项目并说明首次安装流程，再检查导入数据和导出文件的步骤。';
+  const prompt = '[https\\://example.org/](https://example.org/) ' + question;
+  const { id, file } = await indexedDesktopSession(context, {
+    prompt, firstUserMessage: null, titles: ['https://example.org/ ' + question],
+  });
+  const calls = context.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content:
+    JSON.stringify({ keyword: '示例项目', summaries: { standard: '说明安装流程' }, state: 'done', keepTitle: false }),
+  } }] }));
+  const jobs = [];
+  await handleHookEvent('codex', 'UserPromptSubmit', { session_id: id, turn_id: 'first', transcript_path: file }, job => jobs.push(job));
+  assert.equal(jobs[0].canRename, true);
+  await runAsyncWorker({ ...jobs[0], checkFirstTitle: false });
+  assert.equal(calls.mock.callCount(), 1);
+  assert.equal(codex.readTitle(id).rawTitle, '⏳ 示例项目 • 说明安装流程');
+});
+
+test('Desktop validates escaped link punctuation without altering the model input or ordinary paths', async context => {
+  const prompt = '[文档]\\(https\\://example.org/demo\\)\u00a0 查看 C:\\work\\demo 的安装步骤';
+  const expected = '[文档](https://example.org/demo) 查看 C:\\work\\demo 的安装步骤';
+  const { id } = await indexedDesktopSession(context, { prompt, titles: [expected] });
+  const live = await codex.readContext(id, { verifyDesktop: true });
+  assert.equal(live.desktopPreview, true);
+  assert.deepEqual(live.userMessages, [prompt]);
+  database.prepare('UPDATE threads SET first_user_message=? WHERE id=?').run(prompt.replace('work', 'other'), id);
+  assert.equal(codex.readTitle(id, { verifyDesktop: true }).titleSource, 'unknown');
+});
+
+test('Desktop protects edits and incomplete prompts even when the stored preview looks similar', async context => {
+  const { upsertSessionRecord } = await import('../src/config.mjs');
+  const { listAllSessions, getSessionHistory } = await import('../src/engine.mjs');
+  const prompt = '整理我的项目采购记录并生成月度报表。'.repeat(5);
+  const core = prompt.slice(0, 59) + '…';
+  const { id, index } = await indexedDesktopSession(context, { prompt, firstUserMessage: null, preview: core, titles: [core] });
+  assert.equal(codex.readTitle(id, { verifyDesktop: true }).titleSource, 'unknown');
+  database.prepare('UPDATE threads SET preview=? WHERE id=?').run(prompt, id);
+  assert.equal(codex.readTitle(id, { verifyDesktop: true }).desktopPreview, true);
+  index('这是我手动命名的项目');
+  index(core);
+  upsertSessionRecord('codex', id, { locked: true, lockSource: 'unknown', coreTitle: core,
+    lastWrittenCore: core, lastWrittenTitle: core, lastHookAt: Date.now(), turnCount: 1 });
+  assert.equal((await listAllSessions({ agent: 'codex', query: id }))[0].locked, true);
+  assert.equal((await getSessionHistory('codex', id)).locked, true);
+});
+
+test('a delayed Desktop prompt echo restores the generated title without a second model call', async context => {
+  const { handleHookEvent, runAsyncWorker } = await import('../src/engine.mjs');
+  const { getSessionRecord } = await import('../src/config.mjs');
+  const local = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = home;
+  context.after(() => {
+    if (local === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = local;
+  });
+  const prompt = 'https\\://example.org/ 介绍会员功能并规划本月的学习路径';
+  const echo = 'https://example.org/ 介绍会员功能并规划本月的学习路径';
+  const { id, file, index } = await indexedDesktopSession(context, { prompt, titles: [echo] });
+  const calls = context.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content:
+    JSON.stringify({ keyword: '会员功能', summaries: { standard: '规划学习路径' } }),
+  } }] }));
+  const jobs = [];
+  const payload = { session_id: id, turn_id: 'first', transcript_path: file, prompt };
+  await handleHookEvent('codex', 'UserPromptSubmit', payload, job => jobs.push(job));
+  await runAsyncWorker({ ...jobs[0], checkFirstTitle: false });
+  assert.equal(codex.readTitle(id).rawTitle, '⏳ 会员功能 • 规划学习路径');
+  database.prepare('UPDATE threads SET name=? WHERE id=?').run(echo, id);
+  const at = Date.now();
+  index(echo, at);
+  const check = () => codex.readTitle(id, { verifyDesktop: true }).desktopPreview;
+  assert.equal(check(), undefined);
+  const folder = path.join(home, 'Codex', 'Logs', ...new Date(at).toISOString().slice(0, 10).split('-'));
+  fs.mkdirSync(folder, { recursive: true });
+  const fileName = path.join(folder, 'codex-desktop-' + randomUUID() + '-100-t0-test.log');
+  const log = new Date(at + 2).toISOString() + ' info [AppServerConnection] response_routed conversationId=' + id +
+    ' durationMs=7 errorCode=null method=thread/name/set originWebcontentsId=null queueWaitMs=0\n';
+  fs.writeFileSync(fileName, log.replace('originWebcontentsId=null', 'originWebcontentsId=20'));
+  assert.equal(check(), undefined);
+  fs.writeFileSync(fileName, log);
+  assert.equal(check(), true);
+  await handleHookEvent('codex', 'Stop', { ...payload, last_assistant_message: '完成' }, job => jobs.push(job));
+  assert.equal(codex.readTitle(id).rawTitle, '✅ 会员功能 • 规划学习路径');
+  assert.equal(getSessionRecord('codex', id).locked, false);
+  assert.equal(calls.mock.callCount(), 1);
+});
+
+test('background recovery verifies a late index, claims an abandoned job once and retains the terminal status', async context => {
+  const { handleHookEvent, retryPendingTitle } = await import('../src/engine.mjs');
+  const { getSessionRecord, updateConfig } = await import('../src/config.mjs');
+  const prompt = 'https\\://example.org/ ' + '梳理会员选购方案和使用步骤。'.repeat(5);
+  const echo = prompt.replace('https\\:', 'https:').slice(0, 59) + '…';
+  const { id, file, index } = await indexedDesktopSession(context, { prompt, titles: [] });
+  const initial = Date.now() - 3 * 60 * 1000;
+  database.prepare('UPDATE threads SET name=?, created_at_ms=? WHERE id=?').run(echo, initial - 5000, id);
+  const calls = context.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content:
+    JSON.stringify({ keyword: '会员', summaries: { standard: '梳理使用步骤' }, state: 'error' }),
+  } }] }));
+  const payload = { session_id: id, turn_id: 'first', transcript_path: file };
+  const record = () => getSessionRecord('codex', id);
+  const recover = () => retryPendingTitle({ background: true });
+  await handleHookEvent('codex', 'UserPromptSubmit', { ...payload, prompt }, () => false);
+  fs.appendFileSync(file, JSON.stringify(event('task_complete', Date.now(), { turn_id: 'first', last_agent_message: '完成' })) + '\n');
+  await handleHookEvent('codex', 'Stop', { ...payload, last_assistant_message: '完成' }, () => false);
+  assert.equal(record().locked, true);
+  assert.equal(record().lastWrittenTitle, undefined);
+  let now = Date.now() + 120000;
+  context.mock.method(Date, 'now', () => now);
+  await recover();
+  assert.equal(calls.mock.callCount(), 0);
+  assert.equal(record().pendingTitleRetry.attempts, 0);
+  index(echo, initial);
+  now += 61000;
+  updateConfig({ agents: { codex: { reconcile: false } } });
+  await recover();
+  assert.equal(calls.mock.callCount(), 0);
+  updateConfig({ agents: { codex: { reconcile: true } } });
+  await Promise.all([recover(), recover()]);
+  assert.equal(calls.mock.callCount(), 1);
+  assert.equal(codex.readTitle(id).rawTitle, '✅ 会员 • 梳理使用步骤');
+  assert.equal(record().locked, false);
+  assert.equal(record().pendingTitleRetry, undefined);
+  assert.equal(record().manualAt, undefined);
+});
+
+for (const scenario of ['verified', 'manual', 'unknown']) {
+  test('background recovery checks old Codex locks without a retry record: ' + scenario, async context => {
+    const { getSessionRecord, upsertSessionRecord } = await import('../src/config.mjs');
+    const { retryPendingTitle, listAllSessions } = await import('../src/engine.mjs');
+    const prompt = 'https\\://example.org/ 建议适合新手的项目';
+    const core = scenario === 'unknown' ? '保留现有工作记录' : 'https://example.org/ 建议适合新手的项目';
+    const original = '✅ ' + core;
+    const { id, file, settings, manualKey } = await indexedDesktopSession(context, { prompt, titles: [core, original] });
+    const at = Date.now();
+    fs.appendFileSync(file, JSON.stringify(event('task_complete', at, { turn_id: 'latest', last_agent_message: '完成' })) + '\n');
+    upsertSessionRecord('codex', id, { eventId: 'legacy', lastHookEvent: 'stop', lastHookAt: at, turnId: 'latest',
+      status: 'done', transcriptPath: file, lastWrittenTitle: original, lastWrittenCore: core, coreTitle: core,
+      locked: true, lockSource: 'unknown', turnCount: 2 });
+    let now = at + 120000;
+    context.mock.method(Date, 'now', () => now);
+    const model = context.mock.method(globalThis, 'fetch', async () => {
+      if (scenario === 'manual') settings.prepare('INSERT INTO settings VALUES (?,?)').run(manualKey, 'true');
+      return Response.json({ choices: [{ message: { content: JSON.stringify({
+        keyword: '新手项目', summaries: { standard: '整理入门建议' }, state: 'done',
+      }) } }] });
+    });
+    for (let check = 0; check < 7; check++) {
+      await retryPendingTitle({ background: true });
+      now += 3600001;
+    }
+    assert.equal(model.mock.callCount(), scenario === 'unknown' ? 0 : 1);
+    assert.equal(getSessionRecord('codex', id).pendingTitleRetry, undefined);
+    const [row] = await listAllSessions({ agent: 'codex', query: id });
+    assert.equal(row.title, scenario === 'verified' ? '✅ 新手项目 • 整理入门建议' : original);
+    assert.equal(row.locked, scenario !== 'verified');
+    assert.equal(row.titleRecovery, undefined);
+  });
+}
+
+test('a completed continuation recovers after interruption with no first title write or second start hook', async context => {
+  const { handleHookEvent, retryPendingTitle } = await import('../src/engine.mjs');
+  const { getSessionRecord } = await import('../src/config.mjs');
+  const prompt = 'https\\://example.org/ ' + '介绍网站会员功能和导出步骤。'.repeat(5);
+  const preview = prompt.replace('https\\:', 'https:').slice(0, 59) + '…';
+  const { id, file } = await indexedDesktopSession(context, { prompt, titles: [preview] });
+  const calls = context.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content:
+    JSON.stringify({ keyword: '会员', summaries: { standard: '介绍导出步骤' }, state: 'error' }),
+  } }] }));
+  let now = Date.now();
+  context.mock.method(Date, 'now', () => now);
+  const append = (type, turn, data = {}) => fs.appendFileSync(file,
+    JSON.stringify(event(type, now, { turn_id: turn, ...data })) + '\n');
+  const payload = { session_id: id, turn_id: 'first', transcript_path: file };
+  append('task_started', 'first');
+  await handleHookEvent('codex', 'UserPromptSubmit', { ...payload, prompt }, () => false);
+  append('turn_aborted', 'first');
+  await handleHookEvent('codex', 'Interrupt', payload, () => false);
+  now += 120000;
+  await retryPendingTitle({ background: true });
+  assert.equal(calls.mock.callCount(), 0);
+  append('task_started', 'continued');
+  now += 5000;
+  append('task_complete', 'continued', { last_agent_message: '请验收' });
+  now += 10000;
+  await retryPendingTitle({ background: true });
+  assert.equal(calls.mock.callCount(), 1);
+  assert.equal(codex.readTitle(id).rawTitle, '📋 会员 • 介绍导出步骤');
+  assert.equal(getSessionRecord('codex', id).turnId, 'continued');
+});
+
+test('a 60-character preview gets a temporary title and active or manually named threads block retries', async context => {
+  const { handleHookEvent, runAsyncWorker, retryPendingTitle } = await import('../src/engine.mjs');
+  const { getSessionRecord, updateConfig } = await import('../src/config.mjs');
+  const prompt = 'https\\://example.org/ ' + '分析近期账单中的费用项目并整理报表。'.repeat(5);
+  const preview = prompt.replace('https\\:', 'https:').slice(0, 59) + '…';
+  const { id, file, settings, manualKey } = await indexedDesktopSession(context, { prompt, titles: [preview] });
+  updateConfig({ llm: { model: 'first', fallbackModel: 'second' }, agents: { codex: { desktopSync: true } } });
+  const calls = context.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 401 }));
+  const payload = { session_id: id, turn_id: 'first', transcript_path: file };
+  const jobs = [];
+  const result = await handleHookEvent('codex', 'UserPromptSubmit', { ...payload, prompt }, job => jobs.push(job));
+  assert.ok(result.hookSpecificOutput?.additionalContext.includes(jobs[0].eventId));
+  await runAsyncWorker({ ...jobs[0], checkFirstTitle: false });
+  await handleHookEvent('codex', 'Stop', { ...payload, last_assistant_message: '完成' }, job => jobs.push(job));
+  const record = () => getSessionRecord('codex', id);
+  assert.equal(calls.mock.callCount(), 2);
+  assert.ok(record().pendingTitleRetry);
+  const temporary = '✅ 待摘要 • 分析近期账单中的费用项目并整理报表';
+  assert.equal(codex.readTitle(id).rawTitle, temporary);
+  let now = Date.now() + 125000;
+  context.mock.method(Date, 'now', () => now);
+  fs.appendFileSync(file, JSON.stringify(event('task_started', now, { turn_id: 'next' })) + '\n');
+  await retryPendingTitle({ background: true });
+  assert.equal(record().pendingTitleRetry.attempts, 0);
+  now += 61000;
+  fs.appendFileSync(file, JSON.stringify(event('task_complete', now, { turn_id: 'next' })) + '\n');
+  await retryPendingTitle({ background: true });
+  assert.equal(record().pendingTitleRetry.attempts, 0);
+  now += 310000;
+  fs.appendFileSync(file, JSON.stringify(event('task_complete', now, { turn_id: 'first' })) + '\n');
+  settings.prepare('INSERT INTO settings VALUES (?,?)').run(manualKey, 'true');
+  const guarded = await codex.writeTitle(id, '过期的模型标题', { expectedTitle: temporary, guardManual: true, lifecycle: true });
+  assert.equal(guarded.titleChanged, true);
+  settings.exec('ALTER TABLE settings RENAME TO temporarily_unavailable');
+  try {
+    const uncertain = await codex.writeTitle(id, '缺失标记', { expectedTitle: temporary, guardManual: true });
+    assert.equal(uncertain.ok, false);
+  } finally {
+    settings.exec('ALTER TABLE temporarily_unavailable RENAME TO settings');
+  }
+  await retryPendingTitle({ background: true });
+  assert.equal(record().pendingTitleRetry, undefined);
+  assert.equal(calls.mock.callCount(), 2);
+  assert.equal(codex.readTitle(id).rawTitle, temporary);
 });
 
 test('a second Desktop truncation is recoverable only while every indexed change is explained', async context => {
