@@ -1,8 +1,8 @@
 import { forAgent, loadState, projectKey, upsertSessionRecord } from './config.mjs';
-import { readLifecycle } from './adapters/codex-rollout.mjs';
+import { codexOutcome, confirmedDesktopStop, readLifecycle } from './adapters/codex-rollout.mjs';
+import { readTitle } from './adapters/codex.mjs';
 import { titleRuleId } from './llm.mjs';
 import { canUpdateTitle, hasManualLock, promptHash, resolvePolicy } from './title-policy.mjs';
-import { heuristicInferFinalState, statusDetail } from './title-utils.mjs';
 
 const MINUTE = 60000;
 const MAX_AGE = 24 * 60 * MINUTE;
@@ -48,7 +48,7 @@ function retryFor(record, cfg) {
   return record.pendingTitleRetry || (legacyDesktopLock(record) ? { key: retryKey(cfg), attempts: 0, after: 0 } : undefined);
 }
 
-function missedCompletion(record, now) {
+function missedCompletion(record, now, desktopSync) {
   try {
     const latest = readLifecycle(record.transcriptPath, record.lastHookAt);
     if (!latest?.completed || !latest.turnId || latest.at > now - 5000) return;
@@ -56,8 +56,11 @@ function missedCompletion(record, now) {
       if (record.statusDetail !== 'interrupted' || latest.turnId === record.turnId ||
           !(latest.startedAt > record.lastHookAt && latest.startedAt <= latest.at)) return;
     } else if (latest.turnId !== record.turnId) return;
-    const status = heuristicInferFinalState(latest.assistantMessage, 'stop');
-    return { status, detail: statusDetail(status, latest.assistantMessage), turnId: latest.turnId, at: latest.at };
+    const desktop = desktopSync && latest.desktopWrite && confirmedDesktopStop(record, {
+      ...readTitle(record.sessionId, { verifyDesktop: true }), ...latest, sessionId: record.sessionId,
+    });
+    const { status, statusDetail } = desktop || codexOutcome(latest);
+    return { status, detail: statusDetail, turnId: latest.turnId, at: latest.at };
   } catch {
     return;
   }
@@ -103,7 +106,7 @@ export function claimPendingTitle(config, { background = false } = {}) {
     if (!state || state === 'exhausted') continue;
     const retry = retryFor(record, cfg);
     const missingStop = needsStopEvidence(record);
-    const completion = missingStop && missedCompletion(record, now);
+    const completion = missingStop && missedCompletion(record, now, cfg.agents.codex.desktopSync);
     if (missingStop && !completion) continue;
     const attempts = retry.attempts + 1;
     const claimed = upsertSessionRecord(agent, sessionId, {

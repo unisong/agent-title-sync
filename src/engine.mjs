@@ -35,6 +35,7 @@ import {
   resolveTitleProtection,
   needsRetitle,
   extractFallbackCoreTitle,
+  finalMessageTail,
   heuristicInferFinalState,
 } from './title-utils.mjs';
 import { generatedTitleFields, summarizeTitleAndState, titleRuleId } from './llm.mjs';
@@ -46,7 +47,7 @@ import {
 import {
   claimPendingTitle, deferTitleCheck, delayFailedRetry, failedFirstTitle, pendingFirstTitle, retryKey, retryTitleUnchanged, titleRecoveryState,
 } from './title-recovery.mjs';
-import { confirmedDesktopStop, readLifecycle } from './adapters/codex-rollout.mjs';
+import { codexOutcome, confirmedDesktopStop, readLifecycle } from './adapters/codex-rollout.mjs';
 import { ATTENTION_TYPES, PROGRESS_INTERVAL, attentionReason, currentActivity, describeSession, stageFields } from './progress.mjs';
 import { planReconciliation } from './reconcile.mjs';
 import { applyProjectAliases, generatedDisplay, markDuplicates, modelCurrentTitle, provisionalKeywordTitle } from './naming.mjs';
@@ -63,15 +64,12 @@ const clearedInitialTitle = {
   initialTitleNativeTransition: undefined, initialTitleCreatedAt: undefined, initialPromptHash: undefined,
 };
 
-const NORMAL_TERMINAL_TYPES = new Set(['task_complete', 'turn_complete', 'turn_completed', 'no_tool_call',
-  'terminal_step_type', 'terminal_custom_hook', 'injected_response']);
-
 function errorSignal(value) {
   if (!value) return false;
   if (typeof value === 'object') return Object.values(value).some(errorSignal);
   if (typeof value !== 'string') return Boolean(value);
   const text = value.trim().toLowerCase();
-  return Boolean(text) && !/^(?:false|null|undefined|none|no[_ -]?error|success|completed?(?:[_ -]without[_ -]?error)?|done|idle)$/i.test(text);
+  return Boolean(text) && !/^(?:0|false|null|undefined|none|no[_ -]?error|success|completed?(?:[_ -]without[_ -]?error)?|done|idle)$/i.test(text);
 }
 
 function terminationKind(value) {
@@ -82,21 +80,12 @@ function terminationKind(value) {
   return '';
 }
 
-function currentStopBlocker(text) {
-  return /(?:仍(?:然)?|依旧|最终|当前|目前|尚未|无法|未能|未通过|failed with exit code|still failing|did not pass|部署失败[。！？!；;]?$|测试失败[。！？!；;]?$)/iu.test(String(text || '').slice(-900));
-}
-
-function codexLifecycleStop(lifecycle, info) {
-  if (!lifecycle || lifecycle.event !== 'stop' || lifecycle.completed === false) return false;
-  if (info.turnId && lifecycle.turnId && info.turnId !== lifecycle.turnId) return false;
-  return NORMAL_TERMINAL_TYPES.has(lifecycle.terminalType) || lifecycle.completed === true;
-}
-
-function codexStopStatus(assistantMessage, lifecycle) {
-  const inferred = heuristicInferFinalState(assistantMessage, 'stop');
-  if (inferred === 'waiting') return 'waiting';
-  if (inferred === 'error' && currentStopBlocker(assistantMessage)) return 'error';
-  return 'done';
+function codexTurn(transcriptPath, turnId) {
+  if (!transcriptPath || !turnId) return;
+  try {
+    const latest = readLifecycle(transcriptPath);
+    if (latest?.turnId === turnId) return latest;
+  } catch {}
 }
 
 function recentAntigravitySession(createdAt) {
@@ -184,7 +173,7 @@ function normalizePayload(agent, event, rawPayload) {
     mappedEvent = 'stop';
   }
 
-  if (mappedEvent === 'stop' && hasError) mappedEvent = 'error';
+  if (mappedEvent === 'stop' && hasError && (agent !== 'codex' || reasonKind)) mappedEvent = 'error';
   return {
     agent,
     event: mappedEvent,
@@ -249,7 +238,7 @@ function saveWrittenTitle(agent, sessionId, title, coreTitle, locked, patch, exp
       titles: undefined, titleRule: null, ...clearedInitialTitle,
     } : {}),
     ...(!patch.desktopTurn && (patch.status !== 'running' && patch.statusDetail !== 'permission' || patch.eventId)
-      ? { desktopPrefixes: undefined, desktopTitles: undefined, desktopTurn: undefined, desktopRunningTitles: undefined } : {}),
+      ? { desktopPrefixes: undefined, desktopTitles: undefined, desktopTurn: undefined, desktopRunningTitles: undefined, desktopReceipt: undefined } : {}),
     unlockedCore: undefined,
     lastWriteAt: Date.now(),
     lastWriteError: '',
@@ -448,7 +437,7 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   const prev = getSessionRecord(agent, info.sessionId);
   if (prev?.fullyLocked) return hookSuccessOutput(agent, rawEvent);
   if (info.turnId && prev?.turnId && info.turnId !== prev.turnId && info.event !== 'start') return hookSuccessOutput(agent, rawEvent);
-  if (agent === 'codex' && info.turnId && info.turnId === prev?.turnId && prev.lastHookEvent === 'error' && info.event === 'stop') {
+  if (agent === 'codex' && prev?.lastHookEvent === 'error' && info.event === 'stop' && (!info.turnId || info.turnId === prev.turnId)) {
     return hookSuccessOutput(agent, rawEvent);
   }
   if (info.turnId && info.turnId === prev?.turnId && !prev.lastWriteError &&
@@ -496,31 +485,22 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
   const firstTask = starting && prev?.greeting && !greeting;
   const preserve = locked || agentCfg.autoRename === false || cfg.protectionMode === 'status-only';
   const turnCount = starting ? (firstTask || initialTitlePending ? 1 : (prev?.turnCount || 0) + 1) : prev?.turnCount || 1;
-  let lifecycle;
+  const interrupted = /interrupt|cancel|abort/i.test(String(rawEvent) + ' ' + info.terminationReason);
+  let desktopStop;
+  let outcome;
   if (agent === 'codex' && ['stop', 'error'].includes(info.event)) {
-    try { lifecycle = readLifecycle(info.transcriptPath || prev?.transcriptPath, 0); } catch {}
+    const lifecycle = codexTurn(info.transcriptPath || prev?.transcriptPath, info.turnId || prev?.turnId);
+    if (lifecycle?.event === 'error') info.event = 'error';
+    if (lifecycle?.completed) info.assistantMessage = lifecycle.assistantMessage || info.assistantMessage;
+    const entry = { ...lifecycle, event: info.event, interrupted: lifecycle?.interrupted ?? interrupted, assistantMessage: info.assistantMessage };
+    if (info.event === 'stop' && agentCfg.desktopSync && lifecycle?.desktopWrite) {
+      desktopStop = confirmedDesktopStop(prev, { ...live, ...entry, sessionId: info.sessionId });
+    }
+    outcome = desktopStop ?? codexOutcome(entry, info.hasError ? 'error' : 'done');
   }
-  const normalCodexStop = agent === 'codex' && String(rawEvent || '').toLowerCase() === 'stop' && codexLifecycleStop(lifecycle, info);
-  if (normalCodexStop) {
-    info.event = 'stop';
-    info.hasError = false;
-  }
-  const desktopStop = agent === 'codex' && agentCfg.desktopSync && info.event === 'stop'
-    ? confirmedDesktopStop(prev, { ...(lifecycle || {}), ...info, ...live }) : undefined;
-  const immediateStatus =
-    info.event === 'start'
-      ? 'running'
-      : info.event === 'wait'
-        ? 'waiting'
-        : info.event === 'error'
-          ? 'error'
-          : normalCodexStop
-            ? codexStopStatus(info.assistantMessage, lifecycle)
-            : desktopStop?.status ?? heuristicInferFinalState(info.assistantMessage, 'stop');
-  const detail = info.event === 'wait' && /permission/i.test(rawEvent) ? 'permission'
-    : /interrupt|cancel|abort/i.test(`${rawEvent} ${info.terminationReason}`) ? 'interrupted'
-      : normalCodexStop ? statusDetail(immediateStatus, info.assistantMessage)
-        : desktopStop?.statusDetail ?? statusDetail(immediateStatus, info.assistantMessage);
+  const immediateStatus = outcome?.status ?? (info.event === 'start' ? 'running' : heuristicInferFinalState(info.assistantMessage, info.event));
+  const detail = outcome?.statusDetail ?? (info.event === 'wait' && /permission/i.test(rawEvent) ? 'permission'
+    : interrupted ? 'interrupted' : statusDetail(immediateStatus, info.assistantMessage));
   const budget = titleBudget(cfg, agent, detail);
   const knownCore = live.desktopPreview && !preserve ? parseTitlePrefix(coreTitle, cfg).coreTitle
     : initialTitleCandidate ? parseTitlePrefix(live.rawTitle, cfg).coreTitle
@@ -542,6 +522,7 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     lastHookAt: Date.now(),
     pendingTitleRetry: pendingFirstTitle(prev, cfg, { turnCount, event: info.event, greeting, locked, verifySource }),
     ...(agent === 'codex' ? { lastWriteError: '', lastHookWriteAt: undefined,
+      desktopReceipt: desktopStop && prev.desktopTitles[detail] === live.rawTitle ? { eventId, title: live.rawTitle, detail } : undefined,
       desktopPreviewPending: live.desktopPreview || undefined } : {}),
     progress: undefined, lastProgressAt: undefined,
     greeting: Boolean(greeting),
@@ -574,7 +555,7 @@ export async function handleHookEvent(agent, rawEvent, rawPayload, schedule = sp
     agent, event: info.event, sessionId: info.sessionId, eventId, turnCount,
     transcriptPath: updatedRec.transcriptPath, cwd: updatedRec.cwd,
     prompt: info.prompt.slice(0, 3000), coreTitle: knownCore, status: immediateStatus, statusDetail: detail,
-    assistantMessage: info.assistantMessage.slice(-1200), canRename, desktopStop,
+    assistantMessage: finalMessageTail(info.assistantMessage), canRename, desktopStop,
     mode: refine ? 'refine' : 'apply-only',
     checkFirstTitle: firstPromptPending && ['start', 'stop'].includes(info.event) && !locked,
     initialTitlePending, recheckDesktop,
@@ -777,7 +758,10 @@ async function processWorker(job) {
     if (!running.ok) return;
   }
 
-  const assistantMessage = job.assistantMessage || ctx.assistantMessage || '';
+  const codexStop = job.agent === 'codex' && job.event === 'stop';
+  const transcriptPath = job.transcriptPath || ctx.transcriptPath;
+  const scopedTurn = codexStop && transcriptPath && rec.turnId;
+  const assistantMessage = job.assistantMessage || (scopedTurn ? codexTurn(transcriptPath, rec.turnId) : ctx)?.assistantMessage || '';
   const allowTitle = !locked && !rec.greeting && !ctx.retryBlocked && canUpdateTitle(cfg, job.agent) &&
     (job.event === 'start' || job.event === 'stop') && (recovered || (job.canRename ?? canRetitle(rec, cfg, job.event)));
   const request = {
@@ -808,8 +792,13 @@ async function processWorker(job) {
     }
   }
   const active = forAgent(loadConfig(), job.agent);
-  const finalStatus = job.event === 'stop' ? job.desktopStop?.status ?? llmRes.state : job.status;
-  const detail = job.desktopStop?.statusDetail ?? statusDetail(finalStatus, assistantMessage);
+  const lifecycle = scopedTurn ? codexTurn(transcriptPath, rec.turnId) : undefined;
+  const finalMessage = (lifecycle?.completed && lifecycle.assistantMessage) || assistantMessage;
+  const stopDetail = job.desktopStop?.statusDetail ?? (job.status === 'error' ? 'error' : 'done');
+  const outcome = codexStop ? codexOutcome({ ...lifecycle, assistantMessage: finalMessage }, stopDetail) : undefined;
+  const finalStatus = job.event === 'stop' ? outcome?.status ?? llmRes.state : job.status;
+  const detail = job.event === 'stop' ? outcome?.statusDetail ?? statusDetail(finalStatus, assistantMessage)
+    : job.statusDetail ?? statusDetail(finalStatus, assistantMessage);
   const display = llmRes.source === 'llm' && !llmRes.keepTitle ? generatedDisplay(llmRes.titles, active, job.agent, detail, ctx.cwd || rec.cwd) : {};
   const candidate = display.coreTitle;
   const accepted = allowTitle && llmRes.source === 'llm' && (llmRes.keepTitle || candidate) &&
@@ -843,7 +832,7 @@ async function processWorker(job) {
     firstStopDone: job.event === 'stop' || Boolean(rec.firstStopDone),
     firstPromptPending: job.event === 'start' && rec.firstPromptPending,
     statusDetail: detail,
-    attentionReason: attentionReason(detail, assistantMessage),
+    attentionReason: attentionReason(detail, finalMessage),
     ...modelState,
     ...(accepted ? {
       desktopPreviewPending: undefined,
@@ -1199,7 +1188,7 @@ export async function lockSession(agent, sessionId, locked, fullyLocked = false,
     lockSource: locked ? 'explicit' : undefined, nativeTitlePending: undefined, desktopPreviewPending: undefined, deferredInput: undefined,
     pendingTitleRetry: undefined, failedTitleTurn: undefined, lastHookModelError: '',
     ...clearedInitialTitle,
-    manualAt: Date.now(), desktopTurn: undefined, desktopTitles: undefined, desktopRunningTitles: undefined, variant: live.variant,
+    manualAt: Date.now(), desktopTurn: undefined, desktopTitles: undefined, desktopRunningTitles: undefined, desktopReceipt: undefined, variant: live.variant,
     ...(locked ? {} : { greeting: false, llmTitledTurn: 0 }),
     eventId: randomUUID(), batchId: undefined, firstPromptPending: false,
   }, rec?.eventId ?? null, { history: historyFor(rec, live, 'lock') });
@@ -1943,7 +1932,7 @@ export async function restoreSnapshot(snapshotPath) {
         const saved = upsertSessionRecord(it.agent, it.sessionId, {
           ...previous, eventId: randomUUID(), batchId: undefined, firstPromptPending: false, pendingTitleRetry: undefined,
           variant: live.variant, promptFallback: afterPrompt || undefined,
-          desktopTurn: undefined, desktopTitles: undefined, desktopPrefixes: undefined, desktopRunningTitles: undefined,
+          desktopTurn: undefined, desktopTitles: undefined, desktopPrefixes: undefined, desktopRunningTitles: undefined, desktopReceipt: undefined,
           manualAt: Date.now(), lastWriteAt: Date.now(),
         }, rec.eventId ?? null, { replace: true, history: { ...historyFor(rec, live, 'rollback'), afterPrompt } });
         if (saved) restored++;

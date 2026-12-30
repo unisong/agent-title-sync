@@ -125,6 +125,10 @@ test('a new turn needs a confirmed recent start to supersede the currently runni
   assert.equal((await repair({})).status, 'done');
   assert.equal((await repair({ event: 'error', interrupted: false, assistantMessage: '上次用户中断' })).statusDetail, 'error');
   assert.equal((await repair({ event: 'error', interrupted: true })).statusDetail, 'interrupted');
+  config.upsertSessionRecord('codex', event.sessionId, { lastHookEvent: 'stop', status: 'done', statusDetail: 'done' });
+  const late = { ...later, event: 'error', interrupted: false };
+  assert.deepEqual(await planReconciliation({ events: [late], auto: true }), []);
+  assert.equal((await repair(late)).statusDetail, 'error');
 });
 
 test('the real lifecycle reader produces previews without changing Codex metadata', async () => {
@@ -290,6 +294,11 @@ test('a confirmed Desktop result survives Stop, deferred classification and reco
   assert.equal((await preview())[0].statusDetail, 'review');
   const completed = { rawTitle: desktopTitles.done, desktopWrite: { sessionId, title: desktopTitles.done } };
   assert.equal((await preview(completed))[0].statusDetail, 'done');
+  const finish = { completed: true, terminalType: 'task_complete' };
+  assert.equal((await preview({ ...finish, assistantMessage: '' }))[0].statusDetail, 'review');
+  assert.equal((await preview({ ...finish, ...completed, assistantMessage: '部署仍失败。' }))[0].statusDetail, 'error');
+  assert.equal((await preview({ ...finish, ...completed, assistantMessage: '请授权。' }))[0].statusDetail, 'permission');
+  assert.equal((await preview({ ...finish, ...completed, assistantMessage: '上次测试未通过。记录 HTTP 502。' }))[0].statusDetail, 'done');
   const terminal = confirmedDesktopStop({ ...record, desktopTurn: 'original', desktopTitles }, {
     rawTitle: desktopTitles.error, sessionId, turnId: record.turnId, event: 'stop', at: now,
     terminalType: 'task_complete', completed: true,
@@ -318,11 +327,101 @@ test('a confirmed Desktop result survives Stop, deferred classification and reco
   assert.equal(saved.locked, true);
   assert.equal(codex.readTitle(sessionId).rawTitle, desktopTitles.review);
   assert.deepEqual(await preview({ at: saved.lastHookAt + 1 }), []);
+  const newCore = '模型更新后的摘要';
+  const newTitle = '📋 ' + newCore;
+  const retitled = { ...saved, coreTitle: newCore, lastWrittenCore: newCore, lastWrittenTitle: newTitle, desktopTitles: { review: newTitle } };
+  const afterSummary = { ...lifecycle, ...finish, rawTitle: newTitle, assistantMessage: '已完成。' };
+  assert.equal(confirmedDesktopStop(retitled, afterSummary).statusDetail, 'review');
+  assert.equal(confirmedDesktopStop({ ...retitled, eventId: 'next' }, afterSummary), undefined);
+  assert.equal(confirmedDesktopStop(retitled, { ...afterSummary, titleSource: 'manual' }), undefined);
   append('task_started', { turn_id: 'next' });
   assert.equal(readLifecycle(transcriptPath).desktopWrite, undefined);
   await handleHookEvent('codex', 'Interrupt', payload, assert.fail);
   await handleHookEvent('codex', 'Stop', payload, assert.fail);
   assert.equal(config.getSessionRecord('codex', sessionId).statusDetail, 'interrupted');
+});
+
+test('Codex Stop respects the same desktop receipt before and after the terminal event', async context => {
+  const { handleHookEvent, runAsyncWorker } = await import('../src/engine.mjs');
+  const { readLifecycle } = await import('../src/adapters/codex-rollout.mjs');
+  config.updateConfig({ agents: { codex: { desktopSync: true } }, llm: { enabled: false } });
+  let clock = now;
+  context.mock.method(Date, 'now', () => clock);
+  const release = '之前累计的 10 次提交一直无法通过在线更新获取。首次下载遇到网络错误，重试后成功。如果仍无法更新，请用 ZIP。';
+  const desktopTitles = { done: '✅ ' + name, review: '📋 ' + name, waiting: '⏸️ ' + name, running: record.lastWrittenTitle };
+  for (const [receipt, terminal, message, expected, error] of [
+    ['done', '', release, 'done'],
+    ['done', '', release, 'done', 'HTTP 502'],
+    ['done', 'task_complete', release, 'done'],
+    ['review', 'turn_complete', '代码和文档均已更新。', 'review'],
+    ['waiting', 'turn_completed', '', 'waiting'],
+    ['done', 'turn_failed', '上次用户中断。本次已完成。', 'error'],
+    ['done', 'turn_aborted', '已完成。', 'interrupted'],
+  ]) {
+    const sessionId = 'stop-' + (terminal || 'early') + (error ? '-diagnostic' : '');
+    const transcriptPath = path.join(home, sessionId + '.jsonl');
+    const payload = { session_id: sessionId, turn_id: record.turnId, transcript_path: transcriptPath };
+    const append = (type, fields = {}) => fs.appendFileSync(transcriptPath, JSON.stringify({
+      timestamp: new Date(now).toISOString(), type: 'event_msg', payload: { type, turn_id: record.turnId, thread_id: sessionId, ...fields },
+    }) + '\n');
+    const written = { threadId: sessionId, title: desktopTitles[receipt] };
+    config.upsertSessionRecord('codex', sessionId, { ...record, transcriptPath, desktopTitles, desktopTurn: 'start', lastHookEvent: 'start' });
+    append('task_started');
+    append('item_completed', { item: { type: 'McpToolCall', server: 'codex_app', tool: 'set_thread_title', status: 'completed',
+      arguments: written, result: { isError: false, content: [{ text: JSON.stringify(written) }] } } });
+    if (terminal) append(terminal, { last_agent_message: message });
+    assert.ok((await codex.writeTitle(sessionId, written.title)).ok);
+    const jobs = [];
+    await handleHookEvent('codex', 'Stop', { ...payload, last_assistant_message: message, error }, job => jobs.push(job));
+    const saved = () => config.getSessionRecord('codex', sessionId);
+    assert.equal(saved().statusDetail, expected, sessionId);
+    if (!terminal) append('task_complete', { last_agent_message: message });
+    for (const job of jobs) await runAsyncWorker(job);
+    assert.equal(saved().statusDetail, expected, sessionId);
+    assert.equal(saved().coreTitle, name);
+    const entry = { ...readLifecycle(transcriptPath), sessionId, rawTitle: codex.readTitle(sessionId).rawTitle, at: saved().lastHookAt + 111 };
+    clock += 6000;
+    assert.deepEqual(await planReconciliation({ events: [entry], auto: true }), [], sessionId);
+  }
+});
+
+test('Codex ignores a different turn’s terminal message and keeps a same-turn failure without desktop sync', async () => {
+  const { handleHookEvent } = await import('../src/engine.mjs');
+  config.updateConfig({ agents: { codex: { desktopSync: false } }, llm: { enabled: false } });
+  for (const [turnId, terminal, lastMessage, expected] of [
+    ['previous', 'task_complete', '请验收。', 'done'],
+    [record.turnId, 'task_complete', '部署仍失败。', 'error'],
+    [record.turnId, 'task_failed', '上次用户中断。', 'error'],
+  ]) {
+    const sessionId = 'terminal-' + terminal + '-' + turnId;
+    const transcriptPath = path.join(home, sessionId + '.jsonl');
+    fs.writeFileSync(transcriptPath, JSON.stringify({ timestamp: new Date(now).toISOString(), type: 'event_msg',
+      payload: { type: terminal, turn_id: turnId, last_agent_message: lastMessage } }) + '\n');
+    config.upsertSessionRecord('codex', sessionId, { ...record, transcriptPath, lastHookEvent: 'start' });
+    assert.ok((await codex.writeTitle(sessionId, record.lastWrittenTitle)).ok);
+    await handleHookEvent('codex', 'Stop', { session_id: sessionId, turn_id: record.turnId }, () => {});
+    assert.equal(config.getSessionRecord('codex', sessionId).statusDetail, expected, sessionId);
+  }
+});
+
+test('only a plain Stop diagnostic can be corrected by a later completion in the same turn', async context => {
+  const { handleHookEvent } = await import('../src/engine.mjs');
+  config.updateConfig({ agents: { codex: { desktopSync: false } }, llm: { enabled: false } });
+  let clock = now;
+  context.mock.method(Date, 'now', () => clock);
+  for (const [hook, reason, correctable] of [['Stop', '', true], ['Stop', 'TASK_FAILED', false], ['Interrupt', '', false], ['StopFailure', '', false]]) {
+    const sessionId = 'late-' + hook + reason;
+    config.upsertSessionRecord('codex', sessionId, { ...record, lastHookEvent: 'start' });
+    assert.ok((await codex.writeTitle(sessionId, record.lastWrittenTitle)).ok);
+    await handleHookEvent('codex', hook, { session_id: sessionId, turn_id: record.turnId, error: 'HTTP 502',
+      stop_reason: reason, last_assistant_message: '本轮执行结束。' }, assert.fail);
+    const saved = config.getSessionRecord('codex', sessionId);
+    assert.equal(saved.status, 'error');
+    const completed = { ...event, sessionId, at: clock + 111, completed: true, terminalType: 'task_complete', rawTitle: saved.lastWrittenTitle };
+    clock += 6000;
+    const items = await planReconciliation({ events: [completed], auto: true });
+    assert.deepEqual(items.map(item => item.statusDetail), correctable ? ['done'] : [], sessionId);
+  }
 });
 
 test('a fully locked, manually changed, stale or disabled session gets no background stage writes', async () => {

@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { desktopOutcome, isGreeting } from '../title-utils.mjs';
+import { desktopOutcome, finalMessageTail, isGreeting } from '../title-utils.mjs';
 import { toolPhase } from '../progress.mjs';
 import { decompressZstdFrames } from './dsh.mjs';
 
@@ -124,7 +124,7 @@ export function parseMessages(filePath) {
       if (!cleaned || previousUser === cleaned) continue;
       previousUser = cleaned;
       messages.push(cleaned);
-    } else if (role === 'assistant' && text) {
+    } else if (role === 'assistant' && text && entry.payload.phase !== 'commentary') {
       previousUser = '';
       lastAssistant = text;
     }
@@ -320,7 +320,7 @@ function latestLifecycle(filePath, previous) {
         state.pending = new Map();
       }
       if (event === 'start' && !head) state.firstStartedAt ||= at;
-      if (event === 'stop') state.assistantMessage = textBlocks(payload.last_agent_message).slice(-2000) || state.assistantMessage;
+      if (event === 'stop') state.assistantMessage = finalMessageTail(textBlocks(payload.last_agent_message) || state.assistantMessage, 2000);
       state.current = {
         event,
         at,
@@ -337,6 +337,7 @@ function latestLifecycle(filePath, previous) {
       }
       continue;
     }
+    if (current && current.event !== 'start') continue;
     const { role, text } = message(entry);
     if (role === 'user') {
       const cleaned = cleanCodexUserText(text);
@@ -344,7 +345,7 @@ function latestLifecycle(filePath, previous) {
       state.prompt = cleaned.slice(0, 500);
       state.assistantMessage = '';
     }
-    if (role === 'assistant' && text) state.assistantMessage = text.slice(-2000);
+    if (role === 'assistant' && text && payload.phase !== 'commentary') state.assistantMessage = finalMessageTail(text, 2000);
     if (current?.event === 'start') trackActivity(state, entry, role);
   }
   return state.current && state;
@@ -385,6 +386,11 @@ export function readLifecycle(filePath, since = 0) {
   }
 }
 
+export function codexOutcome(entry, detail = 'done') {
+  if (entry.event === 'error') return { status: 'error', statusDetail: entry.interrupted === false ? 'error' : 'interrupted' };
+  return desktopOutcome(entry.completed && detail === 'error' ? 'done' : detail, entry.assistantMessage);
+}
+
 export function confirmedDesktopStop(record, live) {
   const { sessionId, turnId, rawTitle } = live;
   if (!['stop', 'error'].includes(live.event) || !sessionId || !record?.desktopTurn || !turnId || turnId !== record.turnId || record.fullyLocked || live.needsSync ||
@@ -396,11 +402,11 @@ export function confirmedDesktopStop(record, live) {
   if (live.at === undefined) {
     try { lifecycle = readLifecycle(live.transcriptPath || record.transcriptPath); } catch { return; }
   }
-  if (lifecycle?.turnId !== turnId || lifecycle.desktopWrite?.sessionId !== sessionId ||
-      lifecycle.desktopWrite.title !== rawTitle) return;
-  if (lifecycle.event === 'error') return { status: 'error', statusDetail: lifecycle.interrupted === false ? 'error' : 'interrupted' };
-  if (lifecycle.completed && ['task_complete', 'turn_complete', 'turn_completed'].includes(lifecycle.terminalType)) {
-    return desktopOutcome('done', live.assistantMessage || lifecycle.assistantMessage);
-  }
-  return desktopOutcome(statusDetail, live.assistantMessage || lifecycle.assistantMessage);
+  if (lifecycle?.turnId !== turnId || lifecycle.desktopWrite?.sessionId !== sessionId) return;
+  const receipt = record.desktopReceipt;
+  const retitled = receipt && record.eventId === receipt.eventId && record.lastHookEvent === 'stop' &&
+    rawTitle === record.lastWrittenTitle && statusDetail === receipt.detail && lifecycle.desktopWrite.title === receipt.title;
+  if (!retitled && lifecycle.desktopWrite.title !== rawTitle) return;
+  const assistantMessage = (lifecycle.completed && lifecycle.assistantMessage) || live.assistantMessage || lifecycle.assistantMessage;
+  return codexOutcome({ ...lifecycle, assistantMessage }, statusDetail);
 }

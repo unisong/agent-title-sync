@@ -174,7 +174,7 @@ The following commands use `agent-title-sync` as shorthand for `node --no-warnin
 
 ### Troubleshooting missing Codex titles or progress
 
-Codex task_complete / turn_complete lifecycle events take precedence over historical diagnostics in the final summary (for example, a reported HTTP 502 or one failed check). The ❌ state is reserved for an unresolved current blocker or an explicit task_failed / turn_aborted event.
+Codex checks the end event and confirmed desktop title write for the same turn. By default, `❌` marks an explicit failure or an unresolved blocker in the final reply, and `⏹️` marks a user interruption. Normal completion preserves confirmed `📋` review and `⏸️` waiting states. Progress notes, past errors, successful retries and conditional advice alone do not mark the turn as failed. The summary model can generate title text but cannot mark a turn as failed on its own.
 
 Starting with v1.5.4, the console hides the setup guide after a successful verification. If only one session keeps its old name, check its row for **标题受保护** (title protected) or a summary error before reinstalling hooks.
 

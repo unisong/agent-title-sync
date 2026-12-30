@@ -1,6 +1,6 @@
 export const COPY = {
   en: {
-    brandSub: 'v1.6.3 · Zero Dependencies · MIT',
+    brandSub: 'v1.6.4 · Zero Dependencies · MIT',
     navPlayground: 'Playground',
     navBatch: 'Batch Cleaner',
     navStudio: 'Sidebar Studio',
@@ -99,7 +99,7 @@ export const COPY = {
     footerFriends: 'Community Links:',
   },
   zh: {
-    brandSub: 'v1.6.3 · 零第三方依赖 · MIT',
+    brandSub: 'v1.6.4 · 零第三方依赖 · MIT',
     navPlayground: '在线演练场',
     navBatch: '批量试跑',
     navStudio: '侧栏宽度预览',

@@ -1,7 +1,7 @@
 import { forAgent, loadConfig, loadState } from './config.mjs';
 import { listLifecycle } from './adapters/codex.mjs';
-import { confirmedDesktopStop } from './adapters/codex-rollout.mjs';
-import { composeTitle, heuristicInferFinalState, isRunningEcho, statusDetail } from './title-utils.mjs';
+import { codexOutcome, confirmedDesktopStop } from './adapters/codex-rollout.mjs';
+import { composeTitle, isRunningEcho } from './title-utils.mjs';
 import { resolvePolicy } from './title-policy.mjs';
 import { attentionReason } from './progress.mjs';
 
@@ -37,15 +37,15 @@ export async function planReconciliation({ since = Date.now() - 24 * 60 * 60 * 1
     if (waiting && (at < (record.manualAt || 0) || (record.turnId && !sameTurn && !newTurn))) continue;
     if (auto && record.lastHookAt && lifecycleAt > stableBefore) continue;
     if (event === 'start' && record.lastHookAt && sameTurn && !waiting && !answered) continue;
-    if (event !== 'start' && record.lastHookEvent === 'start' && record.turnId && turnId && !sameTurn && !newTurn) continue;
+    if (event !== 'start' && (record.lastHookEvent || record.lastReconciledAt) && record.turnId && turnId && !sameTurn && !newTurn) continue;
     if (record.statusDetail === 'permission' && (!turnId || !record.turnId || sameTurn) && !answered &&
         !(sameTurn && entry.progress && (event !== 'start' || waiting))) continue;
     if (event === 'stop' && !desktopStop && !assistantMessage?.trim()) continue;
     const protection = resolvePolicy(record, entry, config);
     if (protection.coreTitle !== record.lastWrittenCore) continue;
-    const status = waiting ? 'waiting' : event === 'start' ? 'running' : desktopStop?.status ?? heuristicInferFinalState(assistantMessage, event);
-    const detail = waiting ? progress.waiting : event === 'error' ? (entry.interrupted === false ? 'error' : 'interrupted')
-      : desktopStop?.statusDetail ?? statusDetail(status, assistantMessage);
+    const outcome = event === 'start' ? undefined : desktopStop ?? codexOutcome(entry);
+    const status = waiting ? 'waiting' : outcome?.status ?? 'running';
+    const detail = waiting ? progress.waiting : outcome?.statusDetail ?? 'running';
     const missedStart = event === 'start' && newTurn && record.turnId;
     if (auto && !missedStart && status === record.status && detail === (record.statusDetail || record.status)) continue;
     const newTitle = composeTitle(detail, record.lastWrittenCore, config, true, true);

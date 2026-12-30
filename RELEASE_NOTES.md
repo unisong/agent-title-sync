@@ -1,3 +1,21 @@
+## v1.6.4
+
+- 修复 Codex 已完成的会话被改成 ❌ 的问题。结束钩子、摘要生成和后台核对会检查同一轮的完成记录与桌面标题写入回执，避免旧轮报错或中途进度覆盖最终结果。
+- 改进对历史报错、条件提示、重试成功和零失败统计的判断。摘要模型返回的状态不会单独触发 ❌，仍会标记明确的执行失败和用户中断。
+- 更新标题正文时保留已确认的 📋 待验收和 ⏸️ 等回复状态，继续保护手动名称。
+
+**升级方法**
+
+保存设置并等批量任务完成，在管理台页眉选择「检查更新」→「立即更新」。手动安装请下载下方带版本号的 ZIP，完整解压到独立目录。
+
+**English**
+
+- Fixed a Codex issue that changed completed sessions to ❌. The stop hook, summary worker and background checks now use the same turn’s completion record and confirmed desktop title write. Late errors from earlier turns and progress notes no longer override the final result.
+- Improved handling of past errors, conditional advice, successful retries and zero-failure counts. A summary model response alone cannot mark a Codex turn as failed. Explicit failures and user interruptions retain distinct markers.
+- Preserved confirmed 📋 review and ⏸️ waiting states when refreshing the title text. Manual names remain protected.
+
+Save settings, let batch jobs finish, then select **Check for updates → Update now** in the console header. For manual installation, extract the versioned ZIP below to a dedicated folder.
+
 ## v1.6.3
 
 - 修复 Codex 在首问含网址、Markdown 转义或特殊空格时只显示进度、漏生成摘要的问题。Antigravity 首轮记录延迟到达时也会复核标题来源，保护手动名称。

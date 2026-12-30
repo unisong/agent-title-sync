@@ -169,6 +169,21 @@ test('completed lifecycle keeps reported HTTP failures out of the terminal state
   assert.equal(failedLifecycle.completed, false);
 });
 
+test('progress notes and late messages cannot stand in for a Codex final answer', () => {
+  const now = Date.now();
+  const progress = message('assistant', '部署仍失败。');
+  progress.payload.phase = 'commentary';
+  const file = transcript('ending.jsonl', [event('task_started', now, { turn_id: 'first' }), progress,
+    event('agent_message', now + 1, { phase: 'commentary', message: '测试未通过。' }), event('task_complete', now + 2)]);
+  assert.equal(readLifecycle(file).assistantMessage, '');
+  const append = entry => fs.appendFileSync(file, JSON.stringify(entry) + '\n');
+  append(event('task_started', now + 3, { turn_id: 'second' }));
+  append(event('task_complete', now + 4, { last_agent_message: '请验收。' }));
+  append(progress);
+  append(message('assistant', '迟到的旧回复：构建失败。'));
+  assert.equal(readLifecycle(file).assistantMessage, '请验收。');
+});
+
 test('running progress uses the current plan, real tool results and activity timestamps without exposing arguments', () => {
   const now = Date.now();
   const file = transcript('progress.jsonl', [event('task_started', now, { turn_id: 'one' }),
@@ -532,6 +547,43 @@ test('a delayed Desktop prompt echo restores the generated title without a secon
   assert.equal(codex.readTitle(id).rawTitle, '✅ 会员功能 • 规划学习路径');
   assert.equal(getSessionRecord('codex', id).locked, false);
   assert.equal(calls.mock.callCount(), 1);
+});
+
+test('a deferred summary cannot replace the outcome of a finished Codex turn', async context => {
+  const { handleHookEvent, runAsyncWorker } = await import('../src/engine.mjs');
+  const { getSessionRecord, updateConfig } = await import('../src/config.mjs');
+  const prompt = '检查本地发布版本';
+  const { id, file } = await indexedDesktopSession(context, { prompt, titles: [] });
+  updateConfig({ agents: { codex: { desktopSync: false } } });
+  const payload = { session_id: id, turn_id: 'summary', transcript_path: file };
+  const append = (type, fields) => fs.appendFileSync(file, JSON.stringify(event(type, Date.now(), { turn_id: payload.turn_id, ...fields })) + '\n');
+  const calls = context.mock.method(globalThis, 'fetch', async () => {
+    if (payload.turn_id === 'late-failure') append('turn_failed');
+    const content = JSON.stringify({ keyword: '版本', summaries: { standard: '检查本地发布' }, state: 'error' });
+    return Response.json({ choices: [{ message: { content } }] });
+  });
+  append('task_started');
+  await handleHookEvent('codex', 'UserPromptSubmit', { ...payload, prompt }, () => {});
+  const jobs = [];
+  const message = '正式版已上线。';
+  await handleHookEvent('codex', 'Stop', { ...payload, last_assistant_message: message }, job => jobs.push(job));
+  assert.equal(getSessionRecord('codex', id).statusDetail, 'done');
+  append('task_complete', { last_agent_message: message });
+  assert.equal(jobs.length, 1);
+  await runAsyncWorker({ ...jobs[0], checkFirstTitle: false });
+  assert.equal(calls.mock.callCount(), 1);
+  assert.equal(codex.readTitle(id).rawTitle, '✅ 版本 • 检查本地发布');
+  assert.equal(getSessionRecord('codex', id).statusDetail, 'done');
+  updateConfig({ llm: { retitleOnTurns: [2] } });
+  payload.turn_id = 'late-failure';
+  append('task_started');
+  await handleHookEvent('codex', 'UserPromptSubmit', { ...payload, prompt }, () => {});
+  await handleHookEvent('codex', 'Stop', { ...payload, last_assistant_message: message }, job => jobs.push(job));
+  assert.equal(jobs.length, 2);
+  await runAsyncWorker(jobs[1]);
+  assert.equal(calls.mock.callCount(), 2);
+  assert.equal(getSessionRecord('codex', id).statusDetail, 'error');
+  assert.equal(codex.readTitle(id).rawTitle, '❌ 版本 • 检查本地发布');
 });
 
 test('background recovery verifies a late index, claims an abandoned job once and retains the terminal status', async context => {
