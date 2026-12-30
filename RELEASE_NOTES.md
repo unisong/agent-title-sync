@@ -1,3 +1,23 @@
+## v1.6.3
+
+- 修复 Codex 在首问含网址、Markdown 转义或特殊空格时只显示进度、漏生成摘要的问题。Antigravity 首轮记录延迟到达时也会复核标题来源，保护手动名称。
+- 管理台支持为同一接口选择并分别测试主模型和备选模型。主模型请求失败、超时或返回无效标题时，工具会尝试备选模型。
+- 后台会检查最近 24 小时内遗漏的首次摘要，核实来源和完成状态后最多补算 3 次。补算可能产生模型费用。会话列表会显示核实和补算进度。
+- 调整窄侧栏标题长度，修复进度图标重复和部分已完成任务被标记为失败的问题。改进 Windows 并发写入和 DeepSeek Harness 会话同步，在线演练场新增批量试跑。
+
+**升级方法**
+
+从 v1.6.1 或 v1.6.2 升级时，保存设置并等批量任务完成，在管理台页眉选择「检查更新」→「立即更新」。手动安装请下载下方带版本号的 ZIP，完整解压到独立目录。使用 DeepSeek Harness 时，升级后请重载插件或重启客户端。
+
+**English**
+
+- Codex now recognizes opening prompts with URLs, Markdown escapes and unusual whitespace. Antigravity rechecks delayed first-turn records. Both preserve manual names.
+- Choose and test a primary and a fallback model on the same endpoint. A failed request, timeout or invalid title triggers a fallback attempt.
+- Background recovery verifies the title source and completed turn before retrying a missing first summary from the past 24 hours. Up to three background attempts may incur model charges. The session list shows recovery status.
+- Compact titles fit narrow sidebars better. This release fixes repeated progress icons and false failure markers, improves concurrent writes on Windows and DeepSeek Harness sync, and adds batch previews to the live playground.
+
+In v1.6.1 or v1.6.2, save settings, let batch jobs finish, then select **Check for updates → Update now** in the console header. For manual installation, extract the named ZIP below to a dedicated folder. Reload the DeepSeek Harness plugin or restart that client after upgrading.
+
 ## v1.6.2
 
 - 本地 Web 管理台新增页眉 `EN / 中文` 界面语言切换（支持 `?lang=en|zh`、本地记忆与浏览器语言自动识别），同时保留现有会话标题和严格保护逻辑不变。
